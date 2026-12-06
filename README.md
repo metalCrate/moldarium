@@ -61,6 +61,11 @@ after Claude exits. Elsewhere it prints the `--here` command to run.
 the task must be a file inside it. Launching is not completion: review the
 handoff and the diff. Delegated sessions cannot delegate again.
 
+`agent-sync wait ID` blocks until the delegated agent reports with
+`agent-sync finish` or its session ends. Run as a background command in Claude
+Code, it wakes the delegating session. `finish` is the only command that a
+delegated session may run without a permission prompt.
+
 ## Adding a provider
 
 Edit `~/.agent-sync/providers.json` — never a file in the project; project

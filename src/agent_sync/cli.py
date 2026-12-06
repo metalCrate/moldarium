@@ -96,13 +96,17 @@ SessionStart hook); the commands below pick it up automatically, or take
 5. Delegate to an external coding agent (needs claude and a provider key)
    agent-sync delegate --list
    agent-sync delegate --task Docs/Tasks/TASK-007.md --model qwen4-max
+   agent-sync wait 0123456789ab
+   agent-sync finish "Added the parser; all tests pass"
    agent-sync skill install
    agent-sync skill uninstall
    --list shows models, roles, the default and whether each key is set,
    never a key value. delegate checks model, task, key and claude before
    it opens an interactive window (Windows) or prints the --here command
    to run in a terminal. skill install --force replaces a modified skill
-   file. Launching is not completion: verify the handoff and the actual
+   file. Run wait in the background with the ID that delegate printed: it
+   ends when the delegated agent runs finish, its session ends, or after 4
+   hours. Launching is not completion, and a report is not proof: verify the handoff and the actual
    changes. A delegated session cannot delegate again.
 """
 
@@ -346,6 +350,29 @@ def _build_parser() -> argparse.ArgumentParser:
     p_delegate.add_argument(
         "--here", action="store_true",
         help="run the agent in this terminal instead of opening a window",
+    )
+
+    p_delegate.add_argument("--delegation", default=None, help=argparse.SUPPRESS)
+
+    p_finish = sub.add_parser(
+        "finish", parents=[common, session_flag],
+        help="report the result of a delegated task (delegated sessions only)",
+        allow_abbrev=False,
+    )
+    p_finish.add_argument("summary", metavar="SUMMARY")
+
+    p_wait = sub.add_parser(
+        "wait", parents=[common],
+        help="block until a delegated task is reported or its session ends",
+        allow_abbrev=False,
+    )
+    p_wait.add_argument("delegation", metavar="ID")
+    p_wait.add_argument(
+        "--since", type=int, default=0, metavar="N",
+        help="ignore reports up to event N (to wait for a second report)",
+    )
+    p_wait.add_argument(
+        "--timeout", type=float, default=240, metavar="MINUTES", help="default: 240"
     )
 
     p_skill = sub.add_parser(
@@ -745,6 +772,35 @@ def _dispatch(args: argparse.Namespace) -> int:
                 print(
                     f"event {result.event.event_id} already exists (idempotent retry)"
                 )
+        elif args.command == "finish":
+            from . import completion
+
+            sid = args.session or os.environ.get("AGENT_SYNC_SESSION") or None
+            event = completion.finish(sync, args.summary, sid)
+            if args.json:
+                _print_json(event.to_json())
+            else:
+                print(f"reported as event {event.event_id}")
+        elif args.command == "wait":
+            from . import completion
+
+            outcome, event = completion.wait(
+                sync, args.delegation, since=args.since, timeout=args.timeout * 60
+            )
+            if args.json:
+                _print_json(
+                    {"outcome": outcome, "event": event.to_json() if event else None}
+                )
+            elif event:
+                print(_event_line(event))
+                print("This is the agent's own report. Review the handoff and changes.")
+            else:
+                print({
+                    "ended": "The session ended without a report. Check its changes.",
+                    "not_started": "The delegated session did not start.",
+                    "timeout": "No report yet; the session may still be running.",
+                }[outcome])
+            return 0 if event else 1
         elif args.command == "acknowledge":
             session = sync.acknowledge(_resolve_session(args), args.event_id)
             if args.json:

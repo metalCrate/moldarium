@@ -43,7 +43,9 @@ outweigh the expected benefit.
 8. Launch the external agent interactively:
    `agent-sync delegate --task Docs/Tasks/TASK-XXX.md --model MODEL`
    (add `--project DIR` when the project is not the current one).
-9. Wait for the user to confirm completion.
+9. Run the printed `agent-sync wait ID` as a background command, then end
+   your turn. You are notified when it exits: the agent reported, or its
+   session ended. Without background commands, wait for the user to confirm.
 10. Inspect its handoff and actual file changes.
 11. Verify the result before accepting it.
 
@@ -58,7 +60,9 @@ command for the user to run in a terminal.
 
 The task file must exist inside the project. Use paths relative to the
 project when possible. Launching prints that completion has not been
-verified: a launched window is not a finished task.
+verified: a launched window is not a finished task. The report that ends
+`agent-sync wait` is the agent's own claim, not proof. To wait for a second
+report from the same session, add `--since N` with the first report's event.
 
 ## Task specification requirements
 

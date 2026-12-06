@@ -225,7 +225,8 @@ def write_user_providers(home, config):
 
 
 def ns(**kwargs):
-    base = dict(list=False, task=None, model=None, project=None, here=False, json=False)
+    base = dict(list=False, task=None, model=None, project=None, here=False, json=False,
+                delegation=None)
     base.update(kwargs)
     return argparse.Namespace(**base)
 
@@ -979,7 +980,11 @@ class TestDelegateHereCLI:
         assert proc.returncode == 0, err_text(proc)
         rec = read_record(record_path)
         prompt = delegate.PROMPT_TEMPLATE.format(task="Docs/Tasks/TASK-TEST.md")
-        assert rec["argv"] == ["--model", "qwen4-max", prompt]
+        assert rec["argv"] == [
+            "--model", "qwen4-max", prompt + delegate.FINISH_PROMPT,
+            "--allowedTools", delegate.FINISH_TOOLS,
+        ]
+        assert rec["env"]["AGENT_SYNC_TASK"] == "Docs/Tasks/TASK-TEST.md"
         assert "\n" not in rec["argv"][2]
         assert rec["cwd"] == str(proj.resolve())
         env = rec["env"]

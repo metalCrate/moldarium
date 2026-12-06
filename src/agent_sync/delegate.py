@@ -16,10 +16,12 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from contextlib import nullcontext
 from importlib import resources
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import completion
 from .errors import (
     DelegationError,
     NotInitializedError,
@@ -51,6 +53,13 @@ PROMPT_TEMPLATE = (
     "issues in the handoff file specified by the task. "
     "Ask before exceeding the approved scope."
 )
+FINISH_PROMPT = (
+    " As your very last step, also if you could not complete the task, run the "
+    "command agent-sync finish with a one-sentence summary of the result in "
+    "double quotes. This notifies the agent that delegated the task."
+)
+# Reporting must not wait for a permission prompt that nobody is watching.
+FINISH_TOOLS = "Bash(agent-sync finish *),PowerShell(agent-sync finish *)"
 
 
 def _data_text(name: str) -> str:
@@ -378,13 +387,16 @@ def copy_folder_trust(folder: Path, profile_dir: Path) -> str | None:
         return f"Folder trust was not copied: {exc}"
 
 
-def here_command(task: Path, model: str, project: Path) -> list[str]:
+def here_command(
+    task: Path, model: str, project: Path, delegation: str | None
+) -> list[str]:
     """The same delegate command with --here, for the new console. -P keeps
     a planted agent_sync package in the project off sys.path."""
     return [
         sys.executable, "-P", "-m", "agent_sync", "delegate",
         "--task", str(task), "--model", model,
         "--project", str(project), "--here",
+        *(["--delegation", delegation] if delegation else []),
     ]
 
 
@@ -406,12 +418,22 @@ def _atomic_write_text(path: Path, text: str) -> None:
 def run_here(
     task_rel: str, model: str, provider: dict, key: str,
     claude: Path, project: Path, pause: bool = False,
+    delegation: str | None = None,
 ) -> int:
     """Run claude interactively in this terminal and wait for it. With *pause*
     (the new window), wait for Enter afterwards, so that errors stay readable."""
     env = build_claude_env(provider, model, key)
     prompt = PROMPT_TEMPLATE.format(task=task_rel)
     args = [str(claude), "--model", model, prompt]
+    tracked = nullcontext()
+    if delegation:
+        args = [
+            str(claude), "--model", model, prompt + FINISH_PROMPT,
+            "--allowedTools", FINISH_TOOLS,  # last: it takes several values
+        ]
+        env[completion.ID_ENV] = delegation
+        env[completion.TASK_ENV] = task_rel
+        tracked = completion.running(project, delegation)
     if is_cmd_launcher(claude):
         comspec = os.environ.get("COMSPEC", "cmd.exe")
         args = [comspec, "/c", "call", *args]
@@ -424,7 +446,8 @@ def run_here(
         print(note)
     sys.stdout.flush()
     try:
-        return subprocess.Popen(args, cwd=str(project), env=env).wait()
+        with tracked:
+            return subprocess.Popen(args, cwd=str(project), env=env).wait()
     finally:
         if pause:
             print("\nPress Enter to close this window.", flush=True)
@@ -501,6 +524,11 @@ def skill_uninstall(root: Path) -> Path:
     return path
 
 
+def _print_wait_hint(delegation: str | None) -> None:
+    if delegation:
+        print(f"To be notified, run in the background: agent-sync wait {delegation}")
+
+
 def run(args) -> int:
     """CLI entry: args has .list, .task, .model, .project, .here, .json."""
     if args.list:
@@ -530,13 +558,19 @@ def run(args) -> int:
             f"{provider['key_env']} is not configured "
             "(set it in the environment or in your user environment variables)"
         )
+    # Reporting completion needs an AgentSync project.
+    delegation = None
+    if (project / ".agent-sync" / "config.json").is_file():
+        delegation = completion.check_id(args.delegation or completion.new_id())
     if args.here:
         # The new-console child is marked so that ONLY that window pauses
         # for Enter; a plain --here in a terminal (or piped, without a
         # console) returns when claude exits.
         pause = bool(os.environ.get(WINDOW_ENV))
-        return run_here(task_rel, model, provider, key, claude, project, pause)
-    cmd = here_command(task, model, project)
+        return run_here(
+            task_rel, model, provider, key, claude, project, pause, delegation
+        )
+    cmd = here_command(task, model, project, delegation)
     if _IS_WINDOWS:
         # Without explicit handles, Windows gives the child those of its own new
         # console, even if this process has pipes. Do not pass DEVNULL: isatty()
@@ -550,6 +584,7 @@ def run(args) -> int:
         result = {
             "launched": True, "pid": proc.pid, "model": model,
             "task": task_rel, "project": str(project), "verified": False,
+            "delegation": delegation,
         }
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -558,16 +593,19 @@ def run(args) -> int:
             print(f"Model: {model}")
             print(f"Task:  {task_rel}")
             print("Completion has not yet been verified.")
+            _print_wait_hint(delegation)
         return 0
     if args.json:
         print(json.dumps(
             {"launched": False, "command": cmd, "model": model,
-             "task": task_rel, "project": str(project)},
+             "task": task_rel, "project": str(project),
+             "delegation": delegation},
             ensure_ascii=False, indent=2,
         ))
     else:
         print("Run this command in a terminal to start the delegated agent:")
         print(shlex.join(cmd))
         print("Completion has not yet been verified.")
+        _print_wait_hint(delegation)
     return 0
 
