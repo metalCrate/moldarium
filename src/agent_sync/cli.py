@@ -96,6 +96,8 @@ SessionStart hook); the commands below pick it up automatically, or take
 5. Delegate to an external coding agent (needs claude and a provider key)
    agent-sync delegate --list
    agent-sync delegate --task Docs/Tasks/TASK-007.md --model qwen4-max
+   agent-sync delegate --task Docs/Tasks/REVIEW-007.md --model opus
+   agent-sync start --model qwen4-max
    agent-sync wait 0123456789ab
    agent-sync finish "Added the parser; all tests pass"
    agent-sync skill install
@@ -104,7 +106,9 @@ SessionStart hook); the commands below pick it up automatically, or take
    never a key value. delegate checks model, task, key and claude before
    it opens an interactive window (Windows) or prints the --here command
    to run in a terminal. skill install --force replaces a modified skill
-   file. Run wait in the background with the ID that delegate printed: it
+   file. start runs a main session on another model in the user's terminal.
+   If a provider's session limit is reached, a new window waits its turn.
+   Run wait in the background with the ID that delegate printed: it
    ends when the delegated agent runs finish, its session ends, or after 4
    hours. Launching is not completion, and a report is not proof: verify the handoff and the actual
    changes. A delegated session cannot delegate again.
@@ -353,6 +357,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     p_delegate.add_argument("--delegation", default=None, help=argparse.SUPPRESS)
+
+    p_main = sub.add_parser(
+        "start", help="run a main Claude Code session on any configured model",
+        allow_abbrev=False,
+    )
+    p_main.add_argument("--model", required=True, metavar="M")
+    p_main.add_argument("--project", default=None, metavar="DIR")
 
     p_finish = sub.add_parser(
         "finish", parents=[common, session_flag],
@@ -660,6 +671,11 @@ def _dispatch(args: argparse.Namespace) -> int:
         elif not args.task:
             raise UsageError("delegate: --task FILE is required (or --list)")
         return delegate.run(args)
+
+    if args.command == "start":
+        from . import delegate
+
+        return delegate.start(args.model, args.project)
 
     if args.command == "skill":
         from . import delegate

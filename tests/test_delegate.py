@@ -235,7 +235,10 @@ class TestProviderValidation:
     def test_shipped_loads_with_three_models(self, home):
         config = delegate.load_providers()
         assert config["default_model"] == DEFAULT_MODEL
-        assert config["model_provider"] == {m: "qwencloud" for m in MODELS}
+        assert config["model_provider"] == {
+            **{m: "qwencloud" for m in MODELS}, "opus": "claude", "sonnet": "claude",
+        }
+        assert config["max_sessions"] == {"qwencloud": 3}
         prov = config["providers"]["qwencloud"]
         assert prov["base_url"] == BASE_URL
         assert prov["models"] == MODELS
@@ -249,6 +252,12 @@ class TestProviderValidation:
         (lambda c: c.update(providers={}), "providers"),
         (lambda c: c.update(providers=[]), "providers"),
         (lambda c: c.update(extra=1), "extra"),
+        (lambda c: c.update(max_sessions=2), "max_sessions"),
+        (lambda c: c.update(max_sessions={"qwencloud": 0}), "max_sessions.qwencloud"),
+        (lambda c: c.update(max_sessions={"qwencloud": True}), "max_sessions.qwencloud"),
+        (lambda c: c.update(max_sessions={"nobody": 2}), "max_sessions.nobody"),
+        (lambda c: c["providers"].update(claude={"native": True, "key_env": "X", "models": {"m": "r"}}), "claude.key_env"),
+        (lambda c: c["providers"].update(claude={"native": 1, "models": {"m": "r"}}), "claude.native"),
         (lambda c: c["providers"]["qwencloud"].update(base_url="ftp://x/y"), "base_url"),
         (lambda c: c["providers"]["qwencloud"].update(base_url="http://example.com/x"), "base_url"),
         (lambda c: c["providers"]["qwencloud"].update(base_url="https://"), "base_url"),
@@ -367,7 +376,7 @@ class TestProviderOverrides:
         monkeypatch.chdir(proj)
         loaded = delegate.load_providers()
         assert loaded["default_model"] == DEFAULT_MODEL
-        assert set(loaded["providers"]) == {"qwencloud"}
+        assert set(loaded["providers"]) == {"qwencloud", "claude"}
 
 
 class TestKeyLookup:
@@ -913,6 +922,8 @@ class TestListCLI:
         data = json.loads(out_text(proc))
         assert data["default_model"] == DEFAULT_MODEL
         entries = {e["model"]: e for e in data["models"]}
+        assert entries.pop("opus")["key_env"] is None
+        assert entries.pop("sonnet")["key_set"] is None
         assert set(entries) == set(MODELS)
         for model, entry in entries.items():
             assert entry["role"] == MODELS[model]
@@ -1400,7 +1411,7 @@ class TestInstalledPackage:
         )
         assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
         data = json.loads(proc.stdout.decode("utf-8"))
-        assert {e["model"] for e in data["models"]} == set(MODELS)
+        assert {e["model"] for e in data["models"]} == {*MODELS, "opus", "sonnet"}
         assert data["default_model"] == DEFAULT_MODEL
 
     def test_skill_and_delegate_from_installed_package(

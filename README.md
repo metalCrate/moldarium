@@ -66,6 +66,27 @@ handoff and the diff. Delegated sessions cannot delegate again.
 Code, it wakes the delegating session. `finish` is the only command that a
 delegated session may run without a permission prompt.
 
+## Main session on another model
+
+```
+agent-sync start --model qwen4-max
+```
+
+This runs Claude Code in your terminal on that model. It may delegate, also to
+your normal Claude (`--model opus` or `sonnet`, using your Claude login).
+
+## Session limit
+
+At most 3 `qwencloud` sessions run at once, main sessions included, across all
+projects. Further ones wait for a free place. To match your plan, put this into
+`~/.agent-sync/providers.json` (`null` means no limit):
+
+```json
+{"schema_version": 1, "max_sessions": {"qwencloud": 2}}
+```
+
+Only sessions started by `agent-sync` are counted.
+
 ## Adding a provider
 
 Edit `~/.agent-sync/providers.json` — never a file in the project; project

@@ -1,7 +1,8 @@
 """Report the end of a delegated task to whoever is waiting for it (D25).
 
 The delegated agent runs ``agent-sync finish``; the delegating agent runs
-``agent-sync wait ID``. While claude runs, its window holds a lock on a file.
+``agent-sync wait ID``. While claude runs or waits for a free slot, its window
+holds a lock on a file.
 The operating system releases it however the window ends, even if it is killed.
 """
 
@@ -16,12 +17,13 @@ from pathlib import Path
 
 from .core import AgentSync
 from .errors import DelegationError, ValidationError
+from .locks import try_lock
 from .models import Event
 from .paths import database_path
 
 ID_ENV = "AGENT_SYNC_DELEGATION"
 TASK_ENV = "AGENT_SYNC_TASK"
-START_GRACE = 60  # seconds for a new window to start claude
+START_GRACE = 60  # seconds for a new window to start
 _ID_RE = re.compile(r"[0-9a-f]{12}")
 
 
@@ -39,22 +41,6 @@ def _lock_path(database: Path, delegation: str) -> Path:
     return database.parent / "delegations" / f"{check_id(delegation)}.lock"
 
 
-def _try_lock(handle) -> bool:
-    try:
-        if os.name == "nt":
-            import msvcrt
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return False
-    return True
-
-
 @contextmanager
 def running(root: Path, delegation: str):
     """Mark a delegation as running for the duration of the block."""
@@ -62,7 +48,7 @@ def running(root: Path, delegation: str):
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "ab+") as handle:
         # A waiter may hold the lock for an instant while it checks.
-        while not _try_lock(handle):
+        while not try_lock(handle):
             time.sleep(0.05)
         # Only now visible as started: see _has_ended.
         handle.write(b"started")
@@ -76,7 +62,7 @@ def _has_ended(path: Path) -> bool | None:
         if path.stat().st_size == 0:
             return None
         with open(path, "rb") as handle:
-            return _try_lock(handle)
+            return try_lock(handle)
     except FileNotFoundError:
         return None
 

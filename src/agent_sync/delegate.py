@@ -9,10 +9,12 @@ output or logs. Delegated sessions cannot delegate.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -21,7 +23,7 @@ from importlib import resources
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import completion
+from . import completion, locks
 from .errors import (
     DelegationError,
     NotInitializedError,
@@ -85,11 +87,25 @@ def _require_str(value: object, field: str, source: str) -> str:
     return value
 
 
+def _validate_models(models: object, field: str, source: str) -> dict:
+    if not isinstance(models, dict) or not models:
+        raise ValidationError(field, f"must be a non-empty object ({source})")
+    for model, role in models.items():
+        if not _MODEL_NAME_RE.fullmatch(model):
+            raise ValidationError(field, f"invalid model name {model!r} ({source})")
+        _require_str(role, f"{field}.{model}", source)
+    return dict(models)
+
+
 def _validate_config(data: object, source: str) -> dict:
-    """Strict validation of a providers document; every error names its field."""
+    """Strict validation of a providers document; every error names its field.
+    Everything but ``schema_version`` is optional, so that a user's file can
+    change just one setting."""
     if not isinstance(data, dict):
         raise ValidationError("providers", f"must be a JSON object ({source})")
-    unknown = set(data) - {"schema_version", "default_model", "providers"}
+    unknown = set(data) - {
+        "schema_version", "default_model", "max_sessions", "providers"
+    }
     if unknown:
         raise ValidationError(
             ", ".join(sorted(unknown)), f"unknown field(s) ({source})"
@@ -97,20 +113,41 @@ def _validate_config(data: object, source: str) -> dict:
     version = data.get("schema_version")
     if isinstance(version, bool) or version != 1:
         raise ValidationError("schema_version", f"must be 1 ({source})")
-    default = _require_str(data.get("default_model"), "default_model", source)
-    providers = data.get("providers")
-    if not isinstance(providers, dict) or not providers:
+    default = None
+    if "default_model" in data:
+        default = _require_str(data["default_model"], "default_model", source)
+    limits = data.get("max_sessions", {})
+    if not isinstance(limits, dict):
+        raise ValidationError("max_sessions", f"must be an object ({source})")
+    for name, limit in limits.items():
+        # null removes a shipped limit.
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValidationError(
+                f"max_sessions.{name}", f"must be a positive integer or null ({source})"
+            )
+    providers = data.get("providers", {})
+    if not isinstance(providers, dict) or ("providers" in data and not providers):
         raise ValidationError("providers", f"must be a non-empty object ({source})")
     out: dict = {}
     for name, prov in providers.items():
         field = f"providers.{name}"
         if not isinstance(prov, dict):
             raise ValidationError(field, f"must be an object ({source})")
-        unknown = set(prov) - {"base_url", "key_env", "profile", "models"}
+        native = prov.get("native", False)
+        if not isinstance(native, bool):
+            raise ValidationError(f"{field}.native", f"must be a boolean ({source})")
+        allowed = {"native", "models"}
+        if not native:
+            allowed |= {"base_url", "key_env", "profile"}
+        unknown = set(prov) - allowed
         if unknown:
             raise ValidationError(
                 f"{field}.{sorted(unknown)[0]}", f"unknown field ({source})"
             )
+        models = _validate_models(prov.get("models"), f"{field}.models", source)
+        if native:
+            out[name] = {"native": True, "models": models}
+            continue
         base_url = _require_str(prov.get("base_url"), f"{field}.base_url", source)
         try:
             parts = urlsplit(base_url)
@@ -148,37 +185,27 @@ def _validate_config(data: object, source: str) -> dict:
                 f"{field}.profile",
                 f"must not be the main Claude profile (~/.claude) ({source})",
             )
-        models = prov.get("models")
-        if not isinstance(models, dict) or not models:
-            raise ValidationError(
-                f"{field}.models", f"must be a non-empty object ({source})"
-            )
-        for model, role in models.items():
-            if not _MODEL_NAME_RE.fullmatch(model):
-                raise ValidationError(
-                    f"{field}.models", f"invalid model name {model!r} ({source})"
-                )
-            _require_str(role, f"{field}.models.{model}", source)
         out[name] = {
             "base_url": base_url,
             "key_env": key_env,
             "profile": profile,
-            "models": dict(models),
+            "models": models,
         }
-    return {"default_model": default, "providers": out}
+    return {"default_model": default, "max_sessions": limits, "providers": out}
 
 
 def load_providers() -> dict:
     """Shipped providers, replaced name-wise by ~/.agent-sync/providers.json.
 
     A providers.json in the project or in .agent-sync/ is never read (D24).
-    Returns {"default_model", "providers", "model_provider"}.
+    Returns {"default_model", "max_sessions", "providers", "model_provider"}.
     """
     shipped = _validate_config(
         json.loads(_data_text("providers.json")), "shipped providers.json"
     )
     merged = dict(shipped["providers"])
     default = shipped["default_model"]
+    limits = dict(shipped["max_sessions"])
     user_path = _home() / ".agent-sync" / "providers.json"
     if user_path.exists():
         try:
@@ -188,7 +215,11 @@ def load_providers() -> dict:
             raise DelegationError(f"cannot read {user_path}: {exc}") from exc
         user = _validate_config(data, str(user_path))
         merged.update(user["providers"])
-        default = user["default_model"]
+        default = user["default_model"] or default
+        limits.update(user["max_sessions"])
+    for name in limits:
+        if name not in merged:
+            raise ValidationError(f"max_sessions.{name}", "unknown provider")
     seen: dict[str, str] = {}
     for name, prov in merged.items():
         for model in prov["models"]:
@@ -202,7 +233,10 @@ def load_providers() -> dict:
         raise ValidationError(
             "default_model", f"{default} is not offered by any provider"
         )
-    return {"default_model": default, "providers": merged, "model_provider": seen}
+    return {
+        "default_model": default, "max_sessions": limits,
+        "providers": merged, "model_provider": seen,
+    }
 
 
 def _registry_user_key(name: str) -> str | None:
@@ -232,9 +266,12 @@ def find_key(key_env: str) -> str | None:
     return None
 
 
-def build_claude_env(provider: dict, model: str, key: str) -> dict:
+def build_claude_env(
+    provider: dict, model: str, key: str | None, delegated: bool = True
+) -> dict:
     """Strip inherited provider/session state, then set what Start-QwenAgent
-    sets, plus AGENT_SYNC_DELEGATED. CLAUDE_CODE_GIT_BASH_PATH survives."""
+    sets. CLAUDE_CODE_GIT_BASH_PATH survives. A native provider needs only the
+    stripping: claude then uses its own profile and login."""
     env = {}
     for name, value in os.environ.items():
         upper = name.upper()
@@ -243,6 +280,10 @@ def build_claude_env(provider: dict, model: str, key: str) -> dict:
         ):
             continue
         env[name] = value
+    if delegated:
+        env["AGENT_SYNC_DELEGATED"] = "1"
+    if provider.get("native"):
+        return env
     env["CLAUDE_CONFIG_DIR"] = str(Path(provider["profile"]).expanduser())
     env["ANTHROPIC_BASE_URL"] = provider["base_url"]
     env["ANTHROPIC_AUTH_TOKEN"] = key
@@ -254,7 +295,6 @@ def build_claude_env(provider: dict, model: str, key: str) -> dict:
         "CLAUDE_CODE_SUBAGENT_MODEL",
     ):
         env[var] = model
-    env["AGENT_SYNC_DELEGATED"] = "1"
     return env
 
 
@@ -415,10 +455,47 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+def _session_slot(config: dict, provider_name: str):
+    """Hold one of the provider's sessions, across all projects of this user."""
+    limit = config["max_sessions"].get(provider_name)
+    if limit is None:
+        return nullcontext()
+
+    def on_wait() -> None:
+        print(
+            f"All {limit} {provider_name} sessions are in use. "
+            "Waiting; this one starts as soon as another ends.", flush=True,
+        )
+
+    # A provider name is free text, so it cannot be used as a directory name.
+    directory = hashlib.sha256(provider_name.encode("utf-8")).hexdigest()[:16]
+    return locks.slot(_home() / ".agent-sync" / "slots" / directory, limit, on_wait)
+
+
+def _run_claude(args: list[str], claude: Path, project: Path, env: dict) -> int:
+    if is_cmd_launcher(claude):
+        comspec = os.environ.get("COMSPEC", "cmd.exe")
+        args = [comspec, "/c", "call", *args]
+    # Ctrl+C belongs to claude. A handler, unlike SIG_IGN, is not inherited.
+    previous = signal.signal(signal.SIGINT, lambda *_: None)
+    try:
+        return subprocess.Popen(args, cwd=str(project), env=env).wait()
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def _print_trust(project: Path, provider: dict) -> None:
+    if provider.get("native"):
+        return
+    note = copy_folder_trust(project, Path(provider["profile"]).expanduser())
+    if note:
+        print(note, flush=True)
+
+
 def run_here(
-    task_rel: str, model: str, provider: dict, key: str,
+    task_rel: str, model: str, provider: dict, key: str | None,
     claude: Path, project: Path, pause: bool = False,
-    delegation: str | None = None,
+    delegation: str | None = None, slot=None,
 ) -> int:
     """Run claude interactively in this terminal and wait for it. With *pause*
     (the new window), wait for Enter afterwards, so that errors stay readable."""
@@ -434,20 +511,15 @@ def run_here(
         env[completion.ID_ENV] = delegation
         env[completion.TASK_ENV] = task_rel
         tracked = completion.running(project, delegation)
-    if is_cmd_launcher(claude):
-        comspec = os.environ.get("COMSPEC", "cmd.exe")
-        args = [comspec, "/c", "call", *args]
     print("External delegated agent")
     print(f"Model:   {model}")
     print(f"Project: {project}")
-    print(f"Task:    {task_rel}")
-    note = copy_folder_trust(project, Path(provider["profile"]).expanduser())
-    if note:
-        print(note)
-    sys.stdout.flush()
+    print(f"Task:    {task_rel}", flush=True)
     try:
-        with tracked:
-            return subprocess.Popen(args, cwd=str(project), env=env).wait()
+        # Tracked while queued too, so that `wait` sees a closed window.
+        with tracked, slot or nullcontext():
+            _print_trust(project, provider)
+            return _run_claude(args, claude, project, env)
     finally:
         if pause:
             print("\nPress Enter to close this window.", flush=True)
@@ -458,14 +530,17 @@ def list_models(as_json: bool) -> int:
     config = load_providers()
     entries = []
     for name, prov in config["providers"].items():
-        key_set = find_key(prov["key_env"]) is not None
+        native = prov.get("native", False)
+        key_set = None if native else find_key(prov["key_env"]) is not None
+        limit = config["max_sessions"].get(name)
         for model, role in prov["models"].items():
             entries.append({
                 "model": model,
                 "role": role,
                 "provider": name,
-                "key_env": prov["key_env"],
+                "key_env": prov.get("key_env"),
                 "key_set": key_set,
+                "max_sessions": limit,
                 "default": model == config["default_model"],
             })
     if as_json:
@@ -477,9 +552,15 @@ def list_models(as_json: bool) -> int:
         print(f"default model: {config['default_model']}")
         for entry in entries:
             mark = " (default)" if entry["default"] else ""
-            state = "set" if entry["key_set"] else "NOT SET"
+            if entry["key_env"] is None:
+                access = "Claude login"
+            else:
+                state = "set" if entry["key_set"] else "NOT SET"
+                access = f"key {entry['key_env']}: {state}"
+            limit = entry["max_sessions"]
+            at_once = f", at most {limit} at once" if limit else ""
             print(f"{entry['model']}{mark}: {entry['role']}")
-            print(f"  provider {entry['provider']}, key {entry['key_env']}: {state}")
+            print(f"  provider {entry['provider']}, {access}{at_once}")
     return 0
 
 
@@ -529,22 +610,60 @@ def _print_wait_hint(delegation: str | None) -> None:
         print(f"To be notified, run in the background: agent-sync wait {delegation}")
 
 
-def run(args) -> int:
-    """CLI entry: args has .list, .task, .model, .project, .here, .json."""
-    if args.list:
-        return list_models(args.json)
+def _refuse_nested() -> None:
     if os.environ.get("AGENT_SYNC_DELEGATED"):
         raise DelegationError(
             "nested delegation: AGENT_SYNC_DELEGATED is set; "
             "a delegated session cannot delegate"
         )
-    config = load_providers()
-    model = args.model or config["default_model"]
+
+
+def _provider_of(config: dict, model: str) -> tuple[str, dict]:
     if model not in config["model_provider"]:
         raise DelegationError(
             f"unknown model: {model} (see 'agent-sync delegate --list')"
         )
-    provider = config["providers"][config["model_provider"][model]]
+    name = config["model_provider"][model]
+    return name, config["providers"][name]
+
+
+def _require_key(provider: dict) -> str | None:
+    if provider.get("native"):
+        return None
+    key = find_key(provider["key_env"])
+    if not key:
+        raise DelegationError(
+            f"{provider['key_env']} is not configured "
+            "(set it in the environment or in your user environment variables)"
+        )
+    return key
+
+
+def start(model: str, project_arg: str | None) -> int:
+    """Run a main session on any model in this terminal. Unlike a delegated
+    session it has no task, and may delegate."""
+    _refuse_nested()
+    config = load_providers()
+    name, provider = _provider_of(config, model)
+    project = resolve_project(project_arg)
+    claude = find_claude(project, Path.cwd())
+    key = _require_key(provider)
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise DelegationError("start needs a terminal; run it there yourself")
+    env = build_claude_env(provider, model, key, delegated=False)
+    with _session_slot(config, name):
+        _print_trust(project, provider)
+        return _run_claude([str(claude), "--model", model], claude, project, env)
+
+
+def run(args) -> int:
+    """CLI entry: args has .list, .task, .model, .project, .here, .json."""
+    if args.list:
+        return list_models(args.json)
+    _refuse_nested()
+    config = load_providers()
+    model = args.model or config["default_model"]
+    provider_name, provider = _provider_of(config, model)
     project = resolve_project(args.project)
     cwd = Path.cwd()
     claude = find_claude(project, cwd)
@@ -552,12 +671,7 @@ def run(args) -> int:
     check_cmd_task_path(claude, args.task)
     task, task_rel = resolve_task(args.task, project, cwd)
     check_cmd_task_path(claude, str(task), task_rel)
-    key = find_key(provider["key_env"])
-    if not key:
-        raise DelegationError(
-            f"{provider['key_env']} is not configured "
-            "(set it in the environment or in your user environment variables)"
-        )
+    key = _require_key(provider)
     # Reporting completion needs an AgentSync project.
     delegation = None
     if (project / ".agent-sync" / "config.json").is_file():
@@ -568,7 +682,8 @@ def run(args) -> int:
         # console) returns when claude exits.
         pause = bool(os.environ.get(WINDOW_ENV))
         return run_here(
-            task_rel, model, provider, key, claude, project, pause, delegation
+            task_rel, model, provider, key, claude, project, pause, delegation,
+            _session_slot(config, provider_name),
         )
     cmd = here_command(task, model, project, delegation)
     if _IS_WINDOWS:

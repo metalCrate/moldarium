@@ -5,7 +5,8 @@ description: Delegate bounded implementation, testing, repository exploration an
 
 # External agent delegation
 
-Claude remains the primary architect and integration agent.
+The main session, whichever model runs it, remains the primary architect and
+integration agent. It is called "you" below.
 
 ## Available models
 
@@ -13,6 +14,12 @@ Run `agent-sync delegate --list` to see the models, their roles, the default
 model and whether each provider key is configured. Select a model by its
 listed role; when no role fits better, use the default. Always pass the
 selected model explicitly with `--model`; never rely on the default.
+
+If you are not a Claude model yourself, suggest a review by `opus` before
+accepting substantial work. It uses the user's Claude subscription.
+
+Providers have session limits. If one is reached, the new window waits and
+starts by itself when another session ends. Do not relaunch it.
 
 ## When to delegate
 
@@ -99,5 +106,5 @@ indefinitely for completion.
 
 External agent results are advisory until reviewed.
 
-Claude retains responsibility for architectural
+You retain responsibility for architectural
 consistency and integration.
