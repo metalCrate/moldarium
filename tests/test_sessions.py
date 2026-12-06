@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from agent_sync import delegate, locks
+from agent_sync import delegate, locks, main_session
 from agent_sync.errors import DelegationError
 
 HOLD = (
@@ -116,15 +116,15 @@ def launched(home, monkeypatch):
         delegate, "_run_claude",
         lambda args, claude, project, env: calls.append((args, env)) or 7,
     )
-    monkeypatch.setattr(sys, "stdin", type("Tty", (), {"isatty": lambda self: True})())
-    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(main_session, "_has_terminal", lambda: True)
     return calls
 
 
 def test_main_session_may_delegate(launched, project_root):
-    assert delegate.start("qwen4-max", str(project_root)) == 7
+    assert main_session.start("qwen4-max", str(project_root)) == 7
     (args, env), = launched
-    assert args == ["claude.exe", "--model", "qwen4-max"]
+    session_id = main_session.load(project_root)[0]["id"]
+    assert args == ["claude.exe", "--model", "qwen4-max", "--session-id", session_id]
     assert env["ANTHROPIC_MODEL"] == "qwen4-max" and env["ANTHROPIC_AUTH_TOKEN"] == "fake"
     assert "AGENT_SYNC_DELEGATED" not in env
 
@@ -133,8 +133,89 @@ def test_start_is_refused_without_terminal_or_when_delegated(launched, project_r
     with monkeypatch.context() as m:
         m.setenv("AGENT_SYNC_DELEGATED", "1")
         with pytest.raises(DelegationError, match="nested"):
-            delegate.start("opus", str(project_root))
-    monkeypatch.setattr(sys.stdin.__class__, "isatty", lambda self: False)
+            main_session.start("opus", str(project_root))
+    monkeypatch.setattr(main_session, "_has_terminal", lambda: False)
     with pytest.raises(DelegationError, match="terminal"):
-        delegate.start("opus", str(project_root))
+        main_session.start("opus", str(project_root))
     assert launched == []
+
+
+def talk(home, session_id, profile=".claude-qwen", kind="assistant"):
+    folder = home / profile / "projects" / "p"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{session_id}.jsonl").write_text('{"type":"%s"}\n' % kind)
+
+
+def answers(monkeypatch, *values):
+    left = list(values)
+    monkeypatch.setattr("builtins.input", lambda prompt: left.pop(0))
+    return left
+
+
+def test_menu_and_resume_with_settings(capsys, launched, home, project_root, monkeypatch):
+    root = str(project_root)
+    models = list(delegate.load_providers()["model_provider"])
+    number = str(models.index("qwen4-max") + 1)
+    left = answers(monkeypatch, "99", number, "3", "2")
+    assert main_session.start(None, root) == 7 and left == []
+    settings = ["--permission-mode", "plan", "--effort", "medium"]
+    first = launched[0][0][4]
+    assert launched[0][0] == ["claude.exe", "--model", "qwen4-max", "--session-id", first, *settings]
+    assert "resume the last" not in capsys.readouterr().out
+    talk(home, first)
+
+    # Enter keeps the last values, in a new session, in which nothing is said.
+    answers(monkeypatch, "", "", "")
+    main_session.start(None, root)
+    assert launched[1][0][2:4] == ["qwen4-max", "--session-id"]
+    assert launched[1][0][4] != first and launched[1][0][5:] == settings
+    talk(home, launched[1][0][4], kind="user")
+
+    resumed = ["claude.exe", "--model", "qwen4-max", "--resume", first, *settings]
+    main_session.start(None, root, resume=True)
+    answers(monkeypatch, "r")
+    main_session.start(None, root)
+    assert launched[2][0] == launched[3][0] == resumed
+    main_session.start("glm-5.4", root, resume=True, effort="max")
+    assert launched[4][0] == [
+        "claude.exe", "--model", "glm-5.4", "--resume", first,
+        "--permission-mode", "plan", "--effort", "max",
+    ]
+    with pytest.raises(DelegationError, match="no earlier"):
+        main_session.start("opus", root, resume=True)
+
+
+def test_cancelled_menu_starts_nothing(launched, project_root, monkeypatch):
+    def cancel(prompt):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", cancel)
+    assert main_session.start(None, str(project_root)) == 1
+    assert launched == [] and main_session.load(project_root) == []
+
+
+def test_hook_follows_clear_but_not_nested_sessions(launched, project_root, monkeypatch):
+    from agent_sync import hooks
+
+    main_session.start("qwen4-max", str(project_root), effort="high")
+    monkeypatch.setenv(main_session.MAIN_ENV, launched[0][1][main_session.MAIN_ENV])
+    first = main_session.load(project_root)[0]
+    for source, digit in (("clear", "1"), ("startup", "2")):
+        event = {
+            "hook_event_name": "SessionStart", "source": source, "cwd": str(project_root),
+            "session_id": f"{digit * 8}-1111-1111-1111-111111111111",
+        }
+        hooks.handle(json.dumps(event).encode())
+    cleared = {**first, "id": "11111111-1111-1111-1111-111111111111"}
+    assert main_session.load(project_root) == [cleared, first]
+
+
+def test_damaged_or_unsafe_records_are_ignored(home, project_root):
+    path = main_session._store(project_root)
+    path.parent.mkdir(parents=True)
+    entry = {"id": "11111111-1111-1111-1111-111111111111", "model": "opus"}
+    bad = [{**entry, "id": "--x"}, {**entry, "permission_mode": "bypassPermissions"}, 3]
+    path.write_text(json.dumps([*bad, entry]))
+    assert main_session.load(project_root) == [entry]
+    path.write_text("{bad")
+    assert main_session.load(project_root) == []

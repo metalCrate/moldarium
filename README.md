@@ -22,6 +22,15 @@ they never break a session (every failure exits 0 and is logged).
 `agent-sync hooks uninstall` removes them. `agent-sync guide` documents all
 commands.
 
+## Quick start
+
+```
+agent-sync start             # choose the main model and settings
+agent-sync start --resume    # continue where you left off
+```
+
+For models other than Claude, set up the provider key first.
+
 ## Provider key setup
 
 Keys are read from environment variables (on Windows also from your user
@@ -66,14 +75,25 @@ handoff and the diff. Delegated sessions cannot delegate again.
 Code, it wakes the delegating session. `finish` is the only command that a
 delegated session may run without a permission prompt.
 
-## Main session on another model
+## Main session
+
+`agent-sync start` runs Claude Code in your terminal. It asks for the model,
+permission mode and effort; Enter keeps the values of your last session in this
+project. To skip the questions:
 
 ```
-agent-sync start --model qwen4-max
+agent-sync start --model qwen4-max --permission-mode plan --effort high
 ```
 
-This runs Claude Code in your terminal on that model. It may delegate, also to
-your normal Claude (`--model opus` or `sonnet`, using your Claude login).
+A main session may delegate to any model, including your normal Claude
+(`opus` or `sonnet`, using your Claude login). Other providers may not support
+every effort level or the `auto` permission mode.
+
+`agent-sync start --resume` continues the last main session of this project
+with the settings it was started with. Options you add override them, but a
+conversation cannot move to another provider. Changes made inside Claude Code,
+such as `/model`, are not remembered. With the hooks installed, `/clear` and
+`/resume` are followed. Settings are stored in `~/.agent-sync/sessions`.
 
 ## Session limit
 

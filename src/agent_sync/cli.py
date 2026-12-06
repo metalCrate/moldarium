@@ -97,7 +97,9 @@ SessionStart hook); the commands below pick it up automatically, or take
    agent-sync delegate --list
    agent-sync delegate --task Docs/Tasks/TASK-007.md --model qwen4-max
    agent-sync delegate --task Docs/Tasks/REVIEW-007.md --model opus
+   agent-sync start
    agent-sync start --model qwen4-max
+   agent-sync start --resume
    agent-sync wait 0123456789ab
    agent-sync finish "Added the parser; all tests pass"
    agent-sync skill install
@@ -362,7 +364,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "start", help="run a main Claude Code session on any configured model",
         allow_abbrev=False,
     )
-    p_main.add_argument("--model", required=True, metavar="M")
+    p_main.add_argument("--model", default=None, metavar="M", help="default: ask")
+    p_main.add_argument(
+        "--resume", action="store_true",
+        help="continue this project's last main session with its settings",
+    )
+    p_main.add_argument(
+        "--permission-mode", choices=("manual", "acceptEdits", "plan", "auto")
+    )
+    p_main.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"))
     p_main.add_argument("--project", default=None, metavar="DIR")
 
     p_finish = sub.add_parser(
@@ -673,9 +683,11 @@ def _dispatch(args: argparse.Namespace) -> int:
         return delegate.run(args)
 
     if args.command == "start":
-        from . import delegate
+        from . import main_session
 
-        return delegate.start(args.model, args.project)
+        return main_session.start(
+            args.model, args.project, args.resume, args.permission_mode, args.effort
+        )
 
     if args.command == "skill":
         from . import delegate

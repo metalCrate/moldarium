@@ -245,6 +245,13 @@ def _session_start(data: dict) -> dict | None:
     sid = _session_id(data)
     if root is None or sid is None:
         return None
+    if os.environ.get("AGENT_SYNC_MAIN"):
+        try:
+            from . import main_session
+
+            main_session.on_session_start(data)
+        except Exception as exc:  # must not cost the session its snapshot
+            _log(root, "SessionStart", sid, f"main session not remembered: {exc}")
     return _start_flow(data, root, sid, "SessionStart")
 
 

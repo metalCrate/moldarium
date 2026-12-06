@@ -639,23 +639,6 @@ def _require_key(provider: dict) -> str | None:
     return key
 
 
-def start(model: str, project_arg: str | None) -> int:
-    """Run a main session on any model in this terminal. Unlike a delegated
-    session it has no task, and may delegate."""
-    _refuse_nested()
-    config = load_providers()
-    name, provider = _provider_of(config, model)
-    project = resolve_project(project_arg)
-    claude = find_claude(project, Path.cwd())
-    key = _require_key(provider)
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise DelegationError("start needs a terminal; run it there yourself")
-    env = build_claude_env(provider, model, key, delegated=False)
-    with _session_slot(config, name):
-        _print_trust(project, provider)
-        return _run_claude([str(claude), "--model", model], claude, project, env)
-
-
 def run(args) -> int:
     """CLI entry: args has .list, .task, .model, .project, .here, .json."""
     if args.list:
