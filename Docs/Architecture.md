@@ -48,3 +48,11 @@ Binding decisions for M1-M4 (first usable version). Background: `AgentSync_Proje
 **D14. Unreadable paths.** A scan carries over the last known state of a file or directory it cannot read. `diff` ignores paths unreadable in the new snapshot and compares the carried-over state of paths unreadable in the old one, so an edit made while a file was locked is reported later, not lost. This replaces the rule in TASK-002.
 
 **D15. Change detection.** Baselines and claims are stored per worktree. An event from a session or the user claims the current content of its `changed_files`; changed content without a matching claim becomes one `external_change_detected` event. The baseline `version` increments only when the snapshot changes, so quiet detections never conflict. A claim made after a scan started survives that detection. This replaces the version rule in TASK-003.
+
+**D16. Knowledge records** live in the database, with every revision kept in an append-only table. Each write replaces the whole record and must name the current revision; a stale write is rejected. Markdown files in `.agent-sync/knowledge/` stay hand-written. `.agent-sync/export/records.json` is an explicit export for version control, never read automatically and excluded from scanning.
+
+**D17. `disputed` is derived, not stored.** A record is disputed while an active record lists it in `contradicts`. Neither record is overwritten, and an agent cannot strip an accepted decision of its status by disagreeing with it. Active means not `superseded` or `invalidated`.
+
+**D18. Review flags are derived.** A record needs review if it is disputed, or if an event after its latest revision names it in `invalidates` or changes one of its `files`. Flags never change the record.
+
+**D19. Reserved event types.** `knowledge_updated` and `decision_*` are created only by knowledge writes, and `external_change_detected` only by detection. `publish` rejects them.
