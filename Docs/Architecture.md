@@ -42,3 +42,7 @@ Binding decisions for M1-M4 (first usable version). Background: `AgentSync_Proje
 **D11. Timestamps** are UTC ISO 8601 ending in `Z`. Stored paths are project-relative with `/`.
 
 **D12. Text input** is decoded as `utf-8-sig`, from files and stdin bytes. Output is UTF-8.
+
+**D13. Knowledge files** live in `.agent-sync/knowledge/`, not in the project root.
+
+**D14. Unreadable paths.** A scan carries over the last known state of a file or directory it cannot read. `diff` ignores paths unreadable in the new snapshot and compares the carried-over state of paths unreadable in the old one, so an edit made while a file was locked is reported later, not lost. This replaces the rule in TASK-002.

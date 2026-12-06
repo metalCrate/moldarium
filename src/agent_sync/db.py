@@ -1,0 +1,166 @@
+"""SQLite connection, transactions and migrations (architecture D3, D4)."""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+from .errors import DatabaseError
+
+SCHEMA_VERSION = 1
+
+# Ordered migrations. MIGRATIONS[i] upgrades user_version from i to i+1.
+# Each migration is a list of individual statements (triggers keep their
+# internal semicolons) applied inside one BEGIN IMMEDIATE transaction.
+_M1: list[str] = [
+    """
+    CREATE TABLE sessions (
+        session_id TEXT PRIMARY KEY,
+        agent      TEXT NOT NULL,
+        provider   TEXT,
+        model      TEXT,
+        cursor     INTEGER NOT NULL,
+        started_at TEXT NOT NULL,
+        ended_at   TEXT
+    )
+    """,
+    """
+    CREATE TABLE events (
+        event_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        schema_version    INTEGER NOT NULL,
+        type              TEXT NOT NULL,
+        timestamp         TEXT NOT NULL,
+        author_kind       TEXT NOT NULL,
+        author_provider   TEXT,
+        author_model      TEXT,
+        author_session_id TEXT REFERENCES sessions(session_id),
+        system            TEXT,
+        summary           TEXT NOT NULL,
+        details           TEXT,
+        changed_files     TEXT NOT NULL,
+        invalidates       TEXT NOT NULL,
+        "references"      TEXT NOT NULL,
+        base_revision     INTEGER,
+        verification      TEXT,
+        priority          TEXT NOT NULL,
+        idempotency_key   TEXT UNIQUE,
+        content_json      TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+    BEGIN
+        SELECT RAISE(ABORT, 'events are append-only (UPDATE)');
+    END
+    """,
+    """
+    CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+    BEGIN
+        SELECT RAISE(ABORT, 'events are append-only (DELETE)');
+    END
+    """,
+    "CREATE INDEX events_author_session ON events(author_session_id)",
+]
+
+MIGRATIONS: list[list[str]] = [_M1]
+
+
+def connect(db_path: Path) -> sqlite3.Connection:
+    """Open (creating if needed) the database with WAL, FKs and busy timeout."""
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
+    _enable_wal(conn)
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    """Switch to WAL, retrying on lock contention.
+
+    ``PRAGMA journal_mode = WAL`` needs a brief exclusive lock and does not
+    honour busy_timeout, so simultaneous first opens of a fresh database can
+    fail with 'database is locked'. Retry with backoff for up to 5 seconds.
+    """
+    deadline = time.monotonic() + 5.0
+    delay = 0.01
+    while True:
+        try:
+            mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
+                raise
+            mode = None
+        if mode is not None and str(mode).lower() == "wal":
+            return
+        if time.monotonic() >= deadline:
+            raise DatabaseError(
+                f"could not enable WAL journal mode (last result: {mode!r})"
+            )
+        time.sleep(delay)
+        delay = min(delay * 2, 0.2)
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """Apply ordered migrations atomically. Refuse a newer database untouched."""
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version > SCHEMA_VERSION:
+        raise DatabaseError(
+            f"database schema version {version} is newer than the supported "
+            f"version {SCHEMA_VERSION}; refusing to modify it"
+        )
+    for target in range(version + 1, SCHEMA_VERSION + 1):
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # Re-check under the write lock: another process may have migrated.
+            current = conn.execute("PRAGMA user_version").fetchone()[0]
+            if current > SCHEMA_VERSION:
+                raise DatabaseError(
+                    f"database schema version {current} is newer than the "
+                    f"supported version {SCHEMA_VERSION}; refusing to modify it"
+                )
+            if current >= target:
+                conn.execute("COMMIT")
+                continue
+            try:
+                for statement in MIGRATIONS[target - 1]:
+                    conn.execute(statement)
+                conn.execute(f"PRAGMA user_version = {target}")
+            except sqlite3.Error as exc:
+                raise DatabaseError(
+                    f"migration to schema version {target} failed: {exc}"
+                ) from exc
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+
+def open_database(db_path: Path) -> sqlite3.Connection:
+    """Connect and migrate; closes the connection if migration fails."""
+    conn = connect(db_path)
+    try:
+        migrate(conn)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """Run a block inside BEGIN IMMEDIATE, committing or rolling back."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise

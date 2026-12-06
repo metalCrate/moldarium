@@ -1,0 +1,327 @@
+"""The AgentSync class: the only API that CLI, hooks and MCP call (M1)."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from pathlib import Path
+from types import TracebackType
+
+from .db import open_database, transaction
+from .errors import ConflictError, ValidationError
+from .models import (
+    PUBLISH_AUTHOR_KINDS,
+    Author,
+    Event,
+    PublishResult,
+    Session,
+    SessionStatus,
+    Status,
+    canonical_content,
+    is_int,
+    utc_now,
+    validate_event,
+)
+from .paths import database_path, find_root
+
+_CONFIG_JSON = json.dumps({"schema_version": 1}, indent=2) + "\n"
+_SYSTEMS_JSON = (
+    json.dumps({"schema_version": 1, "systems": {}}, indent=2) + "\n"
+)
+_INIT_FILES = {
+    ".agent-sync/config.json": _CONFIG_JSON,
+    ".agent-sync/.gitignore": "runtime/\n",
+    ".agent-sync/knowledge/project.md": "# Project knowledge\n",
+    ".agent-sync/knowledge/constraints.md": "# Constraints\n",
+    ".agent-sync/knowledge/open-questions.md": "# Open questions\n",
+    ".agent-sync/knowledge/systems.json": _SYSTEMS_JSON,
+}
+
+
+def _write_if_missing(path: Path, text: str) -> None:
+    """Create a file only if absent; never overwrite (also race-safe)."""
+    try:
+        with open(path, "x", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+    except FileExistsError:
+        pass
+
+
+class AgentSync:
+    def __init__(self, root: Path, db_path: Path, conn) -> None:
+        self.root = root
+        self.db_path = db_path
+        self._conn = conn
+
+    # -- lifecycle ---------------------------------------------------------
+
+    @classmethod
+    def init(cls, root: Path) -> "AgentSync":
+        """Create the project skeleton and database; never overwrite files."""
+        root = Path(root).expanduser().resolve()
+        (root / ".agent-sync" / "knowledge").mkdir(parents=True, exist_ok=True)
+        for relpath, text in _INIT_FILES.items():
+            _write_if_missing(root / relpath, text)
+        db_path = database_path(root)
+        conn = open_database(db_path)
+        return cls(root, db_path, conn)
+
+    @classmethod
+    def open(cls, start: Path | None = None) -> "AgentSync":
+        """Find the project root from *start* (default cwd) and open its db."""
+        root = find_root(start)
+        db_path = database_path(root)
+        conn = open_database(db_path)
+        return cls(root, db_path, conn)
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> "AgentSync":
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    # -- sessions ----------------------------------------------------------
+
+    def register_session(
+        self,
+        agent: str,
+        *,
+        session_id: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> Session:
+        if not isinstance(agent, str) or not agent.strip():
+            raise ValidationError("agent", "must be a non-blank string")
+        if session_id is not None and (
+            not isinstance(session_id, str) or not session_id.strip()
+        ):
+            raise ValidationError("session_id", "must be a non-blank string")
+        for name, value in (("provider", provider), ("model", model)):
+            if value is not None and not isinstance(value, str):
+                raise ValidationError(name, "must be a string")
+        sid = session_id if session_id is not None else str(uuid.uuid4())
+        with transaction(self._conn):
+            row = self._session_row(sid, required=False)
+            if row is not None:
+                if row["agent"] != agent:
+                    raise ValidationError(
+                        "agent",
+                        f"session {sid!r} is already registered to agent "
+                        f"{row['agent']!r}",
+                    )
+                # Reopen an ended session; fill in or update provider/model.
+                self._conn.execute(
+                    "UPDATE sessions SET provider = ?, model = ?, "
+                    "ended_at = NULL WHERE session_id = ?",
+                    (
+                        provider if provider is not None else row["provider"],
+                        model if model is not None else row["model"],
+                        sid,
+                    ),
+                )
+            else:
+                # D6: inherit the highest cursor of any earlier session with
+                # the same agent label, or 0.
+                cursor = self._conn.execute(
+                    "SELECT COALESCE(MAX(cursor), 0) FROM sessions "
+                    "WHERE agent = ?",
+                    (agent,),
+                ).fetchone()[0]
+                self._conn.execute(
+                    "INSERT INTO sessions (session_id, agent, provider, model, "
+                    "cursor, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
+                    (sid, agent, provider, model, cursor, utc_now()),
+                )
+        return self.get_session(sid)
+
+    def end_session(self, session_id: str) -> Session:
+        with transaction(self._conn):
+            row = self._session_row(session_id)
+            if row["ended_at"] is None:
+                self._conn.execute(
+                    "UPDATE sessions SET ended_at = ? WHERE session_id = ?",
+                    (utc_now(), session_id),
+                )
+        return self.get_session(session_id)
+
+    def get_session(self, session_id: str) -> Session:
+        return Session.from_row(self._session_row(session_id))
+
+    def _session_row(self, session_id: str, required: bool = True):
+        row = self._conn.execute(
+            "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        if row is None and required:
+            raise ValidationError(
+                "session_id", f"unknown session {session_id!r}"
+            )
+        return row
+
+    # -- events ------------------------------------------------------------
+
+    def publish_event(
+        self,
+        event: dict,
+        *,
+        session_id: str | None = None,
+        author_kind: str = "unknown",
+    ) -> PublishResult:
+        if author_kind not in PUBLISH_AUTHOR_KINDS:
+            raise ValidationError(
+                "author_kind",
+                "must be one of: " + ", ".join(PUBLISH_AUTHOR_KINDS),
+            )
+        if session_id is not None and author_kind != "unknown":
+            raise ValidationError(
+                "author_kind",
+                "cannot combine session_id with an explicit author_kind",
+            )
+        normalized = validate_event(event)
+        content = canonical_content(normalized)
+        with transaction(self._conn):
+            revision = self._revision()
+            base = normalized["base_revision"]
+            if base is not None and base > revision:
+                raise ValidationError(
+                    "base_revision",
+                    f"must be between 0 and the current revision {revision}",
+                )
+            if session_id is not None:
+                row = self._session_row(session_id)
+                author = Author(
+                    kind="agent",
+                    provider=row["provider"],
+                    model=row["model"],
+                    session_id=row["session_id"],
+                )
+            else:
+                author = Author(kind=author_kind)
+            key = normalized["idempotency_key"]
+            if key is not None:
+                existing = self._conn.execute(
+                    "SELECT * FROM events WHERE idempotency_key = ?", (key,)
+                ).fetchone()
+                if existing is not None:
+                    # D5: compare the normalized input and the author.
+                    same_author = (
+                        existing["author_kind"] == author.kind
+                        and existing["author_provider"] == author.provider
+                        and existing["author_model"] == author.model
+                        and existing["author_session_id"] == author.session_id
+                    )
+                    if existing["content_json"] == content and same_author:
+                        return PublishResult(Event.from_row(existing), False)
+                    raise ConflictError(
+                        f"idempotency_key {key!r} was already used with "
+                        "different content or a different author"
+                    )
+            cursor = self._conn.execute(
+                "INSERT INTO events (schema_version, type, timestamp, "
+                "author_kind, author_provider, author_model, author_session_id, "
+                'system, summary, details, changed_files, invalidates, "references", '
+                "base_revision, verification, priority, idempotency_key, "
+                "content_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    normalized["schema_version"],
+                    normalized["type"],
+                    utc_now(),
+                    author.kind,
+                    author.provider,
+                    author.model,
+                    author.session_id,
+                    normalized["system"],
+                    normalized["summary"],
+                    normalized["details"],
+                    json.dumps(normalized["changed_files"], ensure_ascii=False),
+                    json.dumps(normalized["invalidates"], ensure_ascii=False),
+                    json.dumps(normalized["references"], ensure_ascii=False),
+                    normalized["base_revision"],
+                    (
+                        json.dumps(normalized["verification"], ensure_ascii=False)
+                        if normalized["verification"] is not None
+                        else None
+                    ),
+                    normalized["priority"],
+                    key,
+                    content,
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM events WHERE event_id = ?", (cursor.lastrowid,)
+            ).fetchone()
+        return PublishResult(Event.from_row(row), True)
+
+    def get_events(
+        self, *, since: int = 0, limit: int | None = None
+    ) -> list[Event]:
+        if not is_int(since) or since < 0:
+            raise ValidationError("since", "must be a non-negative integer")
+        if limit is not None and (not is_int(limit) or limit < 1):
+            raise ValidationError("limit", "must be a positive integer")
+        sql = "SELECT * FROM events WHERE event_id > ? ORDER BY event_id"
+        params: list = [since]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        rows = self._conn.execute(sql, params).fetchall()
+        return [Event.from_row(row) for row in rows]
+
+    def get_updates(self, session_id: str) -> list[Event]:
+        """D7: events past the session's cursor that it did not author."""
+        row = self._session_row(session_id)
+        rows = self._conn.execute(
+            "SELECT * FROM events WHERE event_id > ? "
+            "AND (author_session_id IS NULL OR author_session_id <> ?) "
+            "ORDER BY event_id",
+            (row["cursor"], session_id),
+        ).fetchall()
+        return [Event.from_row(r) for r in rows]
+
+    def acknowledge(self, session_id: str, event_id: int) -> Session:
+        if not is_int(event_id) or event_id < 0:
+            raise ValidationError(
+                "event_id", "must be a non-negative integer"
+            )
+        with transaction(self._conn):
+            row = self._session_row(session_id)
+            revision = self._revision()
+            if event_id > revision:
+                raise ValidationError(
+                    "event_id",
+                    f"cannot acknowledge past the current revision {revision}",
+                )
+            # At or below the cursor: no-op. The cursor never moves back.
+            if event_id > row["cursor"]:
+                self._conn.execute(
+                    "UPDATE sessions SET cursor = ? WHERE session_id = ?",
+                    (event_id, session_id),
+                )
+        return self.get_session(session_id)
+
+    def status(self) -> Status:
+        revision = self._revision()
+        rows = self._conn.execute(
+            "SELECT * FROM sessions ORDER BY started_at, session_id"
+        ).fetchall()
+        sessions = []
+        for row in rows:
+            unseen = self._conn.execute(
+                "SELECT COUNT(*) FROM events WHERE event_id > ? "
+                "AND (author_session_id IS NULL OR author_session_id <> ?)",
+                (row["cursor"], row["session_id"]),
+            ).fetchone()[0]
+            sessions.append(SessionStatus(Session.from_row(row), unseen))
+        return Status(revision, sessions)
+
+    def _revision(self) -> int:
+        return self._conn.execute(
+            "SELECT COALESCE(MAX(event_id), 0) FROM events"
+        ).fetchone()[0]
