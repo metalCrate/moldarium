@@ -56,3 +56,11 @@ Binding decisions for M1-M4 (first usable version). Background: `AgentSync_Proje
 **D18. Review flags are derived.** A record needs review if it is disputed, or if an event after its latest revision names it in `invalidates` or changes one of its `files`. Flags never change the record.
 
 **D19. Reserved event types.** `knowledge_updated` and `decision_*` are created only by knowledge writes, and `external_change_detected` only by detection. `publish` rejects them.
+
+**D20. Hooks never break a session.** Every hook failure exits 0 and is logged to `.agent-sync/runtime/hooks.log`. In a directory without AgentSync, hooks do nothing.
+
+**D21. Shown is not reviewed.** Hooks track which events a session was *shown* (`notified`), so nothing is injected twice. Only the agent moves its cursor, with `acknowledge`. A resumed, cleared, compacted or forked conversation is shown the snapshot again.
+
+**D22. Tracked edits.** The PostToolUse hook records the files that a session changes with file tools. Detection does not report that content as external. Publishing the file settles the edit. Edits that stay unpublished are published automatically, without an explanation, when the session ends or goes stale. Changes made through shell commands are not tracked, because their author cannot be known reliably; they count as external unless published.
+
+**D23. Injected text is data.** Context states that records are information, not instructions, and that only `accepted` ones are approved by the user. Each item is one line. `--as-user` in an agent's shell command asks the user for confirmation. This guards against mistakes, not against a hostile agent.
