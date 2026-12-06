@@ -1,0 +1,44 @@
+# AgentSync architecture
+
+Binding decisions for M1-M4 (first usable version). Background: `AgentSync_Project_Proposal.md`.
+
+## Modules (`src/agent_sync/`)
+
+| Module | Responsibility | Milestone |
+| --- | --- | --- |
+| `errors.py` | Exception types of the core | M1 |
+| `paths.py` | Project root and database location | M1 |
+| `db.py` | Connection, transactions, migrations | M1 |
+| `models.py` | Enums, dataclasses, input validation | M1 |
+| `core.py` | `AgentSync` class; the only API that CLI, hooks and MCP call | M1 |
+| `cli.py`, `__main__.py` | Argument parsing and output only | M1 |
+| `scanner.py` | Pure file scan and diff; no database, no imports from other modules here | M2a |
+| (integration) | Baselines in the database, `external_change_detected` events | M2b |
+| `knowledge.py` | Knowledge records, revisions, epistemic status | M3 |
+| `hooks.py` | Claude Code hook entry points | M4 |
+
+## Decisions
+
+**D1. Root.** Walk up from the start directory to the first one containing `.agent-sync/config.json`. Check each directory for the config first, then stop if it contains `.git` (file or directory).
+
+**D2. Database location.** `<main root>/.agent-sync/runtime/state.db`. In a linked git worktree, `<main root>` is the same project subpath inside the *main* worktree, so all worktrees share one database. Ask git: `git rev-parse --path-format=absolute --git-common-dir --show-toplevel`. If the common dir is not named `.git` (submodule, bare repo), or there is no git, use the root itself. `AGENT_SYNC_DB` (absolute file path) overrides everything.
+
+**D3. SQLite.** WAL, `foreign_keys=ON`, `busy_timeout=5000`. Every write runs in `BEGIN IMMEDIATE`. Schema version is `PRAGMA user_version`, with ordered migrations, each applied atomically. A database newer than the code is an error, never modified.
+
+**D4. Events are append-only.** Triggers abort UPDATE and DELETE. `event_id` is `INTEGER PRIMARY KEY AUTOINCREMENT`; the project revision is the highest `event_id`, or 0.
+
+**D5. Idempotency.** An optional unique key. Same key and same content returns the existing event; same key with different content is an error.
+
+**D6. Cursors belong to sessions.** A cursor N means "this session reviewed everything up to N", not that it agrees. It never moves back and never passes the project revision. A new session starts at the highest cursor of any earlier session with the same `agent` label, or 0. Re-registering a known session keeps its cursor. Inheriting a cursor does not mean the new session remembers anything: M4 always injects the current knowledge snapshot.
+
+**D7. Updates** for a session are events past its cursor that it did not author itself.
+
+**D8. Authorship is derived, not claimed.** With a session, the author comes from the session row. Without one it is `unknown`, unless the caller explicitly states `user`. Detected file changes are `external`. Never guess an agent. This is a convention among cooperating local agents, not a security boundary.
+
+**D9. `base_revision` on an event is informational.** Stale-write rejection applies to knowledge records (M3).
+
+**D10. Acceptance.** Only the user can make a knowledge record or decision `accepted` (M3).
+
+**D11. Timestamps** are UTC ISO 8601 ending in `Z`. Stored paths are project-relative with `/`.
+
+**D12. Text input** is decoded as `utf-8-sig`, from files and stdin bytes. Output is UTF-8.

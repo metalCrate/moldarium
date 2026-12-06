@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-sync"
+version = "0.1.0"
+description = "Local-first, provider-agnostic project knowledge and synchronization for coding agents"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+agent-sync = "agent_sync.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_sync"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
