@@ -298,6 +298,7 @@ def _git_ignored(root: Path, rel: str) -> bool:
             env=env,
             capture_output=True,
             timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
         return False

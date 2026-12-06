@@ -69,6 +69,7 @@ def _main_worktree_root(root: Path) -> Path:
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
         return root

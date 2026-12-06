@@ -92,6 +92,18 @@ SessionStart hook); the commands below pick it up automatically, or take
    agent-sync session end
    agent-sync hooks install
    agent-sync hooks uninstall
+
+5. Delegate to an external coding agent (needs claude and a provider key)
+   agent-sync delegate --list
+   agent-sync delegate --task Docs/Tasks/TASK-007.md --model qwen4-max
+   agent-sync skill install
+   agent-sync skill uninstall
+   --list shows models, roles, the default and whether each key is set,
+   never a key value. delegate checks model, task, key and claude before
+   it opens an interactive window (Windows) or prints the --here command
+   to run in a terminal. skill install --force replaces a modified skill
+   file. Launching is not completion: verify the handoff and the actual
+   changes. A delegated session cannot delegate again.
 """
 
 
@@ -311,6 +323,46 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     hooks_sub.add_parser(
         "uninstall", help="remove AgentSync's hook entries", allow_abbrev=False
+    )
+
+    p_delegate = sub.add_parser(
+        "delegate", parents=[common],
+        help="launch an external coding agent against another provider",
+        allow_abbrev=False,
+    )
+    p_delegate.add_argument(
+        "--list", action="store_true",
+        help="show models, roles, the default and whether each key is set",
+    )
+    p_delegate.add_argument(
+        "--task", default=None, metavar="FILE",
+        help="task specification file inside the project",
+    )
+    p_delegate.add_argument("--model", default=None, metavar="M")
+    p_delegate.add_argument(
+        "--project", default=None, metavar="DIR",
+        help="project directory (default: the AgentSync root, else cwd)",
+    )
+    p_delegate.add_argument(
+        "--here", action="store_true",
+        help="run the agent in this terminal instead of opening a window",
+    )
+
+    p_skill = sub.add_parser(
+        "skill", help="manage the agent-sync-delegate skill", allow_abbrev=False
+    )
+    skill_sub = p_skill.add_subparsers(dest="skill_command", required=True)
+    p_skill_install = skill_sub.add_parser(
+        "install",
+        help="write .claude/skills/agent-sync-delegate/SKILL.md",
+        allow_abbrev=False,
+    )
+    p_skill_install.add_argument(
+        "--force", action="store_true",
+        help="replace a skill file that has other content",
+    )
+    skill_sub.add_parser(
+        "uninstall", help="remove an unmodified skill file", allow_abbrev=False
     )
 
     sub.add_parser(
@@ -568,6 +620,32 @@ def _dispatch(args: argparse.Namespace) -> int:
         else:
             path = installer.uninstall(root)
             print(f"removed AgentSync hooks from {path}")
+        return 0
+
+    if args.command == "delegate":
+        from . import delegate
+
+        if args.list:
+            if args.task or args.model or args.project or args.here:
+                raise UsageError(
+                    "delegate: --list cannot be combined with other flags"
+                )
+        elif not args.task:
+            raise UsageError("delegate: --task FILE is required (or --list)")
+        return delegate.run(args)
+
+    if args.command == "skill":
+        from . import delegate
+
+        root = find_root()
+        if args.skill_command == "install":
+            path, changed = delegate.skill_install(root, args.force)
+            print(f"{'installed' if changed else 'unchanged'}: {path}")
+        else:
+            path = delegate.skill_path(root)
+            existed = path.exists()
+            delegate.skill_uninstall(root)
+            print(f"removed {path}" if existed else f"no skill file at {path}")
         return 0
 
     with AgentSync.open() as sync:

@@ -271,6 +271,7 @@ def _run_git(root: Path, args: list[str], ok: tuple[int, ...] = (0,)) -> str:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=_GIT_TIMEOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired as exc:
         raise ScanError(f"git {args[0]} timed out after {_GIT_TIMEOUT}s") from exc

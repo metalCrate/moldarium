@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "default_model": "deepseek-v4.1-flash-1017",
+  "providers": {
+    "qwencloud": {
+      "base_url": "https://token-plan.maas.qwencloudapi.com/apps/anthropic",
+      "key_env": "QWENCLOUD_API_KEY",
+      "profile": "~/.claude-qwen",
+      "models": {
+        "deepseek-v4.1-flash-1017": "default; bounded fixes, regression tests, routine refactoring, repository exploration",
+        "qwen4-max": "difficult, well-specified implementation that spans multiple files",
+        "glm-5.4": "independent review, a second diagnosis, or a fresh attempt when the first model stalls"
+      }
+    }
+  }
+}

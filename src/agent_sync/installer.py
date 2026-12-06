@@ -51,6 +51,7 @@ def check_importable() -> bool:
             env=env,
             capture_output=True,
             timeout=60,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
         return False

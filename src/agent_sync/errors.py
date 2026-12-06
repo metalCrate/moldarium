@@ -47,3 +47,8 @@ class StaleWriteError(AgentSyncError):
 
 class DatabaseError(AgentSyncError):
     """Schema is newer than the code, or a migration failed."""
+
+
+class DelegationError(AgentSyncError):
+    """Delegation cannot start: missing key or claude, nested delegation,
+    an unsafe task path for a .cmd launcher, or a skill file conflict."""

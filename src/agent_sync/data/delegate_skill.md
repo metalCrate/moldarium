@@ -1,0 +1,99 @@
+---
+name: agent-sync-delegate
+description: Delegate bounded implementation, testing, repository exploration and independent review tasks to external coding agents through agent-sync delegate.
+---
+
+# External agent delegation
+
+Claude remains the primary architect and integration agent.
+
+## Available models
+
+Run `agent-sync delegate --list` to see the models, their roles, the default
+model and whether each provider key is configured. Select a model by its
+listed role; when no role fits better, use the default. Always pass the
+selected model explicitly with `--model`; never rely on the default.
+
+## When to delegate
+
+Consider delegation for:
+
+- Repository exploration
+- Independent code review
+- Bounded feature implementation
+- Unit and regression tests
+- Documentation
+- Routine refactoring
+- Alternative solution proposals
+
+Do not delegate architectural authority.
+
+Do not delegate when coordination overhead would
+outweigh the expected benefit.
+
+## Delegation procedure
+
+1. Inspect relevant implementation.
+2. Select a model by role from `agent-sync delegate --list`.
+3. Prepare a self-contained task specification.
+4. Identify relevant files and dependencies.
+5. Define scope, constraints and acceptance criteria.
+6. Save the task under Docs/Tasks/.
+7. Obtain user approval.
+8. Launch the external agent interactively:
+   `agent-sync delegate --task Docs/Tasks/TASK-XXX.md --model MODEL`
+   (add `--project DIR` when the project is not the current one).
+9. Wait for the user to confirm completion.
+10. Inspect its handoff and actual file changes.
+11. Verify the result before accepting it.
+
+## External launcher
+
+`agent-sync delegate` checks the model, task file, provider key and the
+`claude` executable before it opens anything. On Windows it opens a new
+console window running an interactive Claude Code session against the
+selected provider and returns at once; the window stays open until Enter
+is pressed after Claude exits. On other systems it prints the `--here`
+command for the user to run in a terminal.
+
+The task file must exist inside the project. Use paths relative to the
+project when possible. Launching prints that completion has not been
+verified: a launched window is not a finished task.
+
+## Task specification requirements
+
+Each task must contain:
+
+- Objective
+- Relevant files
+- Architectural constraints
+- Allowed modifications
+- Prohibited modifications
+- Acceptance criteria
+- Required tests
+- Expected handoff file
+
+## Security and coordination
+
+Never include API keys or credentials in tasks.
+
+Do not bypass tool permissions.
+
+Do not launch unattended or scheduled agents.
+
+Do not delegate recursively; a delegated session cannot delegate again.
+
+Do not permit simultaneous edits to overlapping files.
+
+Do not assume that launching an agent means that
+its task has completed.
+
+Do not automatically launch repeated agents or poll
+indefinitely for completion.
+
+## Responsibility
+
+External agent results are advisory until reviewed.
+
+Claude retains responsibility for architectural
+consistency and integration.
