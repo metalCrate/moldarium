@@ -343,6 +343,20 @@ def _scan_git(
     return files, unreadable
 
 
+def _hash_state(full: Path, size: int, mtime_ns: int, config: ScanConfig) -> FileState:
+    """Digest one regular file; shared by the scan and :func:`file_state`.
+
+    Raises ``OSError`` when the file cannot be read.
+    """
+    if size > config.max_hash_bytes:
+        return FileState(_stat_digest(size, mtime_ns), size, mtime_ns)
+    h = hashlib.sha256()
+    with open(full, "rb") as f:
+        while chunk := f.read(_CHUNK):
+            h.update(chunk)
+    return FileState(f"sha256:{h.hexdigest()}", size, mtime_ns)
+
+
 def _capture_file(
     full: Path,
     rel: str,
@@ -367,14 +381,7 @@ def _capture_file(
         ):
             return prev
 
-        if size > config.max_hash_bytes:
-            return FileState(_stat_digest(size, mtime_ns), size, mtime_ns)
-
-        h = hashlib.sha256()
-        with open(full, "rb") as f:
-            while chunk := f.read(_CHUNK):
-                h.update(chunk)
-        return FileState(f"sha256:{h.hexdigest()}", size, mtime_ns)
+        return _hash_state(full, size, mtime_ns, config)
     except (FileNotFoundError, NotADirectoryError):
         return None  # deleted, possibly during the scan
     except OSError:
@@ -463,6 +470,26 @@ def scan(
         files=files,
         unreadable=tuple(sorted(unreadable)),
     )
+
+
+def file_state(
+    root: Path, rel: str, config: ScanConfig = ScanConfig()
+) -> FileState | None:
+    """Return the current state of one project-relative file (TASK-003).
+
+    Shares the scan's hashing code and ``max_hash_bytes`` rule, but never
+    reuses a previous digest.  Returns ``None`` for a missing file (or one
+    that is not a regular file, like the scan); raises ``OSError`` for an
+    unreadable one.
+    """
+    full = Path(root) / rel
+    try:
+        st = full.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if not stat_module.S_ISREG(st.st_mode):
+        return None
+    return _hash_state(full, st.st_size, st.st_mtime_ns, config)
 
 
 # ---------------------------------------------------------------------------

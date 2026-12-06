@@ -12,6 +12,7 @@ from pathlib import Path
 from .core import AgentSync
 from .errors import AgentSyncError, NotInitializedError, UsageError
 from .models import Event, Session
+from .scanner import ScanError
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -51,6 +52,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "sync",
         parents=[common, session_flag],
         help="show updates for the session; does NOT acknowledge",
+    )
+
+    sub.add_parser(
+        "detect",
+        parents=[common],
+        help="scan for unpublished changes; record an external event",
     )
 
     p_changes = sub.add_parser("changes", parents=[common], help="list events")
@@ -168,6 +175,16 @@ def _dispatch(args: argparse.Namespace) -> int:
                 print(f"{len(events)} update(s) for session {sid}")
                 for event in events:
                     print(_event_line(event))
+        elif args.command == "detect":
+            result = sync.detect_changes()
+            if args.json:
+                _print_json(result.to_json())
+            else:
+                print(f"status: {result.status}")
+                if result.event is not None:
+                    print(_event_line(result.event))
+                if result.unreadable:
+                    print(f"unreadable: {len(result.unreadable)} path(s)")
         elif args.command == "changes":
             events = sync.get_events(since=args.since, limit=args.limit)
             if args.json:
@@ -215,7 +232,7 @@ def main(argv: list[str] | None = None) -> int:
     # D12: output is UTF-8 regardless of the console code page.
     for stream in (sys.stdout, sys.stderr):
         try:
-            stream.reconfigure(encoding="utf-8")
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
         except (AttributeError, ValueError):
             pass
     try:
@@ -225,6 +242,8 @@ def main(argv: list[str] | None = None) -> int:
     except UsageError as exc:
         return _fail(exc, 2)
     except AgentSyncError as exc:
+        return _fail(exc, 1)
+    except ScanError as exc:  # detect: the scan could not be completed
         return _fail(exc, 1)
     # ValueError: lone surrogates in text. OverflowError: integers beyond 64 bits.
     except (sqlite3.Error, OSError, ValueError, OverflowError) as exc:

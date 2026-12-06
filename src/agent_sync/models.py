@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
 from .errors import ValidationError
+from .scanner import ChangeSet
 
 EVENT_TYPES = frozenset(
     {
@@ -93,6 +95,10 @@ def _normalize_changed_path(path: str) -> str:
         raise ValidationError(
             "changed_files", f"'..' segments are not allowed: {path!r}"
         )
+    # "./a" and "a//b" must match the paths a scan reports.
+    normalized = posixpath.normpath(normalized)
+    if normalized == ".":
+        raise ValidationError("changed_files", f"not a file path: {path!r}")
     return normalized
 
 
@@ -396,4 +402,33 @@ class Status:
         return {
             "revision": self.revision,
             "sessions": [s.to_json() for s in self.sessions],
+        }
+
+
+DETECTION_STATUSES = ("baseline_created", "rebaselined", "unchanged", "changed")
+
+
+@dataclass(frozen=True)
+class DetectionResult:
+    """Outcome of ``AgentSync.detect_changes()`` (TASK-003, M2b).
+
+    ``changes`` holds only the unclaimed changes; ``event`` is the single
+    ``external_change_detected`` event they produced, or None.
+    """
+
+    status: str
+    event: Event | None
+    changes: ChangeSet
+    unreadable: tuple[str, ...] = ()
+
+    def to_json(self) -> dict:
+        return {
+            "status": self.status,
+            "event": self.event.to_json() if self.event is not None else None,
+            "changes": {
+                "added": list(self.changes.added),
+                "modified": list(self.changes.modified),
+                "deleted": list(self.changes.deleted),
+            },
+            "unreadable": list(self.unreadable),
         }

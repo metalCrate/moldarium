@@ -10,7 +10,7 @@ from typing import Iterator
 
 from .errors import DatabaseError
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # Ordered migrations. MIGRATIONS[i] upgrades user_version from i to i+1.
 # Each migration is a list of individual statements (triggers keep their
@@ -65,7 +65,32 @@ _M1: list[str] = [
     "CREATE INDEX events_author_session ON events(author_session_id)",
 ]
 
-MIGRATIONS: list[list[str]] = [_M1]
+# M2b (TASK-003): scan baselines and published-change claims.
+# ``worktree`` is os.path.normcase of the resolved project root: linked git
+# worktrees share one database but keep separate baselines and claims.
+# ``claims.path`` is stored normcased; ``digest`` NULL means the file does not
+# exist (a claimed deletion).
+_M2: list[str] = [
+    """
+    CREATE TABLE baselines (
+        worktree      TEXT PRIMARY KEY,
+        version       INTEGER NOT NULL,
+        scanned_at_ns INTEGER NOT NULL,
+        snapshot      BLOB NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE claims (
+        worktree TEXT NOT NULL,
+        path     TEXT NOT NULL,
+        digest   TEXT,
+        event_id INTEGER NOT NULL REFERENCES events(event_id),
+        PRIMARY KEY (worktree, path)
+    )
+    """,
+]
+
+MIGRATIONS: list[list[str]] = [_M1, _M2]
 
 
 def connect(db_path: Path) -> sqlite3.Connection:

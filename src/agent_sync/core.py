@@ -8,10 +8,17 @@ from pathlib import Path
 from types import TracebackType
 
 from .db import open_database, transaction
+from .detection import (
+    compute_claims,
+    detect_changes,
+    load_scan_config,
+    worktree_key,
+)
 from .errors import ConflictError, ValidationError
 from .models import (
     PUBLISH_AUTHOR_KINDS,
     Author,
+    DetectionResult,
     Event,
     PublishResult,
     Session,
@@ -45,6 +52,45 @@ def _write_if_missing(path: Path, text: str) -> None:
             handle.write(text)
     except FileExistsError:
         pass
+
+
+def _insert_event_row(conn, normalized: dict, author: Author, content: str):
+    """INSERT one validated event and return its row. Caller owns the
+    transaction; shared by publish_event and detection (M2b)."""
+    cursor = conn.execute(
+        "INSERT INTO events (schema_version, type, timestamp, "
+        "author_kind, author_provider, author_model, author_session_id, "
+        'system, summary, details, changed_files, invalidates, "references", '
+        "base_revision, verification, priority, idempotency_key, "
+        "content_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            normalized["schema_version"],
+            normalized["type"],
+            utc_now(),
+            author.kind,
+            author.provider,
+            author.model,
+            author.session_id,
+            normalized["system"],
+            normalized["summary"],
+            normalized["details"],
+            json.dumps(normalized["changed_files"], ensure_ascii=False),
+            json.dumps(normalized["invalidates"], ensure_ascii=False),
+            json.dumps(normalized["references"], ensure_ascii=False),
+            normalized["base_revision"],
+            (
+                json.dumps(normalized["verification"], ensure_ascii=False)
+                if normalized["verification"] is not None
+                else None
+            ),
+            normalized["priority"],
+            normalized["idempotency_key"],
+            content,
+        ),
+    )
+    return conn.execute(
+        "SELECT * FROM events WHERE event_id = ?", (cursor.lastrowid,)
+    ).fetchone()
 
 
 class AgentSync:
@@ -186,6 +232,19 @@ class AgentSync:
             )
         normalized = validate_event(event)
         content = canonical_content(normalized)
+        # M2b claims: a session (agent) or explicit user event claims its
+        # changed files. Digests are computed BEFORE the transaction; an
+        # idempotent retry below returns without storing any claim, and
+        # external/unknown authors never claim.
+        claims: dict[str, str | None] | None = None
+        if normalized["changed_files"] and (
+            session_id is not None or author_kind == "user"
+        ):
+            claims = compute_claims(
+                self.root,
+                normalized["changed_files"],
+                load_scan_config(self.root),
+            )
         with transaction(self._conn):
             revision = self._revision()
             base = normalized["base_revision"]
@@ -223,40 +282,18 @@ class AgentSync:
                         f"idempotency_key {key!r} was already used with "
                         "different content or a different author"
                     )
-            cursor = self._conn.execute(
-                "INSERT INTO events (schema_version, type, timestamp, "
-                "author_kind, author_provider, author_model, author_session_id, "
-                'system, summary, details, changed_files, invalidates, "references", '
-                "base_revision, verification, priority, idempotency_key, "
-                "content_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    normalized["schema_version"],
-                    normalized["type"],
-                    utc_now(),
-                    author.kind,
-                    author.provider,
-                    author.model,
-                    author.session_id,
-                    normalized["system"],
-                    normalized["summary"],
-                    normalized["details"],
-                    json.dumps(normalized["changed_files"], ensure_ascii=False),
-                    json.dumps(normalized["invalidates"], ensure_ascii=False),
-                    json.dumps(normalized["references"], ensure_ascii=False),
-                    normalized["base_revision"],
-                    (
-                        json.dumps(normalized["verification"], ensure_ascii=False)
-                        if normalized["verification"] is not None
-                        else None
-                    ),
-                    normalized["priority"],
-                    key,
-                    content,
-                ),
-            )
-            row = self._conn.execute(
-                "SELECT * FROM events WHERE event_id = ?", (cursor.lastrowid,)
-            ).fetchone()
+            row = _insert_event_row(self._conn, normalized, author, content)
+            if claims:
+                # Same transaction as the event: replace older claims.
+                worktree = worktree_key(self.root)
+                for path_key, digest in claims.items():
+                    self._conn.execute(
+                        "INSERT INTO claims (worktree, path, digest, event_id) "
+                        "VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(worktree, path) DO UPDATE SET "
+                        "digest = excluded.digest, event_id = excluded.event_id",
+                        (worktree, path_key, digest, row["event_id"]),
+                    )
         return PublishResult(Event.from_row(row), True)
 
     def get_events(
@@ -320,6 +357,13 @@ class AgentSync:
             ).fetchone()[0]
             sessions.append(SessionStatus(Session.from_row(row), unseen))
         return Status(revision, sessions)
+
+    # -- change detection (M2b) ----------------------------------------------
+
+    def detect_changes(self) -> DetectionResult:
+        """Scan for changes nobody published; record them as one external
+        event. See ``detection.py`` for the binding algorithm (TASK-003)."""
+        return detect_changes(self._conn, self.root)
 
     def _revision(self) -> int:
         return self._conn.execute(

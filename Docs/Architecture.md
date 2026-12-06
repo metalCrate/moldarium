@@ -46,3 +46,5 @@ Binding decisions for M1-M4 (first usable version). Background: `AgentSync_Proje
 **D13. Knowledge files** live in `.agent-sync/knowledge/`, not in the project root.
 
 **D14. Unreadable paths.** A scan carries over the last known state of a file or directory it cannot read. `diff` ignores paths unreadable in the new snapshot and compares the carried-over state of paths unreadable in the old one, so an edit made while a file was locked is reported later, not lost. This replaces the rule in TASK-002.
+
+**D15. Change detection.** Baselines and claims are stored per worktree. An event from a session or the user claims the current content of its `changed_files`; changed content without a matching claim becomes one `external_change_detected` event. The baseline `version` increments only when the snapshot changes, so quiet detections never conflict. A claim made after a scan started survives that detection. This replaces the version rule in TASK-003.
