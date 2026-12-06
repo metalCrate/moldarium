@@ -75,6 +75,38 @@ handoff and the diff. Delegated sessions cannot delegate again.
 Code, it wakes the delegating session. `finish` is the only command that a
 delegated session may run without a permission prompt.
 
+## Codex and other local agents
+
+Other agents delegate through `agent-sync mcp`, a stdio MCP server. For Codex
+(CLI, IDE extension, desktop app):
+
+```
+agent-sync mcp --config                  # prints a table, changes nothing
+agent-sync skill install --agent codex   # .agents/skills/agent-sync-delegate/SKILL.md
+```
+
+Copy the printed `[mcp_servers.agent-sync]` table into your
+`~/.codex/config.toml` yourself and restart Codex. (Copy it rather than
+redirecting it with PowerShell 5.1, which changes the file encoding.) It names
+the Python that printed it, so AgentSync must be installed there.
+
+Tools: `list_models`, `delegate` (project, task, model) and `wait` (project,
+delegation). They apply the same checks as the command line. `delegate` is
+marked as destructive and open-world so that Codex asks you first; whether it
+asks depends on your Codex approval settings.
+
+Codex passes only a few environment variables to MCP servers. `env_vars` in the
+table forwards, by name, each provider's key variable and
+`CLAUDE_CODE_GIT_BASH_PATH` and `AGENT_SYNC_DELEGATED` (keeps delegated sessions
+from delegating through Codex); print it again after adding a provider. The
+delegated window gets only the environment that the server has.
+
+Limits:
+
+- On Windows the delegated window may close when Codex exits.
+- On POSIX nothing is started: you run the returned command in a terminal by
+  hand.
+
 ## Main session
 
 `agent-sync start` runs Claude Code in your terminal. It asks for the model,

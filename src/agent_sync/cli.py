@@ -104,6 +104,10 @@ SessionStart hook); the commands below pick it up automatically, or take
    agent-sync finish "Added the parser; all tests pass"
    agent-sync skill install
    agent-sync skill uninstall
+   agent-sync skill install --agent codex
+   agent-sync skill uninstall --agent codex
+   agent-sync mcp
+   agent-sync mcp --config
    --list shows models, roles, the default and whether each key is set,
    never a key value. delegate checks model, task, key and claude before
    it opens an interactive window (Windows) or prints the --here command
@@ -114,6 +118,10 @@ SessionStart hook); the commands below pick it up automatically, or take
    ends when the delegated agent runs finish, its session ends, or after 4
    hours. Launching is not completion, and a report is not proof: verify the handoff and the actual
    changes. A delegated session cannot delegate again.
+   Other local agents such as Codex delegate through the stdio MCP server
+   that mcp runs (tools list_models, delegate, wait). mcp --config prints the
+   table for the user's ~/.codex/config.toml and changes nothing; skill
+   install --agent codex writes .agents/skills/agent-sync-delegate/SKILL.md.
 """
 
 
@@ -400,9 +408,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "skill", help="manage the agent-sync-delegate skill", allow_abbrev=False
     )
     skill_sub = p_skill.add_subparsers(dest="skill_command", required=True)
+    skill_agent = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    skill_agent.add_argument(
+        "--agent", choices=("claude", "codex"), default="claude",
+        help="whose skill: .claude/skills (default) or .agents/skills",
+    )
     p_skill_install = skill_sub.add_parser(
-        "install",
-        help="write .claude/skills/agent-sync-delegate/SKILL.md",
+        "install", parents=[skill_agent],
+        help="write the agent-sync-delegate SKILL.md",
         allow_abbrev=False,
     )
     p_skill_install.add_argument(
@@ -410,7 +423,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="replace a skill file that has other content",
     )
     skill_sub.add_parser(
-        "uninstall", help="remove an unmodified skill file", allow_abbrev=False
+        "uninstall", parents=[skill_agent],
+        help="remove an unmodified skill file", allow_abbrev=False,
+    )
+
+    p_mcp = sub.add_parser(
+        "mcp", help="run the stdio MCP server for other local agents",
+        allow_abbrev=False,
+    )
+    p_mcp.add_argument(
+        "--config", action="store_true",
+        help="print the Codex config.toml table and change nothing",
     )
 
     sub.add_parser(
@@ -694,14 +717,22 @@ def _dispatch(args: argparse.Namespace) -> int:
 
         root = find_root()
         if args.skill_command == "install":
-            path, changed = delegate.skill_install(root, args.force)
+            path, changed = delegate.skill_install(root, args.force, args.agent)
             print(f"{'installed' if changed else 'unchanged'}: {path}")
         else:
-            path = delegate.skill_path(root)
+            path = delegate.skill_path(root, args.agent)
             existed = path.exists()
-            delegate.skill_uninstall(root)
+            delegate.skill_uninstall(root, args.agent)
             print(f"removed {path}" if existed else f"no skill file at {path}")
         return 0
+
+    if args.command == "mcp":
+        from . import mcp_server
+
+        if args.config:
+            print(mcp_server.config_snippet(), end="")
+            return 0
+        return mcp_server.main()
 
     with AgentSync.open() as sync:
         if args.command == "status":

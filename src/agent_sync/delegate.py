@@ -9,6 +9,7 @@ output or logs. Delegated sessions cannot delegate.
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import nullcontext
+from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -526,7 +528,8 @@ def run_here(
             sys.stdin.readline()
 
 
-def list_models(as_json: bool) -> int:
+def model_list() -> dict:
+    """What ``delegate --list --json`` prints; never a key value."""
     config = load_providers()
     entries = []
     for name, prov in config["providers"].items():
@@ -543,14 +546,16 @@ def list_models(as_json: bool) -> int:
                 "max_sessions": limit,
                 "default": model == config["default_model"],
             })
+    return {"default_model": config["default_model"], "models": entries}
+
+
+def list_models(as_json: bool) -> int:
+    listing = model_list()
     if as_json:
-        print(json.dumps(
-            {"default_model": config["default_model"], "models": entries},
-            ensure_ascii=False, indent=2,
-        ))
+        print(json.dumps(listing, ensure_ascii=False, indent=2))
     else:
-        print(f"default model: {config['default_model']}")
-        for entry in entries:
+        print(f"default model: {listing['default_model']}")
+        for entry in listing["models"]:
             mark = " (default)" if entry["default"] else ""
             if entry["key_env"] is None:
                 access = "Claude login"
@@ -564,23 +569,35 @@ def list_models(as_json: bool) -> int:
     return 0
 
 
-SKILL_PARTS = (".claude", "skills", "agent-sync-delegate", "SKILL.md")
+# Per agent: where the skill lives in the project, and the shipped file.
+SKILLS = {
+    "claude": (
+        (".claude", "skills", "agent-sync-delegate", "SKILL.md"),
+        "delegate_skill.md",
+    ),
+    "codex": (
+        (".agents", "skills", "agent-sync-delegate", "SKILL.md"),
+        "codex_skill.md",
+    ),
+}
 
 
-def skill_path(root: Path) -> Path:
-    return Path(root).resolve().joinpath(*SKILL_PARTS)
+def skill_path(root: Path, agent: str = "claude") -> Path:
+    return Path(root).resolve().joinpath(*SKILLS[agent][0])
 
 
-def skill_install(root: Path, force: bool) -> tuple[Path, bool]:
+def skill_install(root: Path, force: bool, agent: str = "claude") -> tuple[Path, bool]:
     """Write the shipped skill. Returns (path, changed). Identical content
     is a no-op; other content fails unless force."""
-    path = skill_path(root)
-    text = _data_text("delegate_skill.md")
+    path = skill_path(root, agent)
+    text = _data_text(SKILLS[agent][1])
     if path.exists():
-        existing = path.read_bytes().decode("utf-8-sig", errors="replace")
-        if existing == text:
-            return path, False
-        if not force:
+        raw = path.read_bytes()
+        if raw.decode("utf-8-sig", errors="replace") == text:
+            # Codex does not accept a BOM, so rewrite such a copy.
+            if agent != "codex" or not raw.startswith(codecs.BOM_UTF8):
+                return path, False
+        elif not force:
             raise DelegationError(
                 f"{path} exists with other content; use --force to replace it"
             )
@@ -588,13 +605,13 @@ def skill_install(root: Path, force: bool) -> tuple[Path, bool]:
     return path, True
 
 
-def skill_uninstall(root: Path) -> Path:
+def skill_uninstall(root: Path, agent: str = "claude") -> Path:
     """Remove only an unmodified skill file, and directories it leaves empty."""
-    path = skill_path(root)
+    path = skill_path(root, agent)
     if not path.exists():
         return path
     existing = path.read_bytes().decode("utf-8-sig", errors="replace")
-    if existing != _data_text("delegate_skill.md"):
+    if existing != _data_text(SKILLS[agent][1]):
         raise DelegationError(f"{path} was modified; not removing it")
     path.unlink()
     for parent in (path.parent, path.parent.parent, path.parent.parent.parent):
@@ -639,71 +656,104 @@ def _require_key(provider: dict) -> str | None:
     return key
 
 
+@dataclass(frozen=True)
+class Plan:
+    """A delegation that passed every check."""
+
+    config: dict
+    model: str
+    provider_name: str
+    provider: dict
+    key: str | None
+    claude: Path
+    project: Path
+    task: Path
+    task_rel: str
+    delegation: str | None
+
+
+def prepare(
+    task_arg: str, model: str | None, project_arg: str | None, *,
+    delegation: str | None = None, task_in_project: bool = False,
+) -> Plan:
+    """Every check before anything starts, for the CLI and the MCP server.
+    A relative task is taken from the current directory, or with
+    *task_in_project* from the project."""
+    _refuse_nested()
+    config = load_providers()
+    model = model or config["default_model"]
+    provider_name, provider = _provider_of(config, model)
+    project = resolve_project(project_arg)
+    cwd = Path.cwd()
+    claude = find_claude(project, cwd)
+    # Everything is checked before a window opens: model, task, key, claude.
+    check_cmd_task_path(claude, task_arg)
+    task, task_rel = resolve_task(task_arg, project, project if task_in_project else cwd)
+    check_cmd_task_path(claude, str(task), task_rel)
+    key = _require_key(provider)
+    # Reporting completion needs an AgentSync project.
+    if (project / ".agent-sync" / "config.json").is_file():
+        delegation = completion.check_id(delegation or completion.new_id())
+    else:
+        delegation = None
+    return Plan(
+        config, model, provider_name, provider, key, claude, project, task,
+        task_rel, delegation,
+    )
+
+
+def launch(plan: Plan) -> dict:
+    """Open the delegated agent's window (Windows). Elsewhere nothing starts,
+    and the result holds the command for the user to run."""
+    cmd = here_command(plan.task, plan.model, plan.project, plan.delegation)
+    if not _IS_WINDOWS:
+        return {
+            "launched": False, "command": cmd, "model": plan.model,
+            "task": plan.task_rel, "project": str(plan.project),
+            "delegation": plan.delegation,
+        }
+    # Without explicit handles, Windows gives the child those of its own new
+    # console, even if this process has pipes. Do not pass DEVNULL: isatty()
+    # is true for NUL, but it is not a terminal.
+    window_env = dict(os.environ)
+    window_env[WINDOW_ENV] = "1"
+    proc = subprocess.Popen(
+        cmd, cwd=str(plan.project), env=window_env,
+        creationflags=subprocess.CREATE_NEW_CONSOLE,
+    )
+    return {
+        "launched": True, "pid": proc.pid, "model": plan.model,
+        "task": plan.task_rel, "project": str(plan.project), "verified": False,
+        "delegation": plan.delegation,
+    }
+
+
 def run(args) -> int:
     """CLI entry: args has .list, .task, .model, .project, .here, .json."""
     if args.list:
         return list_models(args.json)
-    _refuse_nested()
-    config = load_providers()
-    model = args.model or config["default_model"]
-    provider_name, provider = _provider_of(config, model)
-    project = resolve_project(args.project)
-    cwd = Path.cwd()
-    claude = find_claude(project, cwd)
-    # Everything is checked before a window opens: model, task, key, claude.
-    check_cmd_task_path(claude, args.task)
-    task, task_rel = resolve_task(args.task, project, cwd)
-    check_cmd_task_path(claude, str(task), task_rel)
-    key = _require_key(provider)
-    # Reporting completion needs an AgentSync project.
-    delegation = None
-    if (project / ".agent-sync" / "config.json").is_file():
-        delegation = completion.check_id(args.delegation or completion.new_id())
+    plan = prepare(args.task, args.model, args.project, delegation=args.delegation)
     if args.here:
         # The new-console child is marked so that ONLY that window pauses
         # for Enter; a plain --here in a terminal (or piped, without a
         # console) returns when claude exits.
         pause = bool(os.environ.get(WINDOW_ENV))
         return run_here(
-            task_rel, model, provider, key, claude, project, pause, delegation,
-            _session_slot(config, provider_name),
+            plan.task_rel, plan.model, plan.provider, plan.key, plan.claude,
+            plan.project, pause, plan.delegation,
+            _session_slot(plan.config, plan.provider_name),
         )
-    cmd = here_command(task, model, project, delegation)
-    if _IS_WINDOWS:
-        # Without explicit handles, Windows gives the child those of its own new
-        # console, even if this process has pipes. Do not pass DEVNULL: isatty()
-        # is true for NUL, but it is not a terminal.
-        window_env = dict(os.environ)
-        window_env[WINDOW_ENV] = "1"
-        proc = subprocess.Popen(
-            cmd, cwd=str(project), env=window_env,
-            creationflags=subprocess.CREATE_NEW_CONSOLE,
-        )
-        result = {
-            "launched": True, "pid": proc.pid, "model": model,
-            "task": task_rel, "project": str(project), "verified": False,
-            "delegation": delegation,
-        }
-        if args.json:
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-        else:
-            print(f"External agent window launched (pid {proc.pid}).")
-            print(f"Model: {model}")
-            print(f"Task:  {task_rel}")
-            print("Completion has not yet been verified.")
-            _print_wait_hint(delegation)
-        return 0
+    result = launch(plan)
     if args.json:
-        print(json.dumps(
-            {"launched": False, "command": cmd, "model": model,
-             "task": task_rel, "project": str(project),
-             "delegation": delegation},
-            ensure_ascii=False, indent=2,
-        ))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if result["launched"]:
+        print(f"External agent window launched (pid {result['pid']}).")
+        print(f"Model: {plan.model}")
+        print(f"Task:  {plan.task_rel}")
     else:
         print("Run this command in a terminal to start the delegated agent:")
-        print(shlex.join(cmd))
-        print("Completion has not yet been verified.")
-        _print_wait_hint(delegation)
+        print(shlex.join(result["command"]))
+    print("Completion has not yet been verified.")
+    _print_wait_hint(plan.delegation)
     return 0
-
