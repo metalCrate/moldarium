@@ -32,6 +32,7 @@ DEFAULT_EXCLUDE: tuple[str, ...] = (
     ".venv/",
     "obj/",
     ".vs/",
+    "settings.local.json",  # Claude Code rewrites it on every saved permission
 )
 
 # Unity generated directories, added only when the project is a Unity project.
@@ -204,6 +205,22 @@ def _is_excluded(excludes: tuple[_Exclude, ...], parts: tuple[str, ...], is_dir:
             if ex.parts[0] in dirs:
                 return True
     return False
+
+
+def is_excluded(root: Path, rel: str, config: ScanConfig = ScanConfig()) -> bool:
+    """True if a project-relative file path is excluded (TASK-005, D22).
+
+    Applies exactly the scan's rules to one path: the configured excludes
+    plus the defaults and the Unity additions, matched case-insensitively.
+    ``rel`` uses "/" separators (D11); backslashes are tolerated. An empty
+    path is never excluded.
+    """
+    parts = tuple(p for p in str(rel).replace("\\", "/").split("/") if p)
+    if not parts:
+        return False
+    effective = _effective_excludes(config, Path(root))
+    excludes = _compile_excludes(effective)
+    return _is_excluded(excludes, tuple(p.lower() for p in parts), is_dir=False)
 
 
 # ---------------------------------------------------------------------------

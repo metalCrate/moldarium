@@ -10,7 +10,7 @@ from typing import Iterator
 
 from .errors import DatabaseError
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # Ordered migrations. MIGRATIONS[i] upgrades user_version from i to i+1.
 # Each migration is a list of individual statements (triggers keep their
@@ -134,7 +134,29 @@ _M3: list[str] = [
     "CREATE INDEX knowledge_revisions_event ON knowledge_revisions(event_id)",
 ]
 
-MIGRATIONS: list[list[str]] = [_M1, _M2, _M3]
+# M4 (TASK-005): hook state (D21, D22). ``notified`` is the highest event id
+# shown to the session; ``stop_reminded`` marks the one Stop block per session.
+# ``edits`` tracks unpublished file-tool edits, keyed exactly like ``claims``
+# (normcased worktree and path), one row per worktree, path and session.
+# ``display_path`` keeps the D11 project-relative "/" form for events.
+_M4: list[str] = [
+    "ALTER TABLE sessions ADD COLUMN notified INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE sessions ADD COLUMN stop_reminded INTEGER NOT NULL DEFAULT 0",
+    """
+    CREATE TABLE edits (
+        worktree     TEXT NOT NULL,
+        path         TEXT NOT NULL,
+        display_path TEXT NOT NULL,
+        digest       TEXT,
+        session_id   TEXT NOT NULL REFERENCES sessions(session_id),
+        updated_at   TEXT NOT NULL,
+        PRIMARY KEY (worktree, path, session_id)
+    )
+    """,
+    "CREATE INDEX edits_session ON edits(session_id)",
+]
+
+MIGRATIONS: list[list[str]] = [_M1, _M2, _M3, _M4]
 
 
 def connect(db_path: Path) -> sqlite3.Connection:

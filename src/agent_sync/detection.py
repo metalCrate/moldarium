@@ -134,12 +134,33 @@ def _load_claims(conn, worktree: str) -> dict[str, str | None]:
     return {row["path"]: row["digest"] for row in rows}
 
 
-def _unclaimed(changes: ChangeSet, claims: dict, new: Snapshot) -> ChangeSet:
-    """Split off changes whose new digest equals their claim (NULL = deleted)."""
+def _load_tracked(conn, worktree: str) -> dict[str, set]:
+    """Digests tracked by unpublished session edits (M4, D22), per path.
+
+    Several sessions may track the same path; any tracked digest counts.
+    Unlike claims, these rows are NEVER deleted by detection: they are
+    settled by publication or removed by automatic publication only.
+    """
+    tracked: dict[str, set] = {}
+    for row in conn.execute(
+        "SELECT path, digest FROM edits WHERE worktree = ?", (worktree,)
+    ):
+        tracked.setdefault(row["path"], set()).add(row["digest"])
+    return tracked
+
+
+def _unclaimed(
+    changes: ChangeSet, claims: dict, new: Snapshot, tracked: dict | None = None
+) -> ChangeSet:
+    """Split off changes whose new digest equals their claim (NULL = deleted)
+    or a tracked edit digest (D22)."""
+    tracked = tracked or {}
 
     def claimed(path: str, digest: str | None) -> bool:
         key = os.path.normcase(path)
-        return key in claims and claims[key] == digest
+        if key in claims and claims[key] == digest:
+            return True
+        return digest in tracked.get(key, ())
 
     return ChangeSet(
         added=tuple(
@@ -336,7 +357,8 @@ def _detect_once(conn, root, worktree, config) -> DetectionResult:
         # Step 3: claimed changes are already published; the rest is one event.
         # Read under the write lock to include a publish made since the scan.
         claims = _load_claims(conn, worktree)
-        unclaimed = _unclaimed(changes, claims, new)
+        tracked = _load_tracked(conn, worktree)
+        unclaimed = _unclaimed(changes, claims, new, tracked)
         event = None
         if unclaimed.added or unclaimed.modified or unclaimed.deleted:
             # Imported here because core imports this module at its top level.

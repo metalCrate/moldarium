@@ -1268,7 +1268,8 @@ def test_v2_database_with_data_upgrades_without_loss(tmp_path, monkeypatch):
 
     monkeypatch.undo()
     with AgentSync.open(root) as sync:
-        assert sync._conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        # TASK-005: schema version is now 4 (hook state and tracked edits).
+        assert sync._conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
         assert [e.summary for e in sync.get_events()] == ["v2 event"]
         assert sync.get_session("s1").agent == "old-agent"
         assert sync.detect_changes().status == "unchanged"

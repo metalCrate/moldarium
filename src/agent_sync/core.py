@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import TracebackType
 
@@ -312,6 +314,16 @@ class AgentSync:
                         "digest = excluded.digest, event_id = excluded.event_id",
                         (worktree, path_key, digest, row["event_id"]),
                     )
+            if session_id is not None and normalized["changed_files"]:
+                # D22: a session event settles that session's tracked edits of
+                # its changed_files in this worktree, in the same transaction.
+                worktree = worktree_key(self.root)
+                for path in normalized["changed_files"]:
+                    self._conn.execute(
+                        "DELETE FROM edits WHERE worktree = ? AND session_id = ? "
+                        "AND path = ?",
+                        (worktree, session_id, os.path.normcase(path)),
+                    )
         return PublishResult(Event.from_row(row), True)
 
     def get_events(
@@ -438,6 +450,208 @@ class AgentSync:
 
     def import_knowledge(self, path: Path) -> int:
         return knowledge.import_knowledge(self._conn, path)
+
+    # -- hooks: sessions, tracked edits, notification (M4, D21, D22) ---------
+
+    def ensure_session(
+        self,
+        agent: str,
+        *,
+        session_id: str,
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> Session:
+        """Register or refresh a hook session; a known session keeps its agent
+        label even if its model changed (TASK-005 identity rule)."""
+        row = self._session_row(session_id, required=False)
+        if row is not None:
+            agent = row["agent"]
+        return self.register_session(
+            agent, session_id=session_id, provider=provider, model=model
+        )
+
+    def session_exists(self, session_id: str) -> bool:
+        return self._session_row(session_id, required=False) is not None
+
+    def mark_notified(self, session_id: str, event_id: int) -> None:
+        """D21: record the highest event id shown to the session; never moves
+        back."""
+        if not is_int(event_id) or event_id < 0:
+            raise ValidationError("event_id", "must be a non-negative integer")
+        with transaction(self._conn):
+            self._session_row(session_id)
+            self._conn.execute(
+                "UPDATE sessions SET notified = MAX(notified, ?) "
+                "WHERE session_id = ?",
+                (event_id, session_id),
+            )
+
+    def get_unnotified_updates(self, session_id: str) -> list[Event]:
+        """Events beyond both ``notified`` and the cursor that the session did
+        not author (D7 + D21)."""
+        row = self._session_row(session_id)
+        floor = max(row["cursor"], row["notified"])
+        rows = self._conn.execute(
+            "SELECT * FROM events WHERE event_id > ? "
+            "AND (author_session_id IS NULL OR author_session_id <> ?) "
+            "ORDER BY event_id",
+            (floor, session_id),
+        ).fetchall()
+        return [Event.from_row(r) for r in rows]
+
+    def count_edits(self, session_id: str) -> int:
+        """Number of unpublished tracked edits of the session (all worktrees)."""
+        return self._conn.execute(
+            "SELECT COUNT(*) FROM edits WHERE session_id = ?", (session_id,)
+        ).fetchone()[0]
+
+    def track_edit(
+        self,
+        session_id: str,
+        *,
+        worktree: str,
+        path: str,
+        display_path: str,
+        digest: str | None,
+    ) -> None:
+        """Record one file-tool edit (D22). Keys match ``claims``: normcased
+        worktree and path; ``display_path`` keeps the D11 "/" form. ``digest``
+        None means the file does not exist (a tracked deletion)."""
+        with transaction(self._conn):
+            self._session_row(session_id)
+            self._conn.execute(
+                "INSERT INTO edits (worktree, path, display_path, digest, "
+                "session_id, updated_at) VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(worktree, path, session_id) DO UPDATE SET "
+                "display_path = excluded.display_path, digest = excluded.digest, "
+                "updated_at = excluded.updated_at",
+                (worktree, path, display_path, digest, session_id, utc_now()),
+            )
+
+    def publish_unpublished_edits(self, session_id: str) -> list[Event]:
+        """Automatic publication (D22): one ``implementation_changed`` event
+        per worktree, authored by the session, verification ``unverified``.
+        The event and the row deletions share one transaction, so concurrent
+        processes publish exactly once. The tracked digests become claims, so
+        detection does not report the edits again. Current contents are not
+        claimed: someone else may have changed the files since."""
+        self._session_row(session_id)
+        worktrees = [
+            r[0]
+            for r in self._conn.execute(
+                "SELECT DISTINCT worktree FROM edits WHERE session_id = ? "
+                "ORDER BY worktree",
+                (session_id,),
+            )
+        ]
+        events: list[Event] = []
+        for worktree in worktrees:
+            with transaction(self._conn):
+                rows = self._conn.execute(
+                    "SELECT display_path FROM edits WHERE worktree = ? "
+                    "AND session_id = ? ORDER BY path",
+                    (worktree, session_id),
+                ).fetchall()
+                if not rows:
+                    continue  # another process published first
+                session = self._session_row(session_id)
+                paths = sorted(row["display_path"] for row in rows)
+                normalized = validate_event(
+                    {
+                        "type": "implementation_changed",
+                        "summary": (
+                            f"{len(paths)} files edited; "
+                            "no explanation was published"
+                        ),
+                        "verification": {"status": "unverified"},
+                    }
+                )
+                # Like detection, scanned paths skip input validation: names
+                # such as "c:d" are valid POSIX file names (TASK-003 rule).
+                normalized["changed_files"] = paths
+                author = Author(
+                    kind="agent",
+                    provider=session["provider"],
+                    model=session["model"],
+                    session_id=session_id,
+                )
+                row = _insert_event_row(
+                    self._conn, normalized, author, canonical_content(normalized)
+                )
+                # A claim published after the edit describes newer content.
+                self._conn.execute(
+                    "INSERT INTO claims (worktree, path, digest, event_id) "
+                    "SELECT worktree, path, digest, ? FROM edits "
+                    "WHERE worktree = ? AND session_id = ? "
+                    "ON CONFLICT(worktree, path) DO UPDATE SET "
+                    "digest = excluded.digest, event_id = excluded.event_id "
+                    "WHERE (SELECT timestamp FROM events "
+                    "       WHERE event_id = claims.event_id) "
+                    "   <= (SELECT updated_at FROM edits "
+                    "       WHERE worktree = excluded.worktree "
+                    "       AND path = excluded.path AND session_id = ?)",
+                    (row["event_id"], worktree, session_id, session_id),
+                )
+                self._conn.execute(
+                    "DELETE FROM edits WHERE worktree = ? AND session_id = ?",
+                    (worktree, session_id),
+                )
+                events.append(Event.from_row(row))
+        return events
+
+    def stale_edit_sessions(
+        self,
+        *,
+        exclude_session_id: str | None = None,
+        max_age_seconds: int = 7200,
+    ) -> list[str]:
+        """Sessions whose latest tracked edit is more than ``max_age_seconds``
+        old (D22 stale rule). ISO-8601 Z strings compare chronologically."""
+        cutoff = (
+            (datetime.now(timezone.utc) - timedelta(seconds=max_age_seconds))
+            .isoformat(timespec="seconds")
+            .replace("+00:00", "Z")
+        )
+        rows = self._conn.execute(
+            "SELECT session_id FROM edits GROUP BY session_id "
+            "HAVING MAX(updated_at) < ? ORDER BY session_id",
+            (cutoff,),
+        ).fetchall()
+        return [
+            r[0] for r in rows if r[0] != exclude_session_id
+        ]
+
+    def claim_stop_reminder(self, session_id: str) -> bool:
+        """True exactly once per session, and only while it has unpublished
+        edits: the Stop hook may block (TASK-005). Check and flag share one
+        write transaction, so concurrent Stops block at most once."""
+        with transaction(self._conn):
+            row = self._session_row(session_id, required=False)
+            if row is None or row["stop_reminded"]:
+                return False
+            count = self._conn.execute(
+                "SELECT COUNT(*) FROM edits WHERE session_id = ?", (session_id,)
+            ).fetchone()[0]
+            if count == 0:
+                return False
+            self._conn.execute(
+                "UPDATE sessions SET stop_reminded = 1 WHERE session_id = ?",
+                (session_id,),
+            )
+            return True
+
+    def snapshot_data(self, session_id: str) -> dict:
+        """Plain JSON-able data for ``context.build_snapshot`` (pure
+        formatting): revision, session, unseen updates (D7) and active
+        knowledge records. The caller adds the knowledge file texts."""
+        row = self._session_row(session_id)
+        return {
+            "revision": self._revision(),
+            "session_id": session_id,
+            "cursor": row["cursor"],
+            "updates": [e.to_json() for e in self.get_updates(session_id)],
+            "records": [r.to_json() for r in self.list_knowledge()],
+        }
 
     def _revision(self) -> int:
         return self._conn.execute(
