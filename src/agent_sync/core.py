@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 from types import TracebackType
 
+from . import knowledge
 from .db import open_database, transaction
 from .detection import (
     compute_claims,
@@ -17,9 +18,14 @@ from .detection import (
 from .errors import ConflictError, ValidationError
 from .models import (
     PUBLISH_AUTHOR_KINDS,
+    RESERVED_EVENT_TYPES,
     Author,
+    Conflict,
     DetectionResult,
     Event,
+    KnowledgeRecord,
+    KnowledgeResult,
+    KnowledgeRevision,
     PublishResult,
     Session,
     SessionStatus,
@@ -231,6 +237,18 @@ class AgentSync:
                 "cannot combine session_id with an explicit author_kind",
             )
         normalized = validate_event(event)
+        if normalized["type"] in RESERVED_EVENT_TYPES:
+            # D19: these types belong to knowledge writes and detection only.
+            origin = (
+                "change detection"
+                if normalized["type"] == "external_change_detected"
+                else "knowledge writes"
+            )
+            raise ValidationError(
+                "type",
+                f"{normalized['type']} is reserved for {origin} (D19); "
+                "publish cannot create it",
+            )
         content = canonical_content(normalized)
         # M2b claims: a session (agent) or explicit user event claims its
         # changed files. Digests are computed BEFORE the transaction; an
@@ -364,6 +382,62 @@ class AgentSync:
         """Scan for changes nobody published; record them as one external
         event. See ``detection.py`` for the binding algorithm (TASK-003)."""
         return detect_changes(self._conn, self.root)
+
+    # -- knowledge (M3) ------------------------------------------------------
+
+    def put_knowledge(
+        self,
+        record: dict,
+        *,
+        expected_revision: int,
+        session_id: str | None = None,
+        author_kind: str = "unknown",
+    ) -> KnowledgeResult:
+        return knowledge.put_knowledge(
+            self._conn,
+            record,
+            expected_revision=expected_revision,
+            session_id=session_id,
+            author_kind=author_kind,
+        )
+
+    def get_knowledge(self, id: str) -> KnowledgeRecord:
+        return knowledge.get_knowledge(self._conn, id)
+
+    def knowledge_history(self, id: str) -> list[KnowledgeRevision]:
+        return knowledge.knowledge_history(self._conn, id)
+
+    def list_knowledge(
+        self,
+        *,
+        status: str | None = None,
+        category: str | None = None,
+        system: str | None = None,
+        include_inactive: bool = False,
+    ) -> list[KnowledgeRecord]:
+        return knowledge.list_knowledge(
+            self._conn,
+            status=status,
+            category=category,
+            system=system,
+            include_inactive=include_inactive,
+        )
+
+    def search_knowledge(
+        self, query: str, *, include_inactive: bool = False
+    ) -> list[KnowledgeRecord]:
+        return knowledge.search_knowledge(
+            self._conn, query, include_inactive=include_inactive
+        )
+
+    def list_conflicts(self) -> list[Conflict]:
+        return knowledge.list_conflicts(self._conn)
+
+    def export_knowledge(self) -> Path:
+        return knowledge.export_knowledge(self._conn, self.root)
+
+    def import_knowledge(self, path: Path) -> int:
+        return knowledge.import_knowledge(self._conn, path)
 
     def _revision(self) -> int:
         return self._conn.execute(

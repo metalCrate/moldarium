@@ -25,6 +25,7 @@ from pathlib import Path
 # as specified in D11 / TASK-002.  All three are matched case-insensitively.
 DEFAULT_EXCLUDE: tuple[str, ...] = (
     "/.agent-sync/runtime/",
+    "/.agent-sync/export/",
     ".git/",
     "node_modules/",
     "__pycache__/",

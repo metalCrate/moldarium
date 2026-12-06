@@ -10,7 +10,7 @@ from typing import Iterator
 
 from .errors import DatabaseError
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # Ordered migrations. MIGRATIONS[i] upgrades user_version from i to i+1.
 # Each migration is a list of individual statements (triggers keep their
@@ -90,7 +90,51 @@ _M2: list[str] = [
     """,
 ]
 
-MIGRATIONS: list[list[str]] = [_M1, _M2]
+# M3 (TASK-004): append-only knowledge revisions (D16). The current revision
+# of a record is its highest revision number; there is no mutable head table.
+# ``author_session_id`` deliberately has NO foreign key: import preserves the
+# original authors, whose sessions do not exist in the new database. Normal
+# writes validate the session inside the transaction instead.
+_M3: list[str] = [
+    """
+    CREATE TABLE knowledge_revisions (
+        knowledge_id      TEXT NOT NULL,
+        revision          INTEGER NOT NULL,
+        category          TEXT NOT NULL,
+        statement         TEXT NOT NULL,
+        status            TEXT NOT NULL,
+        system            TEXT,
+        rationale         TEXT,
+        evidence          TEXT NOT NULL,
+        files             TEXT NOT NULL,
+        contradicts       TEXT NOT NULL,
+        superseded_by     TEXT,
+        author_kind       TEXT NOT NULL,
+        author_provider   TEXT,
+        author_model      TEXT,
+        author_session_id TEXT,
+        timestamp         TEXT NOT NULL,
+        event_id          INTEGER NOT NULL REFERENCES events(event_id),
+        content_json      TEXT NOT NULL,
+        PRIMARY KEY (knowledge_id, revision)
+    )
+    """,
+    """
+    CREATE TRIGGER knowledge_no_update BEFORE UPDATE ON knowledge_revisions
+    BEGIN
+        SELECT RAISE(ABORT, 'knowledge revisions are append-only (UPDATE)');
+    END
+    """,
+    """
+    CREATE TRIGGER knowledge_no_delete BEFORE DELETE ON knowledge_revisions
+    BEGIN
+        SELECT RAISE(ABORT, 'knowledge revisions are append-only (DELETE)');
+    END
+    """,
+    "CREATE INDEX knowledge_revisions_event ON knowledge_revisions(event_id)",
+]
+
+MIGRATIONS: list[list[str]] = [_M1, _M2, _M3]
 
 
 def connect(db_path: Path) -> sqlite3.Connection:

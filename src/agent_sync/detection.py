@@ -228,8 +228,23 @@ def _store_baseline(conn, worktree, new, old_version, previous) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _build_event(previous: Snapshot, new: Snapshot, unclaimed: ChangeSet) -> dict:
-    paths = unclaimed.added + unclaimed.modified + unclaimed.deleted
+def _described_files(conn) -> set[str]:
+    """Normcased paths that any knowledge revision describes."""
+    rows = conn.execute(
+        "SELECT DISTINCT files FROM knowledge_revisions WHERE files <> '[]'"
+    )
+    return {os.path.normcase(path) for row in rows for path in json.loads(row["files"])}
+
+
+def _build_event(
+    previous: Snapshot, new: Snapshot, unclaimed: ChangeSet, described: set[str]
+) -> dict:
+    # Described files come first, so that the limit does not hide a change
+    # that must flag a knowledge record (D18).
+    paths = sorted(
+        unclaimed.added + unclaimed.modified + unclaimed.deleted,
+        key=lambda path: os.path.normcase(path) not in described,
+    )
     total = len(paths)
     listed = paths[:_MAX_LISTED_FILES]
     details = {
@@ -327,7 +342,9 @@ def _detect_once(conn, root, worktree, config) -> DetectionResult:
             # Imported here because core imports this module at its top level.
             from .core import _insert_event_row
 
-            normalized = _build_event(previous, new, unclaimed)
+            normalized = _build_event(
+                previous, new, unclaimed, _described_files(conn)
+            )
             row = _insert_event_row(
                 conn, normalized, Author(kind="external"),
                 canonical_content(normalized),

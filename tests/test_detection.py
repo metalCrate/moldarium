@@ -785,8 +785,9 @@ def test_v1_database_with_events_upgrades_without_loss(tmp_path, monkeypatch):
     with AgentSync.init(root) as sync:
         sync.register_session("old-agent", session_id="s1")
         sync.publish_event({"type": "finding_reported", "summary": "v1 event"})
+        # TASK-004/D19: publish now rejects decision_*; use a non-reserved type.
         sync.publish_event(
-            {"type": "decision_proposed", "summary": "another"},
+            {"type": "task_started", "summary": "another"},
             author_kind="user",
         )
     conn = sqlite3.connect(str(root / ".agent-sync" / "runtime" / "state.db"))
@@ -795,7 +796,8 @@ def test_v1_database_with_events_upgrades_without_loss(tmp_path, monkeypatch):
 
     monkeypatch.undo()
     with AgentSync.open(root) as sync:
-        assert sync._conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        # TASK-004: schema version is now 3 (knowledge revisions).
+        assert sync._conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
         assert [e.summary for e in sync.get_events()] == ["v1 event", "another"]
         assert sync.get_session("s1").agent == "old-agent"
         assert sync.status().revision == 2

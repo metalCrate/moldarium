@@ -75,6 +75,87 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ack = sub.add_parser("acknowledge", parents=[common, session_flag])
     p_ack.add_argument("event_id", type=int, metavar="N")
 
+    p_knowledge = sub.add_parser("knowledge", help="manage knowledge records")
+    knowledge_sub = p_knowledge.add_subparsers(
+        dest="knowledge_command", required=True
+    )
+
+    k_list = knowledge_sub.add_parser(
+        "list", parents=[common], help="list current records"
+    )
+    k_list.add_argument("--status", default=None, metavar="S")
+    k_list.add_argument("--category", default=None, metavar="C")
+    k_list.add_argument("--system", default=None, metavar="S")
+    k_list.add_argument(
+        "--all", action="store_true",
+        help="include superseded and invalidated records",
+    )
+
+    k_get = knowledge_sub.add_parser(
+        "get", parents=[common], help="show one record"
+    )
+    k_get.add_argument("id", metavar="ID")
+    k_get.add_argument(
+        "--history", action="store_true", help="include every revision"
+    )
+
+    k_search = knowledge_sub.add_parser(
+        "search", parents=[common], help="case-insensitive AND search"
+    )
+    k_search.add_argument("query", metavar="QUERY")
+    k_search.add_argument(
+        "--all", action="store_true",
+        help="include superseded and invalidated records",
+    )
+
+    k_put = knowledge_sub.add_parser(
+        "put", parents=[common, session_flag], help="write a whole record revision"
+    )
+    k_put.add_argument(
+        "file", metavar="FILE", help="record JSON file, or - for stdin"
+    )
+    k_put.add_argument(
+        "--expected-revision", required=True, type=int, metavar="N",
+        help="0 to create; otherwise the current revision",
+    )
+    k_put.add_argument(
+        "--as-user", action="store_true",
+        help="write as the user; ignores AGENT_SYNC_SESSION",
+    )
+
+    k_accept = knowledge_sub.add_parser(
+        "accept", parents=[common],
+        help="accept the current content of a record (user only)",
+    )
+    k_accept.add_argument("id", metavar="ID")
+    k_accept.add_argument(
+        "--expected-revision", required=True, type=int, metavar="N"
+    )
+    k_accept.add_argument(
+        "--as-user", action="store_true", required=True,
+        help="required: only the user may accept (D10)",
+    )
+
+    knowledge_sub.add_parser(
+        "export", parents=[common],
+        help="write .agent-sync/export/records.json",
+    )
+
+    k_import = knowledge_sub.add_parser(
+        "import", parents=[common],
+        help="import an export into a store with no records and no sessions",
+    )
+    k_import.add_argument("file", metavar="FILE")
+    k_import.add_argument(
+        "--as-user", action="store_true", required=True,
+        help="required: import acts as the user",
+    )
+
+    sub.add_parser(
+        "conflicts", parents=[common],
+        help="list disagreements between active records",
+    )
+
     return parser
 
 
@@ -99,6 +180,174 @@ def _session_line(session: Session) -> str:
         f"session {session.session_id} agent={session.agent} "
         f"cursor={session.cursor} ({state})"
     )
+
+
+def _knowledge_line(record) -> str:
+    """One human-readable line: always the status, plus dispute/review marks."""
+    marks = ""
+    if record.disputed_by:
+        marks += " [disputed]"
+    if record.review_reasons:
+        marks += (
+            " [needs review: "
+            + ", ".join(r["reason"] for r in record.review_reasons)
+            + "]"
+        )
+    return (
+        f"{record.id} r{record.revision} ({record.status}): "
+        f"{record.statement}{marks}"
+    )
+
+
+def _knowledge_detail(record) -> list[str]:
+    author = record.author
+    who = (
+        f"agent:{author.session_id}" if author.kind == "agent" else author.kind
+    )
+    lines = [
+        _knowledge_line(record),
+        f"  category: {record.category}",
+        f"  author: {who}  timestamp: {record.timestamp}  event: {record.event_id}",
+    ]
+    if record.system is not None:
+        lines.append(f"  system: {record.system}")
+    if record.rationale is not None:
+        lines.append(f"  rationale: {record.rationale}")
+    if record.evidence:
+        lines.append("  evidence: " + "; ".join(record.evidence))
+    if record.files:
+        lines.append("  files: " + ", ".join(record.files))
+    if record.contradicts:
+        lines.append("  contradicts: " + ", ".join(record.contradicts))
+    if record.superseded_by is not None:
+        lines.append(f"  superseded_by: {record.superseded_by}")
+    if record.disputed_by:
+        lines.append("  disputed by: " + ", ".join(record.disputed_by))
+    for reason in record.review_reasons:
+        suffix = f" (event {reason['event_id']})" if "event_id" in reason else ""
+        lines.append(f"  needs review: {reason['reason']}{suffix}")
+    return lines
+
+
+def _print_put_result(result, as_json: bool) -> None:
+    if as_json:
+        _print_json(
+            {
+                "created": result.created,
+                "record": result.record.to_json(),
+                "events": [e.to_json() for e in result.events],
+            }
+        )
+    elif result.created:
+        print(f"wrote {_knowledge_line(result.record)}")
+        for event in result.events:
+            print(f"  event {event.event_id}: {event.type}")
+    else:
+        record = result.record
+        print(
+            f"{record.id} r{record.revision} already current "
+            "(retry after a lost response)"
+        )
+
+
+def _dispatch_knowledge(sync: AgentSync, args: argparse.Namespace) -> None:
+    command = args.knowledge_command
+    if command == "list":
+        records = sync.list_knowledge(
+            status=args.status,
+            category=args.category,
+            system=args.system,
+            include_inactive=args.all,
+        )
+        if args.json:
+            _print_json({"records": [r.to_json() for r in records]})
+        else:
+            print(f"{len(records)} record(s)")
+            for record in records:
+                print(_knowledge_line(record))
+    elif command == "get":
+        record = sync.get_knowledge(args.id)
+        history = sync.knowledge_history(args.id) if args.history else None
+        if args.json:
+            if history is None:
+                _print_json(record.to_json())
+            else:
+                _print_json(
+                    {
+                        "record": record.to_json(),
+                        "history": [r.to_json() for r in history],
+                    }
+                )
+        else:
+            for line in _knowledge_detail(record):
+                print(line)
+            if history is not None:
+                print(f"  history ({len(history)} revision(s)):")
+                for revision in history:
+                    author = revision.author
+                    who = (
+                        f"agent:{author.session_id}"
+                        if author.kind == "agent"
+                        else author.kind
+                    )
+                    print(
+                        f"    r{revision.revision} ({revision.status}) "
+                        f"{revision.timestamp} by {who}: {revision.statement}"
+                    )
+    elif command == "search":
+        records = sync.search_knowledge(args.query, include_inactive=args.all)
+        if args.json:
+            _print_json({"records": [r.to_json() for r in records]})
+        else:
+            print(f"{len(records)} record(s)")
+            for record in records:
+                print(_knowledge_line(record))
+    elif command == "put":
+        if args.as_user and args.session:
+            raise UsageError("--as-user cannot be combined with --session")
+        data = _read_event_json(args.file)
+        if args.as_user:
+            result = sync.put_knowledge(
+                data, expected_revision=args.expected_revision, author_kind="user"
+            )
+        else:
+            sid = args.session or os.environ.get("AGENT_SYNC_SESSION") or None
+            result = sync.put_knowledge(
+                data, expected_revision=args.expected_revision, session_id=sid
+            )
+        _print_put_result(result, args.json)
+    elif command == "accept":
+        record = sync.get_knowledge(args.id)
+        data = {
+            "id": record.id,
+            "category": record.category,
+            "statement": record.statement,
+            "status": "accepted",
+            "evidence": list(record.evidence),
+            "files": list(record.files),
+            "contradicts": list(record.contradicts),
+        }
+        if record.system is not None:
+            data["system"] = record.system
+        if record.rationale is not None:
+            data["rationale"] = record.rationale
+        # superseded_by is dropped: it is forbidden unless status is superseded.
+        result = sync.put_knowledge(
+            data, expected_revision=args.expected_revision, author_kind="user"
+        )
+        _print_put_result(result, args.json)
+    elif command == "export":
+        path = sync.export_knowledge()
+        if args.json:
+            _print_json({"path": str(path)})
+        else:
+            print(f"exported knowledge to {path}")
+    elif command == "import":
+        count = sync.import_knowledge(args.file)
+        if args.json:
+            _print_json({"imported": count})
+        else:
+            print(f"imported {count} revision(s)")
 
 
 def _resolve_session(args: argparse.Namespace) -> str:
@@ -217,6 +466,21 @@ def _dispatch(args: argparse.Namespace) -> int:
                 _print_json(session.to_json())
             else:
                 print(_session_line(session))
+        elif args.command == "knowledge":
+            _dispatch_knowledge(sync, args)
+        elif args.command == "conflicts":
+            conflicts = sync.list_conflicts()
+            if args.json:
+                _print_json({"conflicts": [c.to_json() for c in conflicts]})
+            else:
+                print(f"{len(conflicts)} conflict(s)")
+                for conflict in conflicts:
+                    print(
+                        f"{conflict.a.id} ({conflict.a.status}) <-> "
+                        f"{conflict.b.id} ({conflict.b.status})"
+                    )
+                    print(f"  {conflict.a.id}: {conflict.a.statement}")
+                    print(f"  {conflict.b.id}: {conflict.b.statement}")
     return 0
 
 

@@ -10,7 +10,7 @@ import pytest
 
 from agent_sync.core import AgentSync
 from agent_sync.errors import ConflictError, ValidationError
-from agent_sync.models import EVENT_TYPES
+from agent_sync.models import EVENT_TYPES, RESERVED_EVENT_TYPES
 
 
 def minimal(**overrides) -> dict:
@@ -382,6 +382,11 @@ class TestValidation:
     def test_all_14_types_accepted(self, sync):
         assert len(EVENT_TYPES) == 14
         for i, event_type in enumerate(sorted(EVENT_TYPES)):
+            if event_type in RESERVED_EVENT_TYPES:
+                # TASK-004/D19: publish rejects the reserved types.
+                with pytest.raises(ValidationError, match="type"):
+                    sync.publish_event(minimal(type=event_type, summary=f"t{i}"))
+                continue
             result = sync.publish_event(minimal(type=event_type, summary=f"t{i}"))
             assert result.event.type == event_type
 
