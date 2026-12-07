@@ -10,7 +10,7 @@ from pathlib import Path
 from types import TracebackType
 
 from . import knowledge
-from .db import open_database, transaction
+from .db import connect_readonly, open_database, transaction
 from .detection import (
     compute_claims,
     detect_changes,
@@ -19,6 +19,7 @@ from .detection import (
 )
 from .errors import ConflictError, ValidationError
 from .models import (
+    EVENT_TYPES,
     PUBLISH_AUTHOR_KINDS,
     RESERVED_EVENT_TYPES,
     Author,
@@ -126,6 +127,20 @@ class AgentSync:
         root = find_root(start)
         db_path = database_path(root)
         conn = open_database(db_path)
+        return cls(root, db_path, conn)
+
+    @classmethod
+    def open_readonly(cls, root: Path) -> "AgentSync":
+        """Open an existing project database strictly read-only (hub).
+
+        Never creates a directory or file, never migrates and never writes
+        (``db.connect_readonly``). The caller checks ``schema_version()``
+        before querying tables: an older or newer database is reported, not
+        changed (D3). Only the read methods below are safe on this instance.
+        """
+        root = Path(root).expanduser().resolve()
+        db_path = database_path(root)
+        conn = connect_readonly(db_path)
         return cls(root, db_path, conn)
 
     def close(self) -> None:
@@ -387,6 +402,81 @@ class AgentSync:
             ).fetchone()[0]
             sessions.append(SessionStatus(Session.from_row(row), unseen))
         return Status(revision, sessions)
+
+    # -- read-only queries (hub, HUB-001) ------------------------------------
+    # Pure SELECTs, safe on an instance opened with open_readonly. They never
+    # write, migrate or scan.
+
+    def schema_version(self) -> int:
+        """The stored ``PRAGMA user_version``; read without changing it."""
+        return self._conn.execute("PRAGMA user_version").fetchone()[0]
+
+    def revision(self) -> int:
+        """The project revision: the highest event_id, or 0 (D4)."""
+        return self._revision()
+
+    def session_overview(self) -> list[dict]:
+        """One row per session with unseen count, edit count and activity
+        timestamps, in a single statement (no per-session queries).
+
+        ``last_event_at`` is the newest timestamp of an event the session
+        authored; ``last_edit_at`` the newest tracked edit (D22). Both may be
+        None. ``notified`` is the highest event id shown to the session (D21).
+        """
+        rows = self._conn.execute(
+            "SELECT s.session_id, s.agent, s.provider, s.model, s.cursor, "
+            "s.notified, s.started_at, s.ended_at, "
+            "(SELECT COUNT(*) FROM events e WHERE e.event_id > s.cursor "
+            " AND (e.author_session_id IS NULL "
+            "      OR e.author_session_id <> s.session_id)) AS unseen, "
+            "(SELECT COUNT(*) FROM edits d WHERE d.session_id = s.session_id) "
+            " AS edit_count, "
+            "(SELECT MAX(d.updated_at) FROM edits d "
+            " WHERE d.session_id = s.session_id) AS last_edit_at, "
+            "(SELECT MAX(e.timestamp) FROM events e "
+            " WHERE e.author_session_id = s.session_id) AS last_event_at "
+            "FROM sessions s ORDER BY s.started_at, s.session_id"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def session_worktrees(self) -> dict[str, list[str]]:
+        """Worktree keys (normcased, C8) each session has tracked edits in.
+
+        Only a partial list: sessions themselves carry no worktree column.
+        """
+        rows = self._conn.execute(
+            "SELECT session_id, worktree FROM edits "
+            "GROUP BY session_id, worktree ORDER BY session_id, worktree"
+        ).fetchall()
+        out: dict[str, list[str]] = {}
+        for row in rows:
+            out.setdefault(row["session_id"], []).append(row["worktree"])
+        return out
+
+    def latest_events(self, limit: int) -> list[Event]:
+        """The newest *limit* events, newest first.
+
+        ``get_events(limit=N)`` returns the OLDEST N (C6); this is the read
+        for a recent-activity view.
+        """
+        if not is_int(limit) or limit < 1:
+            raise ValidationError("limit", "must be a positive integer")
+        rows = self._conn.execute(
+            "SELECT * FROM events ORDER BY event_id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [Event.from_row(row) for row in rows]
+
+    def events_of_type(self, event_type: str) -> list[Event]:
+        """All events of one type, oldest first (e.g. task_completed reports)."""
+        if event_type not in EVENT_TYPES:
+            raise ValidationError(
+                "type", "must be one of: " + ", ".join(sorted(EVENT_TYPES))
+            )
+        rows = self._conn.execute(
+            "SELECT * FROM events WHERE type = ? ORDER BY event_id",
+            (event_type,),
+        ).fetchall()
+        return [Event.from_row(row) for row in rows]
 
     # -- change detection (M2b) ----------------------------------------------
 

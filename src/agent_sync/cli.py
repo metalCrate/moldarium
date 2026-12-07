@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 from .core import AgentSync
@@ -92,6 +93,14 @@ SessionStart hook); the commands below pick it up automatically, or take
    agent-sync session end
    agent-sync hooks install
    agent-sync hooks uninstall
+   agent-sync hub
+   agent-sync hub --json
+   agent-sync hub --all --watch 5
+   agent-sync hub projects add DIR
+   agent-sync hub projects list
+   hub is a read-only overview (sessions, task reports, recent activity);
+   it never scans, writes or launches. projects add/remove edit only the
+   user-level registry ~/.agent-sync/hub/projects.json.
 
 5. Delegate to an external coding agent (needs claude and a provider key)
    agent-sync delegate --list
@@ -404,6 +413,48 @@ def _build_parser() -> argparse.ArgumentParser:
         "--timeout", type=float, default=240, metavar="MINUTES", help="default: 240"
     )
 
+    p_hub = sub.add_parser(
+        "hub", parents=[common],
+        help="read-only overview: sessions, task reports, recent activity",
+        allow_abbrev=False,
+    )
+    p_hub.add_argument(
+        "--project", action="append", default=None, metavar="DIR",
+        help="show this project (repeatable); default: the project around cwd",
+    )
+    p_hub.add_argument(
+        "--all", action="store_true",
+        help="show every registered project, deduplicated by database",
+    )
+    p_hub.add_argument(
+        "--watch", type=float, nargs="?", const=2.0, metavar="SECONDS",
+        help="refresh every SECONDS until Ctrl+C (default: 2 seconds)",
+    )
+    hub_sub = p_hub.add_subparsers(dest="hub_command")
+    p_hub_projects = hub_sub.add_parser(
+        "projects", help="manage the user-level project registry",
+        allow_abbrev=False,
+    )
+    projects_sub = p_hub_projects.add_subparsers(
+        dest="projects_command", required=True
+    )
+    hub_leaf = argparse.ArgumentParser(add_help=False)
+    hub_leaf.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_hub_add = projects_sub.add_parser(
+        "add", parents=[hub_leaf], help="register project directories",
+        allow_abbrev=False,
+    )
+    p_hub_add.add_argument("dirs", nargs="+", metavar="DIR")
+    p_hub_remove = projects_sub.add_parser(
+        "remove", parents=[hub_leaf], help="unregister project directories",
+        allow_abbrev=False,
+    )
+    p_hub_remove.add_argument("dirs", nargs="+", metavar="DIR")
+    projects_sub.add_parser(
+        "list", parents=[hub_leaf], help="list registered projects",
+        allow_abbrev=False,
+    )
+
     p_skill = sub.add_parser(
         "skill", help="manage the agent-sync-delegate skill", allow_abbrev=False
     )
@@ -661,6 +712,83 @@ def _read_event_json(source: str) -> object:
         raise AgentSyncError(f"invalid JSON in {source}: {exc}") from exc
 
 
+def _dispatch_hub(args: argparse.Namespace) -> int:
+    """The hub is a reader: snapshot/render logic lives in hub.py, this is
+    argument validation and output only. Ctrl+C exits cleanly with code 0."""
+    from . import hub
+
+    if args.hub_command == "projects":
+        if args.watch is not None or args.project or args.all:
+            raise UsageError(
+                "hub projects: cannot be combined with --watch/--project/--all"
+            )
+        if args.projects_command == "add":
+            result = hub.add_roots(args.dirs)
+            if args.json:
+                _print_json(result)
+            else:
+                for root in result["added"]:
+                    print(f"registered {root}")
+                for root in result["already_registered"]:
+                    print(f"already registered {root}")
+                print(f"registry: {result['registry']}")
+        elif args.projects_command == "remove":
+            result = hub.remove_roots(args.dirs)
+            if args.json:
+                _print_json(result)
+            else:
+                for root in result["removed"]:
+                    print(f"unregistered {root}")
+                for root in result["not_registered"]:
+                    print(f"not registered {root}")
+                print(f"registry: {result['registry']}")
+        else:  # list
+            roots = hub.load_roots()
+            if args.json:
+                _print_json({
+                    "registry": str(hub.registry_path()),
+                    "projects": [str(r) for r in roots],
+                })
+            else:
+                print(
+                    f"{len(roots)} registered project(s) "
+                    f"({hub.registry_path()})"
+                )
+                for root in roots:
+                    print(f"  {root}")
+        return 0
+
+    if args.all and args.project:
+        raise UsageError("hub: --all cannot be combined with --project")
+    if args.watch is not None and not 0 < args.watch < float("inf"):
+        raise UsageError("hub: --watch N must be a positive number of seconds")
+    roots = hub.select_roots(args.project, args.all)
+    try:
+        while True:
+            document = hub.snapshot(roots)
+            if args.json:
+                if args.watch is None:
+                    _print_json(document)
+                else:
+                    # Watch + JSON: one compact JSON document per line per
+                    # refresh (JSON Lines), flushed so pipes stay live.
+                    print(
+                        json.dumps(
+                            document, ensure_ascii=False, separators=(",", ":")
+                        ),
+                        flush=True,
+                    )
+            else:
+                print(hub.render_text(document), flush=True)
+                if args.watch is not None:
+                    print(flush=True)
+            if args.watch is None:
+                return 0
+            time.sleep(args.watch)
+    except KeyboardInterrupt:
+        return 0
+
+
 def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "init":
         root = args.root if args.root is not None else Path.cwd()
@@ -733,6 +861,9 @@ def _dispatch(args: argparse.Namespace) -> int:
             print(mcp_server.config_snippet(), end="")
             return 0
         return mcp_server.main()
+
+    if args.command == "hub":
+        return _dispatch_hub(args)
 
     with AgentSync.open() as sync:
         if args.command == "status":

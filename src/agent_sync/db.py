@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -168,6 +169,33 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout = 5000")
     _enable_wal(conn)
     conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def connect_readonly(db_path: Path) -> sqlite3.Connection:
+    """Open an EXISTING database strictly read-only (hub, HUB-001).
+
+    Unlike ``connect`` this never creates a directory or a database file,
+    never migrates and never changes the journal mode. The ``mode=ro`` URI
+    makes SQLite refuse every write, including WAL checkpointing. Reading a
+    WAL database may still create empty ``-shm``/``-wal`` sidecar files (a
+    SQLite reader behavior shared by every read connection); the database
+    file itself is untouched. A missing file raises ``DatabaseError``; an
+    open that fails (e.g. the directory is not writable so WAL recovery
+    cannot set up shared memory) raises the sqlite3 error for the caller to
+    report as busy — there is deliberately no writable fallback.
+    """
+    db_path = Path(os.path.abspath(str(db_path)))
+    if not db_path.is_file():
+        raise DatabaseError(f"database does not exist: {db_path}")
+    # as_uri() percent-encodes spaces, non-ASCII, '?' and '#' (D12, Windows).
+    conn = sqlite3.connect(
+        db_path.as_uri() + "?mode=ro", uri=True, timeout=5.0, isolation_level=None
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
+    # Pin a single WAL snapshot across all SELECTs in this hub refresh.
+    conn.execute("BEGIN")
     return conn
 
 

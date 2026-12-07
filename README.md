@@ -139,6 +139,61 @@ projects. Further ones wait for a free place. To match your plan, put this into
 
 Only sessions started by `agent-sync` are counted.
 
+## Hub
+
+`agent-sync hub` is a read-only overview of sessions, task-completion reports
+and recent activity — for the project around the current directory, for
+`--project DIR` (repeatable), or for every registered project with `--all`:
+
+```
+agent-sync hub                     # this project
+agent-sync hub --json              # one JSON document (the data contract)
+agent-sync hub --all               # every registered project
+agent-sync hub --watch 5           # reprint every 5 seconds; Ctrl+C exits 0
+agent-sync hub projects add DIR    # register a project (explicit, user-level)
+agent-sync hub projects list
+agent-sync hub projects remove DIR
+```
+
+Registration lives only in `~/.agent-sync/hub/projects.json` — never in a
+project; a project-level file of that name is ignored. Roots that share one
+database (linked git worktrees, or an `AGENT_SYNC_DB` override) are shown
+once, listing every root that maps to it.
+
+The hub never writes to a project: it uses a real read-only SQLite connection
+(`mode=ro`), never creates or migrates a database, and never scans, publishes
+or launches anything. An older database is reported as `needs_migration`, a
+newer one as `newer`, an unopenable one as `busy` — run a normal command such
+as `agent-sync status` to migrate or recover, then retry. Reading a WAL
+database may create empty `state.db-shm`/`state.db-wal` sidecar files, like
+any SQLite reader; the database file itself is untouched.
+
+Status labels stay honest about what is observable:
+
+- Sessions: `ended` (an end was recorded), `active` (no end recorded —
+  liveness is not proven), `stale?` (no end recorded and no activity for
+  2 hours). A session id is an ephemeral handle, not a durable agent
+  identity; the provider shown is the recorded host (or `anthropic`), not a
+  configured provider name.
+- Delegations: `not started`, `started (lock held; may be queued)` — a
+  delegated window waiting for a provider slot already holds its lock, so
+  "running" is never claimed — and `ended (lock released)`. Reports are
+  joined by delegation id; a verification status is a self-reported claim,
+  and no verification means "not reported", never "passed".
+- Activity: the latest 10 events, newest first. Agent-authored text is
+  stripped of control characters; long details are truncated.
+
+`--watch` refreshes every two seconds. `--watch N` uses an interval of N seconds without clearing the
+screen. With `--json`, watch prints one compact JSON document per line per
+refresh (JSON Lines). Ctrl+C exits cleanly with code 0. Exit codes match the
+rest of the CLI: 3 when no project is found (or the registry is empty with
+`--all`), 2 for usage errors, 1 for errors such as a malformed registry.
+Per-project problems are reported inside the snapshot and never abort the
+other projects.
+
+Not in this release: knowledge and provider views, task-file listings, HTML
+export, queue positions and slot attribution (see `Docs/Handoffs/HUB-001.md`).
+
 ## Adding a provider
 
 Edit `~/.agent-sync/providers.json` — never a file in the project; project
