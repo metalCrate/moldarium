@@ -63,6 +63,64 @@ def _write_if_missing(path: Path, text: str) -> None:
         pass
 
 
+# -- bounded history read support (web hub, TASK-011 / PLAN-003 W2) ---------
+# Pure-read helpers shared by the keyset-paginated methods below. Caps keep
+# every browser request bounded regardless of history size; search text is
+# always bound as a parameter, never interpolated into SQL.
+
+SEARCH_TEXT_MAX = 200  # longest search/filter string accepted from a caller
+PAGE_LIMIT_MAX = 100   # hard cap on any single history page
+
+# The session overview columns, shared by session_overview (all rows, oldest
+# first) and sessions_page (a bounded keyset page, newest first). The per-row
+# subqueries are bounded by the number of rows returned, never by history.
+_SESSION_OVERVIEW_SELECT = (
+    "SELECT s.session_id, s.agent, s.provider, s.model, s.cursor, "
+    "s.notified, s.started_at, s.ended_at, "
+    "(SELECT COUNT(*) FROM events e WHERE e.event_id > s.cursor "
+    " AND (e.author_session_id IS NULL "
+    "      OR e.author_session_id <> s.session_id)) AS unseen, "
+    "(SELECT COUNT(*) FROM edits d WHERE d.session_id = s.session_id) "
+    " AS edit_count, "
+    "(SELECT MAX(d.updated_at) FROM edits d "
+    " WHERE d.session_id = s.session_id) AS last_edit_at, "
+    "(SELECT MAX(e.timestamp) FROM events e "
+    " WHERE e.author_session_id = s.session_id) AS last_event_at "
+    "FROM sessions s"
+)
+
+
+def _check_page_limit(limit: object) -> None:
+    if not is_int(limit) or not 1 <= limit <= PAGE_LIMIT_MAX:
+        raise ValidationError(
+            "limit", f"must be an integer between 1 and {PAGE_LIMIT_MAX}"
+        )
+
+
+def _check_search(search: object) -> str | None:
+    if search is None:
+        return None
+    if (
+        not isinstance(search, str)
+        or not search.strip()
+        or len(search) > SEARCH_TEXT_MAX
+    ):
+        raise ValidationError(
+            "search",
+            f"must be a non-blank string of at most {SEARCH_TEXT_MAX} characters",
+        )
+    return search
+
+
+def _like_escape(text: str) -> str:
+    """Escape LIKE wildcards so search text matches literally (ESCAPE '\\')."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _like_contains(text: str) -> str:
+    return "%" + _like_escape(text) + "%"
+
+
 def _insert_event_row(conn, normalized: dict, author: Author, content: str):
     """INSERT one validated event and return its row. Caller owns the
     transaction; shared by publish_event and detection (M2b)."""
@@ -424,18 +482,7 @@ class AgentSync:
         None. ``notified`` is the highest event id shown to the session (D21).
         """
         rows = self._conn.execute(
-            "SELECT s.session_id, s.agent, s.provider, s.model, s.cursor, "
-            "s.notified, s.started_at, s.ended_at, "
-            "(SELECT COUNT(*) FROM events e WHERE e.event_id > s.cursor "
-            " AND (e.author_session_id IS NULL "
-            "      OR e.author_session_id <> s.session_id)) AS unseen, "
-            "(SELECT COUNT(*) FROM edits d WHERE d.session_id = s.session_id) "
-            " AS edit_count, "
-            "(SELECT MAX(d.updated_at) FROM edits d "
-            " WHERE d.session_id = s.session_id) AS last_edit_at, "
-            "(SELECT MAX(e.timestamp) FROM events e "
-            " WHERE e.author_session_id = s.session_id) AS last_event_at "
-            "FROM sessions s ORDER BY s.started_at, s.session_id"
+            _SESSION_OVERVIEW_SELECT + " ORDER BY s.started_at, s.session_id"
         ).fetchall()
         return [dict(row) for row in rows]
 
@@ -447,6 +494,40 @@ class AgentSync:
         rows = self._conn.execute(
             "SELECT session_id, worktree FROM edits "
             "GROUP BY session_id, worktree ORDER BY session_id, worktree"
+        ).fetchall()
+        out: dict[str, list[str]] = {}
+        for row in rows:
+            out.setdefault(row["session_id"], []).append(row["worktree"])
+        return out
+
+    def session_worktrees_for(self, session_ids: list[str]) -> dict[str, list[str]]:
+        """Worktree keys for at most one page of sessions (bounded IN list).
+
+        Like ``session_worktrees`` but restricted to the given session ids, so
+        a web history page never aggregates the whole edits table. Uses the
+        ``edits_session`` index; same partial-list caveat (no worktree column
+        on sessions themselves).
+        """
+        if (
+            not isinstance(session_ids, (list, tuple))
+            or len(session_ids) > PAGE_LIMIT_MAX
+            or not all(
+                isinstance(sid, str) and sid and len(sid) <= SEARCH_TEXT_MAX
+                for sid in session_ids
+            )
+        ):
+            raise ValidationError(
+                "session_ids",
+                f"must be a list of at most {PAGE_LIMIT_MAX} non-blank session ids",
+            )
+        if not session_ids:
+            return {}
+        placeholders = ",".join("?" for _ in session_ids)
+        rows = self._conn.execute(
+            "SELECT session_id, worktree FROM edits "
+            f"WHERE session_id IN ({placeholders}) "
+            "GROUP BY session_id, worktree ORDER BY session_id, worktree",
+            list(session_ids),
         ).fetchall()
         out: dict[str, list[str]] = {}
         for row in rows:
@@ -476,6 +557,186 @@ class AgentSync:
             "SELECT * FROM events WHERE type = ? ORDER BY event_id",
             (event_type,),
         ).fetchall()
+        return [Event.from_row(row) for row in rows]
+
+    # -- bounded history reads (web hub, TASK-011 / PLAN-003 W2) -------------
+    # Pure SELECTs with keyset pagination (never OFFSET) and server-side text
+    # search via bound LIKE parameters. Safe on an open_readonly instance.
+    # Caps keep every browser request bounded regardless of history size.
+
+    def session_counts(self) -> dict:
+        """One aggregate scan of the sessions table: total, ended and active
+        (no end recorded). No per-session subqueries — cheap enough to poll.
+        "active" never means proven running (PLAN-002 C2)."""
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS total, "
+            "SUM(CASE WHEN ended_at IS NOT NULL THEN 1 ELSE 0 END) AS ended "
+            "FROM sessions"
+        ).fetchone()
+        total = row["total"]
+        ended = row["ended"] or 0
+        return {"total": total, "ended": ended, "active": total - ended}
+
+    def events_page(
+        self,
+        *,
+        before: int | None = None,
+        limit: int = 50,
+        event_type: str | None = None,
+        author_session: str | None = None,
+        search: str | None = None,
+    ) -> list[Event]:
+        """A bounded page of events, newest first, with a stable keyset cursor.
+
+        ``before`` is an event_id: the page is strictly older than it (pass the
+        last id of the previous page). ``search`` matches summary, details,
+        system, references and changed_files with a bound, escaped LIKE
+        (case-insensitive for ASCII, SQLite's default). Filters combine with
+        AND. Never OFFSET, never a full-history fetch.
+        """
+        _check_page_limit(limit)
+        if before is not None and (not is_int(before) or before < 0):
+            raise ValidationError("before", "must be a non-negative event id")
+        if event_type is not None and event_type not in EVENT_TYPES:
+            raise ValidationError(
+                "type", "must be one of: " + ", ".join(sorted(EVENT_TYPES))
+            )
+        if author_session is not None and (
+            not isinstance(author_session, str)
+            or not author_session.strip()
+            or len(author_session) > SEARCH_TEXT_MAX
+        ):
+            raise ValidationError(
+                "author_session",
+                f"must be a non-blank string of at most {SEARCH_TEXT_MAX} characters",
+            )
+        search = _check_search(search)
+        clauses: list[str] = []
+        params: list = []
+        if before is not None:
+            clauses.append("event_id < ?")
+            params.append(before)
+        if event_type is not None:
+            clauses.append("type = ?")
+            params.append(event_type)
+        if author_session is not None:
+            clauses.append("author_session_id = ?")
+            params.append(author_session)
+        if search is not None:
+            pattern = _like_contains(search)
+            clauses.append(
+                "(summary LIKE ? ESCAPE '\\' OR details LIKE ? ESCAPE '\\' "
+                "OR system LIKE ? ESCAPE '\\' OR \"references\" LIKE ? ESCAPE '\\' "
+                "OR changed_files LIKE ? ESCAPE '\\')"
+            )
+            params.extend([pattern] * 5)
+        sql = "SELECT * FROM events"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY event_id DESC LIMIT ?"
+        params.append(limit)
+        rows = self._conn.execute(sql, params).fetchall()
+        return [Event.from_row(row) for row in rows]
+
+    def sessions_page(
+        self,
+        *,
+        before: tuple[str, str] | None = None,
+        limit: int = 50,
+        search: str | None = None,
+        session_id: str | None = None,
+    ) -> list[dict]:
+        """A bounded page of session overview rows, newest first.
+
+        Same columns as ``session_overview`` (unseen, edit_count, activity
+        timestamps). The keyset cursor is the ``(started_at, session_id)`` pair
+        of the last row; ``before`` returns rows strictly older than it.
+        ``search`` matches session_id, agent, provider and model (bound LIKE).
+        ``session_id`` fetches one exact row (drill-down). The per-row subqueries
+        are bounded by the page size, never by the whole history.
+        """
+        _check_page_limit(limit)
+        if before is not None and (
+            not isinstance(before, (tuple, list))
+            or len(before) != 2
+            or not all(isinstance(x, str) and x for x in before)
+        ):
+            raise ValidationError(
+                "before", "must be a (started_at, session_id) pair of strings"
+            )
+        if session_id is not None and (
+            not isinstance(session_id, str)
+            or not session_id.strip()
+            or len(session_id) > SEARCH_TEXT_MAX
+        ):
+            raise ValidationError(
+                "session_id",
+                f"must be a non-blank string of at most {SEARCH_TEXT_MAX} characters",
+            )
+        search = _check_search(search)
+        clauses: list[str] = []
+        params: list = []
+        if session_id is not None:
+            clauses.append("s.session_id = ?")
+            params.append(session_id)
+        if before is not None:
+            clauses.append(
+                "(s.started_at < ? OR (s.started_at = ? AND s.session_id < ?))"
+            )
+            params.extend([before[0], before[0], before[1]])
+        if search is not None:
+            pattern = _like_contains(search)
+            clauses.append(
+                "(s.session_id LIKE ? ESCAPE '\\' OR s.agent LIKE ? ESCAPE '\\' "
+                "OR s.provider LIKE ? ESCAPE '\\' OR s.model LIKE ? ESCAPE '\\')"
+            )
+            params.extend([pattern] * 4)
+        sql = _SESSION_OVERVIEW_SELECT
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY s.started_at DESC, s.session_id DESC LIMIT ?"
+        params.append(limit)
+        rows = self._conn.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def events_referencing(
+        self,
+        reference: str,
+        *,
+        event_type: str | None = None,
+        limit: int = 50,
+    ) -> list[Event]:
+        """Events whose references contain one exact element, newest first.
+
+        The reference is matched as a whole JSON array element (the stored
+        ``references`` text is ``json.dumps(..., ensure_ascii=False)``), so
+        ``delegation:abc`` never matches ``delegation:abcd``. Bound, escaped
+        LIKE; bounded by ``limit``. Used for delegation drill-down.
+        """
+        if (
+            not isinstance(reference, str)
+            or not reference.strip()
+            or len(reference) > SEARCH_TEXT_MAX
+        ):
+            raise ValidationError(
+                "reference",
+                f"must be a non-blank string of at most {SEARCH_TEXT_MAX} characters",
+            )
+        _check_page_limit(limit)
+        if event_type is not None and event_type not in EVENT_TYPES:
+            raise ValidationError(
+                "type", "must be one of: " + ", ".join(sorted(EVENT_TYPES))
+            )
+        needle = json.dumps(reference, ensure_ascii=False)
+        pattern = "%" + _like_escape(needle) + "%"
+        sql = "SELECT * FROM events WHERE \"references\" LIKE ? ESCAPE '\\'"
+        params: list = [pattern]
+        if event_type is not None:
+            sql += " AND type = ?"
+            params.append(event_type)
+        sql += " ORDER BY event_id DESC LIMIT ?"
+        params.append(limit)
+        rows = self._conn.execute(sql, params).fetchall()
         return [Event.from_row(row) for row in rows]
 
     # -- change detection (M2b) ----------------------------------------------

@@ -13,10 +13,17 @@ size-0 guard first, then a ``try_lock`` that is released immediately. A held
 lock is labelled "started (lock held; may be queued)", never "running"
 (PLAN-002 C2). All agent-authored text is stripped of control characters
 before it reaches any output surface (C5); ``details`` is truncated.
+
+The web hub backend (TASK-011A: ``project_index``, ``web_overview``,
+``history_page``) builds the fixed browser contract on the same row builders
+and labels, with every section bounded to ``WEB_SECTION_LIMIT`` rows and
+keyset-paginated history reads in ``core``. The terminal snapshot keeps its
+exact legacy shape. ``hub_web`` serves these reads on loopback only.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -27,7 +34,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import locks
+from . import locks, review
 from .core import AgentSync
 from .db import SCHEMA_VERSION
 from .errors import (
@@ -42,6 +49,11 @@ from .paths import database_path, find_root
 ACTIVITY_LIMIT = 10
 DETAILS_LIMIT = 2000
 STALE_AFTER_SECONDS = 7200  # matches core.stale_edit_sessions' default
+# Web hub (TASK-011A): every overview section is bounded to this many rows,
+# and history pages are capped by core.PAGE_LIMIT_MAX. The overview never
+# fetches all history: newest-N keyset reads only (PLAN-003 W2).
+WEB_SECTION_LIMIT = 24
+HISTORY_KINDS = ("tasks", "sessions", "events")
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _DELEGATION_ID_RE = re.compile(r"[0-9a-f]{12}")
@@ -350,7 +362,24 @@ def _reports_by_delegation(reports: list[Event]) -> dict[str, list[dict]]:
     return out
 
 
-def _delegations(db_path: Path, reports_by_id: dict[str, list[dict]]) -> list[dict]:
+def _handoff_reference(report: dict) -> str | None:
+    """The report's ``handoff:<path>`` reference (TASK-008), if any.
+
+    The JSON document keeps its existing shape: the handoff travels inside
+    ``report.references``; only the text view names it explicitly.
+    """
+    for ref in report.get("references") or []:
+        if ref.startswith("handoff:"):
+            return ref[len("handoff:"):]
+    return None
+
+
+def _delegations(
+    db_path: Path,
+    reports_by_id: dict[str, list[dict]],
+    *,
+    section_limit: int | None = None,
+) -> list[dict]:
     directory = db_path.parent / "delegations"
     states: dict[str, str] = {}
     try:
@@ -368,7 +397,7 @@ def _delegations(db_path: Path, reports_by_id: dict[str, list[dict]]) -> list[di
         task = None
         if report is not None:
             for ref in report["references"]:
-                if not ref.startswith("delegation:"):
+                if not ref.startswith(("delegation:", "handoff:")):
                     task = ref
                     break
         out.append({
@@ -378,6 +407,20 @@ def _delegations(db_path: Path, reports_by_id: dict[str, list[dict]]) -> list[di
             "report": report,
             "report_count": len(reports),
         })
+    if section_limit is not None:
+        # Bounded web view: live work first (a held lock may be queued, C2),
+        # then the most recently reported delegations, then the rest. The
+        # legacy terminal/JSON order (by id) is untouched when unbounded.
+        def rank(delegation: dict):
+            if delegation["state"] == "started_lock_held":
+                return (0, 0, delegation["id"])
+            report = delegation["report"]
+            if report is not None:
+                return (1, -report["event_id"], delegation["id"])
+            return (2, 0, delegation["id"])
+
+        out.sort(key=rank)
+        out = out[:section_limit]
     return out
 
 
@@ -454,6 +497,78 @@ def _session_entry(
     }
 
 
+_MISSING_DB_ERROR = (
+    "database not found; run 'agent-sync init' in this project "
+    "(the hub never creates it)"
+)
+_BUSY_SUFFIX = (
+    "; retry, or run a normal agent-sync command first "
+    "(WAL recovery needs a writable open; the hub never falls back to one)"
+)
+
+
+def _schema_status(sync: AgentSync, entry: dict) -> bool:
+    """Report an older/newer schema without touching it (D3). True when the
+    schema matches and the regular reads may run. Shared by the terminal
+    snapshot and the web overview so the messages never drift."""
+    version = sync.schema_version()
+    if version < SCHEMA_VERSION:
+        entry["db_status"] = "needs_migration"
+        entry["error"] = (
+            f"database schema version {version} is older than "
+            f"{SCHEMA_VERSION}; run a normal agent-sync command "
+            "(e.g. 'agent-sync status') to migrate — the hub never migrates"
+        )
+        return False
+    if version > SCHEMA_VERSION:
+        entry["db_status"] = "newer"
+        entry["error"] = (
+            f"database schema version {version} is newer than the "
+            f"supported version {SCHEMA_VERSION}; unsupported, "
+            "never modified (D3)"
+        )
+        return False
+    return True
+
+
+def _apply_db_error(entry: dict, exc: Exception) -> None:
+    entry["db_status"] = _classify_db_error(exc)
+    message = _safe_text(str(exc))
+    if entry["db_status"] == "busy":
+        message += _BUSY_SUFFIX
+    entry["error"] = message
+
+
+def _known_roots(roots: list[Path], db_path: Path) -> dict[str, str]:
+    """Opaque worktree key -> display path, including the main worktree root
+    named by the database location (C8)."""
+    known = {_root_key(r): str(r) for r in roots}
+    if (
+        db_path.parent.name == "runtime"
+        and db_path.parent.parent.name == ".agent-sync"
+    ):
+        main_root = db_path.parent.parent.parent
+        known.setdefault(_root_key(main_root), str(main_root))
+    return known
+
+
+def _attach_reviews(delegations: list[dict], reviews_by_id: dict) -> None:
+    for delegation in delegations:
+        record = reviews_by_id.get(delegation["id"])
+        if record:
+            report = delegation["report"]
+            delegation["review"] = {
+                "event_id": record.event.event_id,
+                "completion_event_id": record.completion_event_id,
+                "base": record.base,
+                "target": record.target,
+                "outcome": record.outcome,
+                "matches_latest_report": bool(
+                    report and report["event_id"] == record.completion_event_id
+                ),
+            }
+
+
 def _project_snapshot(
     root: Path,
     roots: list[Path],
@@ -465,42 +580,17 @@ def _project_snapshot(
     entry["roots"] = [str(r) for r in roots]
     entry["error"] = None
     reports_by_id: dict[str, list[dict]] = {}
+    reviews_by_id: dict[str, review.ReviewRecord] = {}
     if not db_path.is_file():
         entry["db_status"] = "missing"
-        entry["error"] = (
-            "database not found; run 'agent-sync init' in this project "
-            "(the hub never creates it)"
-        )
+        entry["error"] = _MISSING_DB_ERROR
     else:
         sync = None
         try:
             sync = AgentSync.open_readonly(root)
-            version = sync.schema_version()
-            if version < SCHEMA_VERSION:
-                entry["db_status"] = "needs_migration"
-                entry["error"] = (
-                    f"database schema version {version} is older than "
-                    f"{SCHEMA_VERSION}; run a normal agent-sync command "
-                    "(e.g. 'agent-sync status') to migrate — the hub never "
-                    "migrates"
-                )
-            elif version > SCHEMA_VERSION:
-                entry["db_status"] = "newer"
-                entry["error"] = (
-                    f"database schema version {version} is newer than the "
-                    f"supported version {SCHEMA_VERSION}; unsupported, "
-                    "never modified (D3)"
-                )
-            else:
+            if _schema_status(sync, entry):
                 entry["revision"] = sync.revision()
-                known = {_root_key(r): str(r) for r in roots}
-                # The database location names the main worktree root.
-                if (
-                    db_path.parent.name == "runtime"
-                    and db_path.parent.parent.name == ".agent-sync"
-                ):
-                    main_root = db_path.parent.parent.parent
-                    known.setdefault(_root_key(main_root), str(main_root))
+                known = _known_roots(roots, db_path)
                 worktrees = sync.session_worktrees()
                 entry["sessions"] = [
                     _session_entry(
@@ -511,45 +601,38 @@ def _project_snapshot(
                 reports_by_id = _reports_by_delegation(
                     sync.events_of_type("task_completed")
                 )
+                reviews_by_id = {record.delegation: record for record in review.list_reviews(sync)}
                 entry["activity"] = [
                     _sanitize_event(event.to_json())
                     for event in sync.latest_events(activity_limit)
                 ]
         except (DatabaseError, sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
-            entry["db_status"] = _classify_db_error(exc)
-            message = _safe_text(str(exc))
-            if entry["db_status"] == "busy":
-                message += (
-                    "; retry, or run a normal agent-sync command first "
-                    "(WAL recovery needs a writable open; the hub never "
-                    "falls back to one)"
-                )
-            entry["error"] = message
+            _apply_db_error(entry, exc)
         finally:
             if sync is not None:
                 sync.close()
     # Lock files are independent of the database; probe them either way.
     entry["delegations"] = _delegations(db_path, reports_by_id)
+    _attach_reviews(entry["delegations"], reviews_by_id)
     return entry
 
 
-def snapshot(
-    roots: list[Path],
-    *,
-    activity_limit: int = ACTIVITY_LIMIT,
-    now: datetime | None = None,
-) -> dict:
-    """One JSON-able document: every project's sessions, delegation reports
-    and recent activity. Roots that resolve to the same database (linked
-    worktrees, ``AGENT_SYNC_DB``) are shown once, listing all their roots
-    (C11). Pure reads; per-project errors are data, not exceptions."""
-    if now is None:
-        now = datetime.now(timezone.utc)
-    cutoff = (
+def _stale_cutoff(now: datetime) -> str:
+    return (
         (now - timedelta(seconds=STALE_AFTER_SECONDS))
         .isoformat(timespec="seconds")
         .replace("+00:00", "Z")
     )
+
+
+def _group_roots(roots: list[Path]):
+    """Deduplicate roots by normcased database path (C11), preserving order.
+
+    Returns ``(ordered, groups, override)``: ``ordered`` is a list of
+    ``("group", key)`` / ``("entry", error_project)`` pairs, ``groups`` maps
+    each key to ``{"root", "roots", "database"}``. Shared unchanged by the
+    terminal snapshot, the web overview and the web project index.
+    """
     override = bool(os.environ.get("AGENT_SYNC_DB"))
     groups: dict[str, dict] = {}
     ordered: list[tuple[str, object]] = []
@@ -575,6 +658,23 @@ def snapshot(
             continue
         groups[key] = {"root": root, "roots": [root], "database": db_path}
         ordered.append(("group", key))
+    return ordered, groups, override
+
+
+def snapshot(
+    roots: list[Path],
+    *,
+    activity_limit: int = ACTIVITY_LIMIT,
+    now: datetime | None = None,
+) -> dict:
+    """One JSON-able document: every project's sessions, delegation reports
+    and recent activity. Roots that resolve to the same database (linked
+    worktrees, ``AGENT_SYNC_DB``) are shown once, listing all their roots
+    (C11). Pure reads; per-project errors are data, not exceptions."""
+    if now is None:
+        now = datetime.now(timezone.utc)
+    cutoff = _stale_cutoff(now)
+    ordered, groups, override = _group_roots(roots)
     projects = []
     for kind, item in ordered:
         if kind == "entry":
@@ -593,6 +693,288 @@ def snapshot(
         "db_override": override,
         "projects": projects,
     }
+
+
+# ---------------------------------------------------------------------------
+# Web hub backend (TASK-011A; PLAN-003 W1/W2). Pure reads, bounded rows.
+# The terminal snapshot above keeps its exact legacy shape; these functions
+# build the fixed browser contract on the same row builders and labels.
+# ---------------------------------------------------------------------------
+
+
+def _project_key(root: Path, db_path: Path | None) -> str:
+    """Opaque, stable project id: sha256 of the normcased database path
+    (PLAN-003 4.2). A root whose database path cannot be computed keys on
+    the root itself, so even an errored project row has a usable id."""
+    basis = os.path.normcase(str(db_path if db_path is not None else root))
+    return hashlib.sha256(os.fsencode(basis)).hexdigest()[:16]
+
+
+def project_index(roots: list[Path]) -> list[dict]:
+    """The project groups as ``{id, root, roots, database, ...}`` without
+    opening any database. The web server maps ``?project=<id>`` through this
+    on every history request, so it never trusts a browser-supplied path."""
+    ordered, groups, _ = _group_roots(roots)
+    out: list[dict] = []
+    for kind, item in ordered:
+        if kind == "entry":
+            out.append({
+                "id": _project_key(Path(item["root"]), None),
+                "root": item["root"],
+                "roots": item["roots"],
+                "database": None,
+                "db_status": item["db_status"],
+                "error": item["error"],
+            })
+        else:
+            group = groups[item]
+            out.append({
+                "id": _project_key(group["root"], group["database"]),
+                "root": str(group["root"]),
+                "roots": [str(r) for r in group["roots"]],
+                "database": str(group["database"]),
+            })
+    return out
+
+
+def _web_entry(entry: dict, key: str) -> dict:
+    """Project an internal snapshot entry onto the fixed browser contract."""
+    return {
+        "id": key,
+        "root": entry["root"],
+        "roots": entry["roots"],
+        "db_status": entry["db_status"],
+        "error": entry["error"],
+        "revision": entry["revision"],
+        "sessions": entry["sessions"],
+        "delegations": entry["delegations"],
+        "activity": entry["activity"],
+    }
+
+
+def _web_project_snapshot(
+    root: Path,
+    roots: list[Path],
+    db_path: Path,
+    cutoff: str,
+    cache: dict | None,
+) -> dict:
+    """One bounded overview entry for the web hub.
+
+    Every section reads at most ``WEB_SECTION_LIMIT`` rows (newest first).
+    Event-derived rows (reports, reviews, activity) are reused from ``cache``
+    while the revision is unchanged — events are append-only, so the revision
+    is a sound cache key. Session rows are always re-read: register/end/
+    acknowledge/track_edit change them without any event. Lock probes and the
+    staleness cutoff are always fresh for the same reason.
+    """
+    entry = _empty_project(root, db_path, "ok", "")
+    entry["roots"] = [str(r) for r in roots]
+    entry["error"] = None
+    reports_by_id: dict[str, list[dict]] = {}
+    reviews_by_id: dict[str, review.ReviewRecord] = {}
+    if not db_path.is_file():
+        entry["db_status"] = "missing"
+        entry["error"] = _MISSING_DB_ERROR
+    else:
+        sync = None
+        try:
+            sync = AgentSync.open_readonly(root)
+            if _schema_status(sync, entry):
+                revision = sync.revision()
+                entry["revision"] = revision
+                key = os.path.normcase(str(db_path))
+                rows = cache.get(key) if cache is not None else None
+                if rows is None or rows["revision"] != revision:
+                    rows = {
+                        "revision": revision,
+                        # Newest N of each kind; bounded keyset reads, never
+                        # a full-history fetch (PLAN-003 W2).
+                        "reports": sync.events_page(
+                            event_type="task_completed", limit=WEB_SECTION_LIMIT
+                        ),
+                        "reviews": sync.events_page(
+                            event_type=review.REVIEW_EVENT_TYPE,
+                            limit=WEB_SECTION_LIMIT,
+                        ),
+                        "activity": sync.latest_events(WEB_SECTION_LIMIT),
+                    }
+                    if cache is not None:
+                        cache[key] = rows
+                session_rows = sync.sessions_page(limit=WEB_SECTION_LIMIT)
+                worktrees = sync.session_worktrees_for(
+                    [row["session_id"] for row in session_rows]
+                )
+                known = _known_roots(roots, db_path)
+                entry["sessions"] = [
+                    _session_entry(
+                        row, worktrees.get(row["session_id"], []), known, cutoff
+                    )
+                    for row in session_rows
+                ]
+                # _reports_by_delegation expects oldest first (latest last).
+                reports_by_id = _reports_by_delegation(
+                    list(reversed(rows["reports"]))
+                )
+                # Newest review per delegation wins (rows are newest first).
+                for event in rows["reviews"]:
+                    record = review._review_from_event(event)
+                    if record is not None:
+                        reviews_by_id.setdefault(record.delegation, record)
+                entry["activity"] = [
+                    _sanitize_event(event.to_json()) for event in rows["activity"]
+                ]
+        except (DatabaseError, sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
+            _apply_db_error(entry, exc)
+        finally:
+            if sync is not None:
+                sync.close()
+    entry["delegations"] = _delegations(
+        db_path, reports_by_id, section_limit=WEB_SECTION_LIMIT
+    )
+    _attach_reviews(entry["delegations"], reviews_by_id)
+    return entry
+
+
+def web_overview(
+    roots: list[Path],
+    *,
+    now: datetime | None = None,
+    cache: dict | None = None,
+) -> dict:
+    """The bounded ``/api/overview`` document: ``{"projects": [...]}`` with
+    the fixed contract keys per project. Same dedupe, error isolation and
+    honest labels as ``snapshot``; every section capped at
+    ``WEB_SECTION_LIMIT`` rows. ``cache`` (owned by the server) lets idle
+    polls reuse event-derived rows; pass None to always re-read."""
+    if now is None:
+        now = datetime.now(timezone.utc)
+    cutoff = _stale_cutoff(now)
+    ordered, groups, override = _group_roots(roots)
+    projects = []
+    for kind, item in ordered:
+        if kind == "entry":
+            entry = item
+            key = _project_key(Path(entry["root"]), None)
+        else:
+            group = groups[item]
+            entry = _web_project_snapshot(
+                group["root"], group["roots"], group["database"], cutoff, cache
+            )
+            key = _project_key(group["root"], group["database"])
+        projects.append(_web_entry(entry, key))
+    return {
+        "projects": projects,
+        "generated_at": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "stale_after_seconds": STALE_AFTER_SECONDS,
+        "db_override": override,
+    }
+
+
+def _latest_review_for(sync: AgentSync, completion_event_id: int):
+    """The newest review record bound to one report, or None. One bounded,
+    parameterized reference lookup per report row (page-sized, not history-
+    sized)."""
+    events = sync.events_referencing(
+        f"completion-event:{completion_event_id}",
+        event_type=review.REVIEW_EVENT_TYPE,
+        limit=1,
+    )
+    for event in events:
+        record = review._review_from_event(event)
+        if record is not None and record.completion_event_id == completion_event_id:
+            return record
+    return None
+
+
+def history_page(
+    project: dict,
+    kind: str,
+    *,
+    q: str | None = None,
+    before=None,
+    limit: int = 25,
+    now: datetime | None = None,
+) -> dict:
+    """One bounded history page for ``/api/history``.
+
+    ``project`` is an entry from ``project_index`` (never a browser-supplied
+    path). ``kind`` is tasks | sessions | events; ``before`` is the decoded
+    keyset cursor (an event id, or a ``(started_at, session_id)`` pair for
+    sessions). Returns ``{"items", "next_before"}``; the server encodes
+    ``next_before`` into the opaque cursor. Items are the existing sanitized
+    ``Event.to_json()`` dicts (tasks filtered to task_completed server-side,
+    each with an optional ``review`` object) or session rows carrying the
+    contract keys plus the honest hub state labels. Raises DatabaseError when
+    the database is unavailable (reported, never created or migrated) and
+    ValidationError for malformed parameters.
+    """
+    if kind not in HISTORY_KINDS:
+        raise ValidationError("kind", "must be one of: " + ", ".join(HISTORY_KINDS))
+    if now is None:
+        now = datetime.now(timezone.utc)
+    database = project.get("database")
+    if database is None:
+        raise DatabaseError(
+            project.get("error") or "project database is unavailable"
+        )
+    db_path = Path(database)
+    if not db_path.is_file():
+        raise DatabaseError(_MISSING_DB_ERROR)
+    root = Path(project["root"])
+    roots = [Path(r) for r in project["roots"]]
+    items: list[dict] = []
+    next_before = None
+    with AgentSync.open_readonly(root) as sync:
+        version = sync.schema_version()
+        if version != SCHEMA_VERSION:
+            entry: dict = {}
+            _schema_status(sync, entry)
+            raise DatabaseError(entry["error"])
+        if kind == "sessions":
+            rows = sync.sessions_page(
+                before=tuple(before) if before is not None else None,
+                limit=limit,
+                search=q,
+            )
+            worktrees = sync.session_worktrees_for(
+                [row["session_id"] for row in rows]
+            )
+            known = _known_roots(roots, db_path)
+            cutoff = _stale_cutoff(now)
+            for row in rows:
+                session = _session_entry(
+                    row, worktrees.get(row["session_id"], []), known, cutoff
+                )
+                # The fixed contract names the raw columns; the hub labels
+                # (agent_label/provider_host, state, ...) travel alongside.
+                session["agent"] = _safe_text(row["agent"])
+                session["provider"] = _safe_text(row["provider"])
+                items.append(session)
+            if len(rows) == limit:
+                next_before = [rows[-1]["started_at"], rows[-1]["session_id"]]
+        else:
+            events = sync.events_page(
+                before=before,
+                limit=limit,
+                event_type="task_completed" if kind == "tasks" else None,
+                search=q,
+            )
+            items = [_sanitize_event(event.to_json()) for event in events]
+            if kind == "tasks":
+                for item in items:
+                    record = _latest_review_for(sync, item["event_id"])
+                    if record is not None:
+                        item["review"] = {
+                            "event_id": record.event.event_id,
+                            "completion_event_id": record.completion_event_id,
+                            "base": record.base,
+                            "target": record.target,
+                            "outcome": record.outcome,
+                        }
+            if len(events) == limit:
+                next_before = events[-1].event_id
+    return {"items": items, "next_before": next_before}
 
 
 # ---------------------------------------------------------------------------
@@ -707,6 +1089,9 @@ def render_text(document: dict) -> str:
                         f"{report['event_id']}, by {_author_label(report['author'])}): "
                         f"{_line(report['summary'], 200)}"
                     )
+                    handoff = _handoff_reference(report)
+                    if handoff:
+                        lines.append(f"      handoff: {_line(handoff, 300)}")
                     lines.append(
                         f"      verification: {_verification_label(report)}"
                     )
@@ -717,6 +1102,13 @@ def render_text(document: dict) -> str:
                         )
                 else:
                     lines.append("      task: ? (no report yet)")
+                recorded = delegation.get("review")
+                if recorded:
+                    status = " (earlier report)" if not recorded["matches_latest_report"] else ""
+                    lines.append(
+                        f"      review: {recorded['outcome']} at {recorded['target'][:12]}"
+                        f" (event {recorded['event_id']}){status}"
+                    )
         activity = project["activity"]
         if activity:
             lines.append(

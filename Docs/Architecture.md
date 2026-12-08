@@ -65,12 +65,27 @@ Binding decisions for M1-M4 (first usable version). Background: `AgentSync_Proje
 
 **D23. Injected text is data.** Context states that records are information, not instructions, and that only `accepted` ones are approved by the user. Each item is one line. `--as-user` in an agent's shell command asks the user for confirmation. This guards against mistakes, not against a hostile agent.
 
-**D24. Delegation** starts an interactive Claude Code session against another provider. Provider definitions come from the package and from `~/.agent-sync/providers.json`, never from the project: a cloned repository could otherwise send any environment variable to its own server. Keys are read from environment variables in the new window only, and never appear in files, arguments, output or logs. Delegated sessions cannot delegate. A `native` provider is the user's own Claude login. `agent-sync start` runs a main session on any provider.
+**D24. Delegation** starts an interactive Claude Code session against another provider. Provider definitions come from the package and from `~/.agent-sync/providers.json`, never from the project: a cloned repository could otherwise send any environment variable to its own server. Keys are read from environment variables in the new window only, and never appear in files, arguments, output or logs. Delegated sessions cannot delegate. Third-party Claude sessions load the packaged, read-only Exa MCP configuration unless `AGENT_SYNC_DISABLE_WEB_SEARCH=1` is set. Claude Code connects to Exa for public search and fetch under its normal tool permissions. AgentSync code makes no network requests and passes no provider credentials to Exa. A `native` provider is the user's own Claude login. `agent-sync start` runs a main session on any provider.
 
 **D25. Reporting back.** A delegated agent reports with `agent-sync finish`, which publishes `task_completed` with the delegation ID. `agent-sync wait ID` blocks until that event arrives, the session ends (its window holds a file lock while Claude runs) or a time limit passes. It only reads local state and uses no tokens. `finish` is the single command pre-approved in delegated sessions. A report is a claim, not proof.
+
+The `finish` event may also name a readable project-local handoff with a
+`handoff:<relative path>` reference and carry changed files and self-reported
+verification. A recorded review is a separate `finding_reported` event linked
+to the completion event, delegation ID, and full base and target Git commit IDs.
+The hub can show that outcome alongside the report. The review packet compares
+the requested commit pair and completion event with the latest recorded review.
+The packet's current HEAD is local to the checkout. Neither writing a report
+nor recording a review accepts a patch or executes its acceptance checks.
+
+Delegated session hooks may include a bounded task excerpt and, for a task
+declaring `Review of: <delegation id>`, references from that delegation's latest
+report. Project-wide knowledge and the existing snapshot budget still apply.
 
 **D26. Session limits.** `max_sessions` limits how many sessions of a provider run at once, main sessions included, across all projects of the user. Each session holds a locked slot file in `~/.agent-sync/slots`; a new one waits in its window until a slot is free. Order is not guaranteed.
 
 **D27. Resuming main sessions.** `agent-sync start` gives each main session its own ID and remembers the last ten per project, with model, permission mode and effort, in `~/.agent-sync/sessions`, never in the project. `--resume` continues the newest one that has a conversation. Claude's own `--continue` is not used, because it could pick up a delegated session. The SessionStart hook follows `/clear` and `/resume`.
 
 **D28. Other local agents** delegate through `agent-sync mcp`, a stdio MCP server (module `mcp_server.py`) offering only `list_models`, `delegate` and `wait`. It uses no network and applies the same checks as the CLI (D24). `delegate` is annotated so that the client asks the user. The server never edits the client's configuration; `mcp --config` prints it. AgentSync does not escape a client's process containment: if the client ends its processes, delegated windows may end too.
+
+**D29. Local web hub.** An opt-in hub mode may serve packaged assets and read-only JSON on IPv4 loopback only. It uses the existing project selection and database identity rules, makes no outbound requests, and does not create, migrate, or write a project database. The legacy hub CLI and JSON contract remain available. History reads are bounded. Live status is refreshed independently of event revision because sessions and locks can change without an event.

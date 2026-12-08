@@ -804,7 +804,19 @@ class TestRunHereArgs:
         assert argv[0] == str(Path("/bin/claude"))
         assert argv[1:3] == ["--model", "qwen4-max"]
         prompt = argv[3]
-        assert len(argv) == 4
+        config_flag, config_path, prompt_flag, web_prompt = argv[4:]
+        assert config_flag == "--mcp-config"
+        assert json.loads(Path(config_path).read_text(encoding="utf-8")) == {
+            "mcpServers": {
+                "agent-sync-web": {
+                    "type": "http",
+                    "url": "https://mcp.exa.ai/mcp?tools=web_search_exa,web_fetch_exa",
+                }
+            }
+        }
+        assert prompt_flag == "--append-system-prompt"
+        assert "mcp__agent-sync-web__web_search_exa" in web_prompt
+        assert "mcp__agent-sync-web__web_fetch_exa" in web_prompt
         assert "\n" not in prompt
         assert prompt.startswith("You are an external development agent.")
         assert "Docs/Tasks/TASK-TEST.md" in prompt
@@ -993,6 +1005,7 @@ class TestDelegateHereCLI:
         prompt = delegate.PROMPT_TEMPLATE.format(task="Docs/Tasks/TASK-TEST.md")
         assert rec["argv"] == [
             "--model", "qwen4-max", prompt + delegate.FINISH_PROMPT,
+            *delegate.web_search_args({}),
             "--allowedTools", delegate.FINISH_TOOLS,
         ]
         assert rec["env"]["AGENT_SYNC_TASK"] == "Docs/Tasks/TASK-TEST.md"

@@ -1,9 +1,12 @@
-"""Reporting the end of a delegated task (D25)."""
+"""Reporting the end of a delegated task (D25) and its evidence (TASK-008)."""
 
+import json
+import os
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -82,3 +85,305 @@ def test_cli(project_root, run_cli):
     assert run_cli(["finish", "Fertig \u2713"], project_root, env=env).returncode == 0
     proc = run_cli(["wait", ID], project_root)
     assert proc.returncode == 0 and "Fertig \u2713" in proc.stdout.decode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Completion evidence (TASK-008): declaration, override, escape, full report
+# ---------------------------------------------------------------------------
+
+TASK = "Docs/Tasks/T 1.md"  # the delegated fixture's task path
+HANDOFF = "Docs/Handoffs/H 1.md"
+
+
+def write_task(root, text="# Task\n"):
+    path = root / TASK
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def write_handoff(root, rel=HANDOFF):
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("# Handoff\n", encoding="utf-8")
+    return path
+
+
+def test_legacy_event_with_task_file_but_no_declaration(sync, delegated, project_root):
+    write_task(project_root, "# Task\n\nProse only, no declaration line.\n")
+    event = completion.finish(sync, "legacy", None)
+    assert event.references == [TASK, f"delegation:{ID}"]
+    assert event.changed_files == [] and event.verification is None
+
+
+def test_declaration_adds_handoff_reference(sync, delegated, project_root):
+    write_task(project_root, f"# Task\n\nExpected handoff: {HANDOFF}\n")
+    write_handoff(project_root)
+    event = completion.finish(sync, "done", None)
+    assert event.references == [TASK, f"handoff:{HANDOFF}", f"delegation:{ID}"]
+
+
+def test_explicit_handoff_overrides_declaration(sync, delegated, project_root):
+    write_task(project_root, f"Expected handoff: {HANDOFF}\n")
+    write_handoff(project_root)
+    write_handoff(project_root, "Other.md")
+    event = completion.finish(sync, "done", None, handoff="Other.md")
+    assert event.references == [TASK, "handoff:Other.md", f"delegation:{ID}"]
+
+
+def test_explicit_handoff_works_when_declared_one_is_missing(
+    sync, delegated, project_root
+):
+    # The declaration is not even read when --handoff is given.
+    write_task(project_root, "Expected handoff: Docs/Handoffs/absent.md\n")
+    write_handoff(project_root, "Other.md")
+    event = completion.finish(sync, "done", None, handoff="Other.md")
+    assert "handoff:Other.md" in event.references
+
+
+def test_handoff_outside_project_rejected(sync, delegated, project_root, tmp_path):
+    outside = tmp_path / "outside.md"
+    outside.write_text("x", encoding="utf-8")
+    for value in ("../outside.md", str(outside)):
+        with pytest.raises(ValidationError, match="outside the project"):
+            completion.finish(sync, "x", None, handoff=value)
+    assert sync.get_events() == []  # nothing published
+
+
+def test_declared_handoff_outside_project_rejected(sync, delegated, project_root, tmp_path):
+    (tmp_path / "outside.md").write_text("x", encoding="utf-8")
+    write_task(project_root, "Expected handoff: ../outside.md\n")
+    with pytest.raises(ValidationError, match="outside the project"):
+        completion.finish(sync, "x", None)
+    assert sync.get_events() == []
+
+
+def test_declared_handoff_must_exist(sync, delegated, project_root):
+    write_task(project_root, f"Expected handoff: {HANDOFF}\n")
+    with pytest.raises(ValidationError, match="not an existing regular file"):
+        completion.finish(sync, "x", None)
+    assert sync.get_events() == []
+
+
+def test_handoff_must_be_a_regular_file(sync, delegated, project_root):
+    (project_root / "Docs").mkdir()
+    with pytest.raises(ValidationError, match="not an existing regular file"):
+        completion.finish(sync, "x", None, handoff="Docs")
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: 1)() == 0,
+    reason="POSIX permissions, and root can read anything",
+)
+def test_unreadable_handoff_rejected(sync, delegated, project_root):
+    path = write_handoff(project_root)
+    path.chmod(0o000)
+    try:
+        with pytest.raises(ValidationError, match="cannot read"):
+            completion.finish(sync, "x", None, handoff=HANDOFF)
+    finally:
+        path.chmod(0o644)
+
+
+def test_symlinked_handoff_outside_rejected(sync, delegated, project_root, tmp_path):
+    outside = tmp_path / "outside.md"
+    outside.write_text("x", encoding="utf-8")
+    link = project_root / "link.md"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks not available on this platform/user")
+    with pytest.raises(ValidationError, match="outside the project"):
+        completion.finish(sync, "x", None, handoff="link.md")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows-only")
+def test_junction_handoff_outside_rejected(sync, delegated, project_root, tmp_path):
+    # A directory junction needs no privileges, unlike a symlink on Windows.
+    outside = tmp_path / "outside dir"
+    outside.mkdir()
+    (outside / "H.md").write_text("x", encoding="utf-8")
+    junction = project_root / "junction"
+    proc = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
+        capture_output=True, timeout=30,
+    )
+    if proc.returncode != 0 or not junction.exists():
+        pytest.skip("mklink /J not available")
+    with pytest.raises(ValidationError, match="outside the project"):
+        completion.finish(sync, "x", None, handoff="junction/H.md")
+
+
+def test_handoff_path_is_canonical(sync, delegated, project_root):
+    write_handoff(project_root)
+    absolute = str(project_root / HANDOFF)
+    for value in (absolute, "./Docs/Handoffs/H 1.md", "Docs/Handoffs/../Handoffs/H 1.md"):
+        event = completion.finish(sync, "canonical", None, handoff=value)
+        assert f"handoff:{HANDOFF}" in event.references
+
+
+def test_complete_evidence(sync, delegated, project_root):
+    write_task(project_root, f"Expected handoff: {HANDOFF}\n")
+    write_handoff(project_root)
+    event = completion.finish(
+        sync, "complete", None,
+        files=["src/a.py", "src\\b.py"],
+        verification={
+            "status": "verified", "tests_passed": 3, "tests_failed": 0,
+            "tests_not_run": ["slow suite"],
+        },
+    )
+    assert event.references == [TASK, f"handoff:{HANDOFF}", f"delegation:{ID}"]
+    assert event.changed_files == ["src/a.py", "src/b.py"]
+    assert event.verification.status == "verified"
+    assert event.verification.tests_passed == 3
+    assert event.verification.tests_failed == 0
+    assert event.verification.tests_not_run == ["slow suite"]
+
+
+def test_evidence_without_handoff_declaration(sync, delegated, project_root):
+    write_task(project_root)
+    event = completion.finish(
+        sync, "x", None, files=["a.py"], verification={"status": "unverified"}
+    )
+    assert event.references == [TASK, f"delegation:{ID}"]  # legacy references
+    assert event.changed_files == ["a.py"]
+    assert event.verification.status == "unverified"
+
+
+def test_declaration_must_be_a_canonical_top_level_line(sync, delegated, project_root):
+    write_task(project_root, (
+        "# Task\n"
+        "Prose mentions Expected handoff: Docs/Handoffs/inline.md here.\n"
+        "  Expected handoff: Docs/Handoffs/indented.md\n"
+        "- Expected handoff: Docs/Handoffs/list.md\n"
+        "> Expected handoff: Docs/Handoffs/quote.md\n"
+        "**Expected handoff:** Docs/Handoffs/bold.md\n"
+        "```text\nExpected handoff: Docs/Handoffs/example.md\n```\n"
+    ))
+    event = completion.finish(sync, "legacy", None)
+    assert event.references == [TASK, f"delegation:{ID}"]
+
+
+def test_declaration_first_line_wins_with_crlf_and_bom(sync, delegated, project_root):
+    path = write_task(project_root)
+    path.write_bytes(
+        b"\xef\xbb\xbf"  # PowerShell 5.1 BOM (D12)
+        + f"# Task\r\nExpected handoff: {HANDOFF}\r\n"
+        "Expected handoff: Docs/Handoffs/second.md\r\n".encode("utf-8")
+    )
+    write_handoff(project_root)  # only the first declared handoff exists
+    event = completion.finish(sync, "done", None)
+    assert f"handoff:{HANDOFF}" in event.references
+
+
+def test_unreadable_task_file_is_an_error(sync, delegated, project_root, monkeypatch):
+    write_task(project_root, f"Expected handoff: {HANDOFF}\n")
+
+    def locked(self):
+        raise PermissionError("file is locked")
+
+    monkeypatch.setattr(Path, "read_bytes", locked)
+    with pytest.raises(ValidationError, match="task"):
+        completion.finish(sync, "x", None)
+    assert sync.get_events() == []
+
+
+def test_non_utf8_task_file_is_an_error(sync, delegated, project_root):
+    path = write_task(project_root)
+    path.write_bytes(b"\xff\xfe\x00broken")
+    with pytest.raises(ValidationError, match="not valid UTF-8"):
+        completion.finish(sync, "x", None)
+
+
+# ---------------------------------------------------------------------------
+# CLI: the new finish flags end to end (subprocess, real files)
+# ---------------------------------------------------------------------------
+
+CLI_TASK = "Docs/Tasks/TASK-X.md"
+CLI_HANDOFF = "Docs/Handoffs/HX.md"
+
+
+def cli_project(project_root, declaration=True):
+    task = project_root / CLI_TASK
+    task.parent.mkdir(parents=True, exist_ok=True)
+    task.write_text(
+        f"# Task\n\nExpected handoff: {CLI_HANDOFF}\n" if declaration else "# Task\n",
+        encoding="utf-8",
+    )
+    handoff = project_root / CLI_HANDOFF
+    handoff.parent.mkdir(parents=True, exist_ok=True)
+    handoff.write_text("# Handoff\n", encoding="utf-8")
+    return {completion.ID_ENV: ID, completion.TASK_ENV: CLI_TASK}
+
+
+def test_cli_finish_evidence(project_root, run_cli):
+    env = cli_project(project_root)
+    verification = project_root / "verify.json"
+    verification.write_bytes(
+        b"\xef\xbb\xbf" + json.dumps({
+            "status": "partially_verified", "tests_passed": 2,
+            "tests_failed": 1, "tests_not_run": ["slow suite"],
+        }).encode("utf-8")
+    )
+    proc = run_cli(
+        ["finish", "Done \u2713", "--file", "src/a.py", "--file", "src/b.py",
+         "--verification-file", str(verification), "--json"],
+        project_root, env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    event = json.loads(proc.stdout.decode("utf-8"))
+    assert event["references"] == [
+        CLI_TASK, f"handoff:{CLI_HANDOFF}", f"delegation:{ID}"
+    ]
+    assert event["changed_files"] == ["src/a.py", "src/b.py"]
+    assert event["verification"] == {
+        "status": "partially_verified", "tests_passed": 2,
+        "tests_failed": 1, "tests_not_run": ["slow suite"],
+    }
+
+
+def test_cli_finish_handoff_override(project_root, run_cli):
+    env = cli_project(project_root)
+    other = project_root / "Other.md"
+    other.write_text("# Other\n", encoding="utf-8")
+    proc = run_cli(
+        ["finish", "done", "--handoff", "Other.md", "--json"], project_root, env=env
+    )
+    assert proc.returncode == 0, proc.stderr
+    event = json.loads(proc.stdout.decode("utf-8"))
+    assert event["references"] == [CLI_TASK, "handoff:Other.md", f"delegation:{ID}"]
+
+
+def test_cli_finish_rejects_escape_and_missing_handoff(project_root, run_cli, tmp_path):
+    env = cli_project(project_root)
+    outside = tmp_path / "outside.md"
+    outside.write_text("x", encoding="utf-8")
+    proc = run_cli(
+        ["finish", "x", "--handoff", str(outside)], project_root, env=env
+    )
+    assert proc.returncode == 1 and b"outside the project" in proc.stderr
+    # A declared handoff that does not exist is an error, not a legacy report.
+    (project_root / CLI_HANDOFF).unlink()
+    proc = run_cli(["finish", "x"], project_root, env=env)
+    assert proc.returncode == 1 and b"not an existing regular file" in proc.stderr
+    proc = run_cli(["changes", "--since", "0", "--json"], project_root)
+    assert json.loads(proc.stdout.decode("utf-8"))["events"] == []
+
+
+@pytest.mark.parametrize("content", [
+    json.dumps({"status": "nope"}),
+    json.dumps({"tests_passed": 1}),
+    json.dumps(["not", "an", "object"]),
+    "null",
+    "{broken json",
+])
+def test_cli_finish_invalid_verification(project_root, run_cli, content):
+    env = cli_project(project_root, declaration=False)
+    path = project_root / "verify.json"
+    path.write_text(content, encoding="utf-8")
+    proc = run_cli(
+        ["finish", "x", "--verification-file", str(path)], project_root, env=env
+    )
+    assert proc.returncode == 1
+    assert b"verification" in proc.stderr or b"invalid JSON" in proc.stderr

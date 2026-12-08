@@ -200,6 +200,7 @@ def start(
         args += ["--permission-mode", entry["permission_mode"]]
     if entry.get("effort"):
         args += ["--effort", entry["effort"]]
+    args += delegate.web_search_args(provider)
     env = delegate.build_claude_env(provider, model, key, delegated=False)
     settings = {k: v for k, v in entry.items() if k != "id"}
     env[MAIN_ENV] = json.dumps({**settings, "project": str(project)})

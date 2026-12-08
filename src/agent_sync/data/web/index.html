@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>AgentSync Hub</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <h1>AgentSync Hub</h1>
+        <p class="tagline">Read-only view of registered projects</p>
+      </div>
+      <div class="connection" id="connection" role="status">
+        <span class="badge badge--muted" id="conn-badge">Loading…</span>
+        <span class="conn-detail" id="conn-detail"></span>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="project-bar" aria-labelledby="project-bar-heading">
+      <h2 id="project-bar-heading" class="visually-hidden">Project selection</h2>
+      <label class="project-label" for="project-select">Project</label>
+      <select id="project-select" disabled>
+        <option>Loading projects…</option>
+      </select>
+      <p class="project-meta" id="project-meta"></p>
+    </section>
+
+    <section class="overview" aria-labelledby="overview-heading">
+      <div class="section-head">
+        <h2 id="overview-heading">Overview</h2>
+        <p class="section-note" id="overview-note"></p>
+      </div>
+      <div id="overview" class="overview-grid" aria-busy="true">
+        <div class="card state-card"><p class="state-text">Loading overview…</p></div>
+      </div>
+    </section>
+
+    <section class="history" aria-labelledby="history-heading">
+      <div class="section-head">
+        <h2 id="history-heading">History</h2>
+        <p class="section-note">Loaded on demand; never polled.</p>
+      </div>
+
+      <div class="tabs" role="tablist" aria-label="History kinds" id="history-tabs">
+        <button type="button" role="tab" id="tab-tasks" aria-controls="history-panel"
+                aria-selected="true" data-kind="tasks">Tasks</button>
+        <button type="button" role="tab" id="tab-sessions" aria-controls="history-panel"
+                aria-selected="false" tabindex="-1" data-kind="sessions">Sessions</button>
+        <button type="button" role="tab" id="tab-events" aria-controls="history-panel"
+                aria-selected="false" tabindex="-1" data-kind="events">Activity</button>
+      </div>
+
+      <form class="search-bar" id="search-form" role="search" aria-label="Search history">
+        <label class="visually-hidden" for="search-input">Search text</label>
+        <input type="search" id="search-input" name="q" placeholder="Search this history…"
+               autocomplete="off" disabled>
+        <button type="submit" id="search-button" disabled>Search</button>
+        <button type="button" id="search-clear" disabled>Clear</button>
+      </form>
+
+      <div id="history-panel" role="tabpanel" aria-labelledby="tab-tasks" tabindex="0">
+        <div class="card state-card">
+          <p class="state-text">History loads on demand. Choose a tab or search to load it.</p>
+        </div>
+      </div>
+
+      <nav class="pager" id="pager" aria-label="History pages" hidden>
+        <button type="button" id="page-prev" disabled>← Previous page</button>
+        <span class="pager-status" id="pager-status" role="status"></span>
+        <button type="button" id="page-next" disabled>Next page →</button>
+      </nav>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <p>
+      Read-only: nothing here changes data. “Active” means no end was recorded, not
+      proven running. Reports and verification are agent claims (self-reported);
+      reviews are separate records. Lock-held delegations may be queued.
+    </p>
+  </footer>
+
+  <div class="visually-hidden" aria-live="polite" id="announcer"></div>
+</body>
+</html>

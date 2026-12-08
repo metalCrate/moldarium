@@ -124,9 +124,20 @@ def test_main_session_may_delegate(launched, project_root):
     assert main_session.start("qwen4-max", str(project_root)) == 7
     (args, env), = launched
     session_id = main_session.load(project_root)[0]["id"]
-    assert args == ["claude.exe", "--model", "qwen4-max", "--session-id", session_id]
+    assert args == [
+        "claude.exe", "--model", "qwen4-max", "--session-id", session_id,
+        *delegate.web_search_args({}),
+    ]
     assert env["ANTHROPIC_MODEL"] == "qwen4-max" and env["ANTHROPIC_AUTH_TOKEN"] == "fake"
     assert "AGENT_SYNC_DELEGATED" not in env
+
+
+def test_web_search_disabled_for_native_and_opt_out(monkeypatch):
+    assert delegate.web_search_args({"native": True}) == []
+    monkeypatch.setenv("AGENT_SYNC_DISABLE_WEB_SEARCH", "1")
+    assert delegate.web_search_args({}) == []
+    env = delegate.build_claude_env({"native": True}, "opus", None, delegated=False)
+    assert env["AGENT_SYNC_DISABLE_WEB_SEARCH"] == "1"
 
 
 def test_start_is_refused_without_terminal_or_when_delegated(launched, project_root, monkeypatch):
@@ -158,7 +169,7 @@ def test_menu_and_resume_with_settings(capsys, launched, home, project_root, mon
     number = str(models.index("qwen4-max") + 1)
     left = answers(monkeypatch, "99", number, "3", "2")
     assert main_session.start(None, root) == 7 and left == []
-    settings = ["--permission-mode", "plan", "--effort", "medium"]
+    settings = ["--permission-mode", "plan", "--effort", "medium", *delegate.web_search_args({})]
     first = launched[0][0][4]
     assert launched[0][0] == ["claude.exe", "--model", "qwen4-max", "--session-id", first, *settings]
     assert "resume the last" not in capsys.readouterr().out
@@ -179,7 +190,7 @@ def test_menu_and_resume_with_settings(capsys, launched, home, project_root, mon
     main_session.start("glm-5.4", root, resume=True, effort="max")
     assert launched[4][0] == [
         "claude.exe", "--model", "glm-5.4", "--resume", first,
-        "--permission-mode", "plan", "--effort", "max",
+        "--permission-mode", "plan", "--effort", "max", *delegate.web_search_args({}),
     ]
     with pytest.raises(DelegationError, match="no earlier"):
         main_session.start("opus", root, resume=True)

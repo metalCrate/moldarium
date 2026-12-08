@@ -75,6 +75,47 @@ handoff and the diff. Delegated sessions cannot delegate again.
 Code, it wakes the delegating session. `finish` is the only command that a
 delegated session may run without a permission prompt.
 
+### Completion evidence and review
+
+A task can declare its handoff with a plain metadata line such as
+`Expected handoff: Docs/Handoffs/TASK-007.md`. When the delegate calls
+`agent-sync finish "Summary"`, AgentSync links that file in the report and shows
+it in the hub. A delegate can override the path with `--handoff PATH`, list
+changed files with repeatable `--file PATH`, and attach the existing verification
+JSON object with `--verification-file PATH`. These checks are reported by the
+delegate.
+
+For work that warrants a separate review, commit the patch on its worktree and
+prepare a packet for the precise Git range. Run the following in a worktree
+that can see both commits, replacing the example values with your own.
+
+```text
+agent-sync review packet DELEGATION_ID --base BASE_REV --head TARGET_REV
+agent-sync review record DELEGATION_ID --base BASE_COMMIT --head TARGET_COMMIT --report EVENT_ID --outcome pass --summary "Acceptance checks passed"
+```
+
+The packet includes the task, handoff, changed paths, resolved commit IDs and
+completion event ID. The reviewer can inspect that Git range and run the
+acceptance checks. For `review record`, use the full IDs and event ID from the
+packet. The outcomes are `pass`, `needs_changes` and `blocked`. Request a packet
+for the new range after further edits and check whether the latest review still
+matches it.
+
+With hooks installed, a delegated session gets a short task context block. A
+review task can declare `Review of: DELEGATION_ID` on its own line to include
+the latest completion summary and local task and handoff references.
+
+## Web search
+
+`agent-sync delegate` and `agent-sync start` load web search and page fetching
+automatically in third-party Claude Code sessions, including DeepSeek on QwenCloud.
+The tools run through Exa's hosted MCP server. Public queries and URLs go to Exa,
+which offers unauthenticated access subject to rate limits. Claude Code applies
+its normal tool permissions. AgentSync passes the configuration for each session.
+
+Set `AGENT_SYNC_DISABLE_WEB_SEARCH=1` before launching AgentSync to opt out.
+The native Claude provider uses its own profile and tools.
+
 ## Codex and other local agents
 
 Other agents delegate through `agent-sync mcp`, a stdio MCP server. For Codex
@@ -140,6 +181,20 @@ projects. Further ones wait for a free place. To match your plan, put this into
 Only sessions started by `agent-sync` are counted.
 
 ## Hub
+
+Open the local browser dashboard for the current project:
+
+```text
+agent-sync hub --serve
+agent-sync hub --all --serve
+agent-sync hub --serve --port 8765 --no-open
+```
+
+The dashboard shows current session and delegation status. Open **History**
+to search task reports, sessions, and activity, then select a row for
+details. The browser refreshes the overview while you work. AgentSync
+binds to `127.0.0.1` and prints the address. It opens the browser by default,
+and Ctrl+C stops the server. The web hub reads local data only.
 
 `agent-sync hub` is a read-only overview of sessions, task-completion reports
 and recent activity — for the project around the current directory, for

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -34,6 +35,11 @@ _NOTE = (
 )
 _FILE_TOOLS = ("Write", "Edit", "NotebookEdit")
 _SHELL_TOOLS = ("Bash", "PowerShell")
+_TASK_ENV = "AGENT_SYNC_TASK"  # project-relative task path, set by the launcher
+_TASK_READ_LIMIT = 16_384  # bytes of the task file read for the excerpt
+_REVIEW_LINE_RE = re.compile(r"Review of: ([0-9a-f]{12})")
+_PATH_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_PATH_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 # ---------------------------------------------------------------------------
@@ -176,6 +182,115 @@ def _snapshot_data(sync, root: Path, sid: str) -> dict:
     return data
 
 
+def _task_rel_path(value: object) -> str | None:
+    """A safe project-relative '/' path (D11), or None. Rejects absolute,
+    drive, UNC and scheme forms, '..' segments and control characters; the
+    launcher stores exactly this form. Symlink escapes are checked by the
+    caller against the resolved project root."""
+    if not isinstance(value, str) or not value:
+        return None
+    rel = value.replace("\\", "/")
+    if rel.startswith("/") or _PATH_DRIVE_RE.match(rel) or ":" in rel:
+        return None
+    if ".." in rel.split("/") or _PATH_CONTROL_RE.search(rel):
+        return None
+    rel = posixpath.normpath(rel)
+    if rel in ("", "."):
+        return None
+    return rel
+
+
+def _review_declaration(text: str) -> str | None:
+    """The first canonical top-level ``Review of: <12 lowercase hex>`` line
+    of a task file, outside fenced code blocks. Indented, uppercase or
+    inline mentions are not the declaration; the file is data (D23)."""
+    fence = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if fence:
+            if stripped.startswith(fence):
+                fence = ""
+            continue
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            fence = stripped[:3]
+            continue
+        match = _REVIEW_LINE_RE.fullmatch(line.rstrip())
+        if match:
+            return match.group(1)
+    return None
+
+
+def _review_report(sync, root: Path, delegation: str) -> dict | None:
+    """The latest task_completed report of a delegation (D25), with its task
+    and optional handoff:<path> references as safe project-relative paths.
+    A report is a claim, not proof; unsafe reference paths are dropped."""
+    reference = f"delegation:{delegation}"
+    latest = None
+    for event in sync.events_of_type("task_completed"):  # oldest first
+        if reference in event.references:
+            latest = event
+    if latest is None:
+        return None
+    task_ref = handoff_ref = None
+    for ref in latest.references:
+        if ref.startswith("delegation:"):
+            continue
+        if ref.startswith("handoff:"):
+            if handoff_ref is None:
+                handoff_ref = _task_rel_path(ref[len("handoff:"):])
+        elif task_ref is None:
+            task_ref = _task_rel_path(ref)
+    def inside_project(path: str | None) -> str | None:
+        if path is None:
+            return None
+        try:
+            return path if (root / path).resolve().is_relative_to(root) else None
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+    return {
+        "event_id": latest.event_id,
+        "summary": latest.summary,
+        "task": inside_project(task_ref),
+        "handoff": inside_project(handoff_ref),
+    }
+
+
+def _task_context(sync, root: Path, sid: str, event: str) -> dict | None:
+    """The delegated session's assignment (TASK-010): AGENT_SYNC_TASK is the
+    task path from the launcher. The task file and any report are data, not
+    instructions (D23); handoff content stays linked by path. A failure here
+    never costs the session its snapshot (D20)."""
+    raw = os.environ.get(_TASK_ENV)
+    if not raw:
+        return None
+    try:
+        rel = _task_rel_path(raw)
+        if rel is None:
+            _log(root, event, sid, f"AGENT_SYNC_TASK rejected (unsafe path): {raw}")
+            return None
+        base = root.resolve()
+        target = (base / rel).resolve()
+        if not target.is_relative_to(base):
+            _log(root, event, sid, f"task path escapes the project: {rel}")
+            return None
+        if not target.is_file():
+            _log(root, event, sid, f"task file unavailable: {rel}")
+            return None
+        with open(target, "rb") as handle:
+            text = handle.read(_TASK_READ_LIMIT).decode("utf-8-sig", errors="replace")
+        review = _review_declaration(text)
+        return {
+            "path": rel,
+            "excerpt": text,
+            "review_of": review,
+            "report": _review_report(sync, base, review) if review else None,
+        }
+    except Exception as exc:
+        _log(root, event, sid, f"task context failed: {type(exc).__name__}: {exc}")
+        return None
+
+
 def _context_output(event: str, text: str) -> dict:
     return {
         "hookSpecificOutput": {
@@ -235,6 +350,9 @@ def _start_flow(data: dict, root: Path, sid: str, event: str) -> dict | None:
         snapshot = _snapshot_data(sync, root, sid)
         if note:
             snapshot["note"] = note
+        task = _task_context(sync, root, sid, event)
+        if task:
+            snapshot["task"] = task
         text = context.build_snapshot(snapshot)
         sync.mark_notified(sid, snapshot["revision"])
         return _context_output(event, text)

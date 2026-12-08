@@ -404,6 +404,71 @@ def test_multiple_reports_latest_shown(sync, project_root):
 
 
 # ---------------------------------------------------------------------------
+# Completion evidence (TASK-008): handoff in text, JSON contract unchanged
+# ---------------------------------------------------------------------------
+
+
+def test_report_handoff_in_text_json_shape_unchanged(sync, project_root, monkeypatch):
+    did = completion.new_id()
+    monkeypatch.setenv(completion.ID_ENV, did)
+    monkeypatch.setenv(completion.TASK_ENV, "Docs/Tasks/T 1.md")
+    task = project_root / "Docs/Tasks/T 1.md"
+    task.parent.mkdir(parents=True)
+    task.write_text(
+        "Expected handoff: Docs/Handoffs/H 1.md\n", encoding="utf-8"
+    )
+    handoff = project_root / "Docs/Handoffs/H 1.md"
+    handoff.parent.mkdir(parents=True)
+    handoff.write_text("# Handoff\n", encoding="utf-8")
+    with completion.running(project_root, did):
+        completion.finish(sync, "done ✓", None)  # declaration, no explicit flag
+    document = hub.snapshot([project_root])
+    delegation = document["projects"][0]["delegations"][0]
+    # Existing JSON contract: same keys; the handoff travels in references.
+    assert set(delegation) == {"id", "state", "task", "report", "report_count"}
+    assert delegation["task"] == "Docs/Tasks/T 1.md"
+    assert delegation["report"]["references"] == [
+        "Docs/Tasks/T 1.md", "handoff:Docs/Handoffs/H 1.md", f"delegation:{did}"
+    ]
+    text = hub.render_text(document)
+    assert "handoff: Docs/Handoffs/H 1.md" in text
+
+
+def test_handoff_reference_without_task_and_legacy(sync, project_root):
+    did = "0123456789ab"
+    sync.publish_event({
+        "type": "task_completed", "summary": "handoff only",
+        "references": ["handoff:Docs/Handoffs/H.md", f"delegation:{did}"],
+    }, author_kind="user")
+    other = "abcdef012345"
+    sync.publish_event({
+        "type": "task_completed", "summary": "legacy",
+        "references": ["Docs/Tasks/T.md", f"delegation:{other}"],
+    }, author_kind="user")
+    document = hub.snapshot([project_root])
+    entries = {d["id"]: d for d in document["projects"][0]["delegations"]}
+    # A handoff reference is never mistaken for the task path.
+    assert entries[did]["task"] is None
+    assert entries[other]["task"] == "Docs/Tasks/T.md"
+    text = hub.render_text(document)
+    assert "handoff: Docs/Handoffs/H.md" in text
+    assert text.count("handoff:") == 1  # the legacy report has no handoff line
+
+
+def test_handoff_reference_is_terminal_safe(sync, project_root):
+    did = "0123456789ab"
+    sync.publish_event({
+        "type": "task_completed", "summary": "x",
+        "references": ["handoff:Docs/\x1b[31mH.md", f"delegation:{did}"],
+    }, author_kind="user")
+    document = hub.snapshot([project_root])
+    assert "\x1b" not in json.dumps(document, ensure_ascii=False)
+    text = hub.render_text(document)
+    assert "\x1b" not in text
+    assert "handoff: Docs/ [31mH.md" in text  # control char became a space
+
+
+# ---------------------------------------------------------------------------
 # Activity: the LATEST N (PLAN-002 C6 regression; acceptance 4)
 # ---------------------------------------------------------------------------
 

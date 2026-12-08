@@ -4,6 +4,12 @@ The delegated agent runs ``agent-sync finish``; the delegating agent runs
 ``agent-sync wait ID``. While claude runs or waits for a free slot, its window
 holds a lock on a file.
 The operating system releases it however the window ends, even if it is killed.
+
+A report can carry completion evidence (TASK-008): the task's declared handoff
+(a top-level ``Expected handoff: PATH`` line) or an explicit ``--handoff``,
+referenced as ``handoff:<project-relative path>``, plus ``changed_files`` and
+a ``verification`` object reused from the event model. Evidence is
+self-reported; a report is a claim, not proof.
 """
 
 from __future__ import annotations
@@ -25,6 +31,9 @@ ID_ENV = "AGENT_SYNC_DELEGATION"
 TASK_ENV = "AGENT_SYNC_TASK"
 START_GRACE = 60  # seconds for a new window to start
 _ID_RE = re.compile(r"[0-9a-f]{12}")
+# The canonical declaration: one top-level line, no Markdown markup. Anchored
+# at column 0 so prose mentions, list items and indented examples do not count.
+_HANDOFF_DECL_RE = re.compile(r"^Expected handoff:[ \t]*(.+?)[ \t]*$")
 
 
 def new_id() -> str:
@@ -67,16 +76,114 @@ def _has_ended(path: Path) -> bool | None:
         return None
 
 
-def finish(sync: AgentSync, summary: str, session_id: str | None) -> Event:
-    """Publish the result of the delegated task this process belongs to."""
+def _declared_handoff(root: Path, task: str) -> str | None:
+    """The task's ``Expected handoff:`` declaration, or None (legacy report).
+
+    The first canonical top-level line wins. A missing task file means no
+    declaration; an existing but unreadable or non-UTF-8 one is an error, so
+    evidence is never silently skipped. A task path outside the project is
+    not read (``delegate`` only ever sets project-relative paths).
+    """
+    path = Path(task)
+    if not path.is_absolute():
+        path = root / path
+    try:
+        resolved = path.resolve()
+        resolved.relative_to(root.resolve())
+    except (ValueError, OSError, RuntimeError):
+        return None
+    try:
+        raw = resolved.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValidationError("task", f"cannot read {task!r}: {exc}") from exc
+    try:
+        text = raw.decode("utf-8-sig")  # D12: tolerate PowerShell BOMs
+    except UnicodeDecodeError as exc:
+        raise ValidationError("task", f"{task!r} is not valid UTF-8: {exc}") from exc
+    fence = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if fence:
+            if stripped.startswith(fence):
+                fence = ""
+            continue
+        if stripped.startswith(("```", "~~~")):
+            fence = stripped[:3]
+            continue
+        match = _HANDOFF_DECL_RE.match(line)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _resolve_handoff(root: Path, value: str) -> str:
+    """Canonical resolved project-relative POSIX path of a handoff (D11).
+
+    The handoff must be an actual readable regular file inside the project;
+    symlinks are resolved, so one pointing outside is rejected. Like publish
+    --file, a relative path that exists only below the current directory is
+    taken from there; absolute paths must lie inside the project.
+    """
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        candidate = root / path
+        if not candidate.exists() and path.exists():
+            candidate = path.absolute()
+        path = candidate
+    try:
+        resolved = path.resolve()
+        relative = resolved.relative_to(root.resolve())
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise ValidationError("handoff", f"outside the project: {value!r}") from exc
+    try:
+        if not resolved.is_file():
+            raise ValidationError(
+                "handoff", f"not an existing regular file: {value!r}"
+            )
+        with open(resolved, "rb") as handle:
+            handle.read(1)
+    except OSError as exc:
+        raise ValidationError("handoff", f"cannot read {value!r}: {exc}") from exc
+    return relative.as_posix()
+
+
+def finish(
+    sync: AgentSync,
+    summary: str,
+    session_id: str | None,
+    *,
+    handoff: str | None = None,
+    files: list[str] | None = None,
+    verification: dict | None = None,
+) -> Event:
+    """Publish the result of the delegated task this process belongs to.
+
+    ``handoff`` overrides the task's declaration; a declared or supplied
+    handoff must be a readable regular file inside the project and adds the
+    reference ``handoff:<relative path>`` beside the task path and
+    ``delegation:<id>``. Without either, the legacy event is unchanged.
+    ``files`` (project-relative paths, as publish --file supplies) and
+    ``verification`` reuse the event model's fields; both stay self-reported.
+    """
     delegation, task = os.environ.get(ID_ENV), os.environ.get(TASK_ENV)
     if not delegation or not task:
         raise DelegationError("finish works only in a session started by delegate")
-    event = {
+    declared = handoff if handoff is not None else _declared_handoff(sync.root, task)
+    references = [task]
+    if declared is not None:
+        references.append(f"handoff:{_resolve_handoff(sync.root, declared)}")
+    references.append(f"delegation:{check_id(delegation)}")
+    event: dict = {
         "type": "task_completed",
         "summary": summary,
-        "references": [task, f"delegation:{check_id(delegation)}"],
+        "references": references,
     }
+    if files:
+        event["changed_files"] = list(files)
+    if verification is not None:
+        event["verification"] = verification
     return sync.publish_event(event, session_id=session_id).event
 
 

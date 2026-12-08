@@ -96,11 +96,14 @@ SessionStart hook); the commands below pick it up automatically, or take
    agent-sync hub
    agent-sync hub --json
    agent-sync hub --all --watch 5
+   agent-sync hub --serve
    agent-sync hub projects add DIR
    agent-sync hub projects list
    hub is a read-only overview (sessions, task reports, recent activity);
-   it never scans, writes or launches. projects add/remove edit only the
-   user-level registry ~/.agent-sync/hub/projects.json.
+   it never scans, writes or launches. hub --serve opens the same data as a
+   local web dashboard on 127.0.0.1 only (prints the URL; --port N picks a
+   fixed port, --no-open skips the browser; Ctrl+C exits 0). projects
+   add/remove edit only the user-level registry ~/.agent-sync/hub/projects.json.
 
 5. Delegate to an external coding agent (needs claude and a provider key)
    agent-sync delegate --list
@@ -111,6 +114,7 @@ SessionStart hook); the commands below pick it up automatically, or take
    agent-sync start --resume
    agent-sync wait 0123456789ab
    agent-sync finish "Added the parser; all tests pass"
+   agent-sync finish "Done" --file src/parser.py --verification-file verify.json
    agent-sync skill install
    agent-sync skill uninstall
    agent-sync skill install --agent codex
@@ -125,8 +129,13 @@ SessionStart hook); the commands below pick it up automatically, or take
    If a provider's session limit is reached, a new window waits its turn.
    Run wait in the background with the ID that delegate printed: it
    ends when the delegated agent runs finish, its session ends, or after 4
-   hours. Launching is not completion, and a report is not proof: verify the handoff and the actual
-   changes. A delegated session cannot delegate again.
+   hours. Launching is not completion, and a report is not proof: verify the
+   handoff and the actual changes. A delegated session cannot delegate again.
+   finish references the task's handoff: a top-level line "Expected handoff:
+   Docs/Handoffs/example.md" in the task file, or --handoff PATH (overrides
+   the declaration). The handoff must be a readable file inside the project.
+   --file PATH (repeatable) and --verification-file FILE add changed files
+   and a self-reported verification object to the same task_completed event.
    Other local agents such as Codex delegate through the stdio MCP server
    that mcp runs (tools list_models, delegate, wait). mcp --config prints the
    table for the user's ~/.codex/config.toml and changes nothing; skill
@@ -398,6 +407,21 @@ def _build_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
     )
     p_finish.add_argument("summary", metavar="SUMMARY")
+    p_finish.add_argument(
+        "--handoff", default=None, metavar="PATH",
+        help="handoff file inside the project; overrides the task's "
+             "'Expected handoff:' declaration",
+    )
+    p_finish.add_argument(
+        "--file", dest="files", action="append", default=None, metavar="PATH",
+        help="changed file, project-relative or absolute inside the project; "
+             "repeatable",
+    )
+    p_finish.add_argument(
+        "--verification-file", default=None, metavar="FILE",
+        help="JSON file (or -) with a verification object: status, "
+             "tests_passed, tests_failed, tests_not_run (self-reported)",
+    )
 
     p_wait = sub.add_parser(
         "wait", parents=[common],
@@ -412,6 +436,33 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wait.add_argument(
         "--timeout", type=float, default=240, metavar="MINUTES", help="default: 240"
     )
+
+    p_review = sub.add_parser(
+        "review", help="prepare and record a review of a delegated patch",
+        allow_abbrev=False,
+    )
+    review_sub = p_review.add_subparsers(dest="review_command", required=True)
+    p_packet = review_sub.add_parser(
+        "packet", help="show the task, evidence and exact revisions as JSON",
+        allow_abbrev=False,
+    )
+    p_record = review_sub.add_parser(
+        "record", parents=[common, session_flag],
+        help="record a review against the revisions actually inspected",
+        allow_abbrev=False,
+    )
+    for command in (p_packet, p_record):
+        command.add_argument("delegation", metavar="ID")
+        command.add_argument("--base", required=True, metavar="REV")
+        command.add_argument("--head", required=True, metavar="REV")
+        command.add_argument(
+            "--report", type=int, required=command is p_record, metavar="EVENT_ID",
+            help="completion event ID (packet defaults to the latest report)",
+        )
+    p_record.add_argument(
+        "--outcome", required=True, choices=("pass", "needs_changes", "blocked"),
+    )
+    p_record.add_argument("--summary", required=True)
 
     p_hub = sub.add_parser(
         "hub", parents=[common],
@@ -429,6 +480,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hub.add_argument(
         "--watch", type=float, nargs="?", const=2.0, metavar="SECONDS",
         help="refresh every SECONDS until Ctrl+C (default: 2 seconds)",
+    )
+    p_hub.add_argument(
+        "--serve", action="store_true",
+        help="serve the read-only web hub on 127.0.0.1 until Ctrl+C "
+             "(prints the URL; not combinable with --watch/--json)",
+    )
+    p_hub.add_argument(
+        "--port", type=int, default=0, metavar="N",
+        help="web hub port, 0-65535 (default: OS-assigned); requires --serve",
+    )
+    p_hub.add_argument(
+        "--no-open", action="store_true",
+        help="do not open a browser for --serve",
     )
     hub_sub = p_hub.add_subparsers(dest="hub_command")
     p_hub_projects = hub_sub.add_parser(
@@ -718,9 +782,13 @@ def _dispatch_hub(args: argparse.Namespace) -> int:
     from . import hub
 
     if args.hub_command == "projects":
-        if args.watch is not None or args.project or args.all:
+        if (
+            args.watch is not None or args.project or args.all
+            or args.serve or args.port or args.no_open
+        ):
             raise UsageError(
-                "hub projects: cannot be combined with --watch/--project/--all"
+                "hub projects: cannot be combined with "
+                "--watch/--project/--all/--serve/--port/--no-open"
             )
         if args.projects_command == "add":
             result = hub.add_roots(args.dirs)
@@ -760,9 +828,22 @@ def _dispatch_hub(args: argparse.Namespace) -> int:
 
     if args.all and args.project:
         raise UsageError("hub: --all cannot be combined with --project")
+    if args.serve:
+        if args.watch is not None or args.json:
+            raise UsageError("hub: --serve cannot be combined with --watch/--json")
+        if not 0 <= args.port <= 65535:
+            raise UsageError("hub: --port must be between 0 and 65535")
+    elif args.port or args.no_open:
+        raise UsageError("hub: --port/--no-open require --serve")
     if args.watch is not None and not 0 < args.watch < float("inf"):
         raise UsageError("hub: --watch N must be a positive number of seconds")
     roots = hub.select_roots(args.project, args.all)
+    if args.serve:
+        from . import hub_web
+
+        return hub_web.serve(
+            roots, port=args.port, open_browser=not args.no_open
+        )
     try:
         while True:
             document = hub.snapshot(roots)
@@ -787,6 +868,52 @@ def _dispatch_hub(args: argparse.Namespace) -> int:
             time.sleep(args.watch)
     except KeyboardInterrupt:
         return 0
+
+
+def _dispatch_review(sync: AgentSync, args: argparse.Namespace) -> int:
+    from . import completion, review
+
+    delegation = completion.check_id(args.delegation)
+    report = args.report
+    if report is None:
+        reports = sync.events_of_type("task_completed")
+        report = next(
+            (event.event_id for event in reversed(reports)
+             if f"delegation:{delegation}" in event.references),
+            None,
+        )
+        if report is None:
+            raise UsageError(f"review: no completion report for {delegation}")
+
+    packet = review.build_review_packet(
+        sync, delegation, base=args.base, target=args.head, completion_event=report,
+    )
+    if args.review_command == "packet":
+        reviews = review.list_reviews(sync, delegation)
+        latest = reviews[-1] if reviews else None
+        _print_json({
+            **packet.to_json(),
+            "latest_review": latest.to_json() if latest else None,
+            "latest_review_matches_packet": bool(
+                latest and (latest.base, latest.target, latest.completion_event_id)
+                == (packet.base, packet.target, packet.completion_event_id)
+            ),
+        })
+        return 0
+
+    if (args.base, args.head) != (packet.base, packet.target):
+        raise UsageError("review record requires the full commit IDs from review packet")
+    session_id = args.session or os.environ.get("AGENT_SYNC_SESSION")
+    result = review.record_review(
+        sync, delegation, base=packet.base, target=packet.target,
+        completion_event_id=packet.completion_event_id,
+        outcome=args.outcome, summary=args.summary, session_id=session_id,
+    )
+    if args.json:
+        _print_json(result.event.to_json())
+    else:
+        print(f"Recorded review event {result.event.event_id} for {packet.target}.")
+    return 0
 
 
 def _dispatch(args: argparse.Namespace) -> int:
@@ -866,6 +993,9 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _dispatch_hub(args)
 
     with AgentSync.open() as sync:
+        if args.command == "review":
+            return _dispatch_review(sync, args)
+
         if args.command == "status":
             status = sync.status()
             if args.json:
@@ -966,7 +1096,20 @@ def _dispatch(args: argparse.Namespace) -> int:
             from . import completion
 
             sid = args.session or os.environ.get("AGENT_SYNC_SESSION") or None
-            event = completion.finish(sync, args.summary, sid)
+            verification = None
+            if args.verification_file is not None:
+                verification = _read_event_json(args.verification_file)
+                if not isinstance(verification, dict):
+                    raise ValidationError("verification", "file must contain a JSON object")
+            event = completion.finish(
+                sync, args.summary, sid,
+                handoff=args.handoff,
+                files=(
+                    [_project_relative(p, sync.root) for p in args.files]
+                    if args.files else None
+                ),
+                verification=verification,
+            )
             if args.json:
                 _print_json(event.to_json())
             else:

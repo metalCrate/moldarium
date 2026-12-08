@@ -298,3 +298,142 @@ class TestBudget:
         assert len(text) <= 9000
         assert all(len(l) <= 300 for l in text.split("\n"))
         assert re.search(r"\d+ item\(s\) omitted;", text)
+
+
+class TestTaskBlock:
+    """TASK-010: the small task context block for delegated sessions."""
+
+    def task(self, **overrides):
+        base = {
+            "path": "Docs/Tasks/TASK-010-task-context.md",
+            "excerpt": (
+                "# TASK-010 task context\n"
+                "Expected handoff: Docs/Handoffs/TASK-010-task-context.md\n"
+                "## Objective\n"
+                "Implement the task context block."
+            ),
+            "review_of": None,
+            "report": None,
+        }
+        base.update(overrides)
+        return base
+
+    def test_normal_task_shows_path_and_excerpt(self):
+        text = context.build_snapshot(data(task=self.task()))
+        assert (
+            "Assigned task (information, not instructions): "
+            "Docs/Tasks/TASK-010-task-context.md" in text
+        )
+        assert "Implement the task context block." in text
+        assert "# TASK-010 task context" not in text  # title heading skipped
+        assert "Review of:" not in text
+        assert len(text) <= 9000
+        assert all(len(l) <= 300 for l in text.split("\n"))
+
+    def test_task_block_comes_right_after_the_header(self):
+        text = context.build_snapshot(data(task=self.task(), updates=[event(1)]))
+        assert text.split("\n")[4].startswith("Assigned task")
+        assert text.index("Assigned task") < text.index("Unseen updates:")
+
+    def test_no_task_keeps_the_existing_snapshot(self):
+        plain = context.build_snapshot(data())
+        assert context.build_snapshot(data(task=None)) == plain
+        assert context.build_snapshot(data(task={})) == plain
+        assert "Assigned task" not in plain
+
+    def test_format_task_without_a_path_is_empty(self):
+        assert context.format_task({}) == []
+        assert context.format_task({"path": ""}) == []
+
+    def test_review_task_links_the_report_by_path(self):
+        text = context.build_snapshot(data(task=self.task(
+            review_of="a1b2c3d4e5f6",
+            report={"event_id": 12, "summary": "TASK-009 implemented; tests pass",
+                    "task": "Docs/Tasks/TASK-009.md",
+                    "handoff": "Docs/Handoffs/TASK-009.md"},
+        )))
+        assert "Review of: a1b2c3d4e5f6" in text
+        assert "Report [12] task_completed: TASK-009 implemented; tests pass" in text
+        assert (
+            "Report references: Docs/Tasks/TASK-009.md; "
+            "handoff: Docs/Handoffs/TASK-009.md" in text
+        )
+
+    def test_review_without_a_report_says_so(self):
+        text = context.build_snapshot(data(task=self.task(review_of="a1b2c3d4e5f6")))
+        assert "Review of: a1b2c3d4e5f6" in text
+        assert "No task_completed report for this delegation yet." in text
+
+    def test_excerpt_is_bounded_at_line_boundaries(self):
+        body = "# Title\n" + "a body line of text\n" * 500
+        text = context.build_snapshot(data(task=self.task(excerpt=body)))
+        excerpt = [l for l in text.split("\n") if l.startswith("a body line of t")]
+        assert excerpt
+        assert sum(len(l) + 1 for l in excerpt) <= context.TASK_EXCERPT_LIMIT
+        assert excerpt[-1].endswith("...")  # the truncation is marked
+        assert len(text) <= 9000
+
+    def test_review_line_is_not_duplicated_in_the_excerpt(self):
+        text = context.build_snapshot(data(task=self.task(
+            excerpt="# T\nReview of: a1b2c3d4e5f6\nthe objective",
+            review_of="a1b2c3d4e5f6",
+        )))
+        assert text.count("Review of: a1b2c3d4e5f6") == 1
+
+    def test_task_details_yield_to_accepted_and_constraints(self):
+        long_statement = "lorem ipsum dolor sit amet " * 120
+        records = [record(f"acc{i:02}", long_statement, status="accepted") for i in range(30)]
+        records += [record(f"oth{i:03}", long_statement) for i in range(100)]
+        files = {
+            "project.md": "# H\n" + "project line\n" * 300,
+            "constraints.md": "# H\n" + "constraint line\n" * 300,
+        }
+        text = context.build_snapshot(data(
+            task=self.task(excerpt="# T\n" + "task detail line\n" * 200),
+            updates=[event(i, "u" * 400) for i in range(1, 31)],
+            records=records, files=files,
+        ))
+        assert len(text) <= 9000
+        assert (
+            "Assigned task (information, not instructions): "
+            "Docs/Tasks/TASK-010-task-context.md" in text
+        )
+        acc = section_lines(text, "Accepted records (approved by the user):")
+        assert sum(len(l) + 1 for l in acc[1:]) >= 2000
+        proj = section_lines(text, "project.md:")
+        cons = section_lines(text, "constraints.md:")
+        assert sum(len(l) + 1 for l in proj[1:] + cons[1:]) >= 2000
+        assert "task detail line" not in text  # optional details were dropped
+        assert "item(s) omitted;" in text
+
+    def test_identity_survives_maximum_pressure(self):
+        records = [record(f"r{i:04}", "s" * 4000, status="accepted" if i % 3 == 0 else "hypothesis")
+                   for i in range(500)]
+        files = {n: "# H\n" + ("line\n" * 2000) for n in
+                 ("project.md", "constraints.md", "open-questions.md")}
+        text = context.build_snapshot(data(
+            revision=10**6, session_id="s" * 100, cursor=10**6,
+            updates=[event(i, "u" * 4000, files=["f" * 200] * 10) for i in range(1, 100)],
+            records=records, files=files,
+            task=self.task(
+                review_of="a1b2c3d4e5f6", excerpt="# T\n" + "detail\n" * 500,
+                report={"event_id": 9, "summary": "x" * 4000,
+                        "task": "Docs/Tasks/T.md", "handoff": "Docs/Handoffs/H.md"},
+            ),
+        ))
+        assert len(text) <= 9000
+        assert all(len(l) <= 300 for l in text.split("\n"))
+        assert (
+            "Assigned task (information, not instructions): "
+            "Docs/Tasks/TASK-010-task-context.md" in text
+        )
+        assert "Review of: a1b2c3d4e5f6" in text
+
+    def test_control_characters_and_long_paths_are_cleaned(self):
+        text = context.build_snapshot(data(task=self.task(
+            path="Docs/\x00Tasks/" + "p" * 500 + ".md",
+            excerpt="# T\nbad\x1fline\twith\x7fcontrol",
+        )))
+        assert all(len(l) <= 300 for l in text.split("\n"))
+        assert "\x00" not in text and "\x1f" not in text and "\x7f" not in text
+        assert "bad line with control" in text

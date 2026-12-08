@@ -1,0 +1,849 @@
+"""TASK-011A: the web hub backend — bounded core reads, overview/history
+data, the loopback HTTP server and the --serve CLI.
+
+Focused tests only (the integrator runs regression and browser checks).
+Frontend assets are owned by TASK-011B; asset serving is tested with a
+monkeypatched loader and with the real (currently absent) bundle.
+"""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from agent_sync import cli, completion, db, hub, hub_web, review
+from agent_sync.core import AgentSync, PAGE_LIMIT_MAX, SEARCH_TEXT_MAX
+from agent_sync.errors import AgentSyncError, DatabaseError, ValidationError
+
+
+@pytest.fixture(autouse=True)
+def isolated_env(monkeypatch, tmp_path):
+    """Never touch the real user home or ambient AgentSync environment."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    for name in (
+        "AGENT_SYNC_DB", "AGENT_SYNC_SESSION",
+        completion.ID_ENV, completion.TASK_ENV,
+    ):
+        monkeypatch.delenv(name, raising=False)
+    return home
+
+
+def _make_config(root: Path) -> None:
+    (root / ".agent-sync").mkdir(parents=True, exist_ok=True)
+    (root / ".agent-sync" / "config.json").write_text(
+        '{"schema_version": 1}\n', encoding="utf-8"
+    )
+
+
+def _age_session(sync, session_id: str, started_at: str) -> None:
+    sync._conn.execute(
+        "UPDATE sessions SET started_at = ? WHERE session_id = ?",
+        (started_at, session_id),
+    )
+
+
+def _runtime_state(root: Path) -> dict:
+    runtime = root / ".agent-sync" / "runtime"
+    db_path = runtime / "state.db"
+    files = {p.name for p in runtime.iterdir()} if runtime.is_dir() else set()
+    state = {
+        "files": files,
+        "size": db_path.stat().st_size if db_path.is_file() else None,
+        "mtime": db_path.stat().st_mtime_ns if db_path.is_file() else None,
+        "user_version": None,
+    }
+    if db_path.is_file():
+        conn = db.connect_readonly(db_path)
+        try:
+            state["user_version"] = conn.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            conn.close()
+    return state
+
+
+# ---------------------------------------------------------------------------
+# Bounded core reads (the keyset pagination backend)
+# ---------------------------------------------------------------------------
+
+
+def test_events_page_keyset_search_and_caps(sync):
+    for i in range(30):
+        summary = f"event {i}" + (" needle" if i % 7 == 0 else "")
+        sync.publish_event(
+            {"type": "finding_reported", "summary": summary}, author_kind="user"
+        )
+    page1 = sync.events_page(limit=10)
+    assert [e.event_id for e in page1] == list(range(30, 20, -1))
+    page2 = sync.events_page(before=page1[-1].event_id, limit=10)
+    assert [e.event_id for e in page2] == list(range(20, 10, -1))
+    assert sync.events_page(before=1, limit=10) == []
+
+    hits = sync.events_page(search="needle", limit=100)
+    assert hits and all("needle" in e.summary for e in hits)
+    assert [e.event_id for e in hits] == sorted(
+        (e.event_id for e in hits), reverse=True
+    )
+    # Filters combine with AND.
+    both = sync.events_page(search="needle", event_type="finding_reported", limit=100)
+    assert {e.event_id for e in both} == {e.event_id for e in hits}
+    assert sync.events_page(search="needle", event_type="task_completed") == []
+
+    for bad in (0, -1, PAGE_LIMIT_MAX + 1, True, "10", 1.5):
+        with pytest.raises(ValidationError):
+            sync.events_page(limit=bad)
+    with pytest.raises(ValidationError):
+        sync.events_page(before=-1)
+    with pytest.raises(ValidationError):
+        sync.events_page(event_type="not_a_type")
+    with pytest.raises(ValidationError):
+        sync.events_page(search="x" * (SEARCH_TEXT_MAX + 1))
+    with pytest.raises(ValidationError):
+        sync.events_page(search="   ")
+
+
+def test_events_page_search_wildcards_are_literal(sync):
+    sync.publish_event(
+        {"type": "finding_reported", "summary": "100% done"}, author_kind="user"
+    )
+    sync.publish_event(
+        {"type": "finding_reported", "summary": "1000 done"}, author_kind="user"
+    )
+    sync.publish_event(
+        {"type": "finding_reported", "summary": "a_b literal"}, author_kind="user"
+    )
+    sync.publish_event(
+        {"type": "finding_reported", "summary": "axb other"}, author_kind="user"
+    )
+    assert [e.summary for e in sync.events_page(search="100%")] == ["100% done"]
+    assert [e.summary for e in sync.events_page(search="a_b")] == ["a_b literal"]
+    assert sync.events_page(search="back\\slash") == []
+
+
+def test_sessions_page_keyset_and_search(sync, project_root):
+    for i in range(5):
+        sid = f"s{i}"
+        sync.register_session(
+            "claude-code" if i % 2 else "codex", session_id=sid,
+            model=f"model-{i}",
+        )
+        _age_session(sync, sid, f"2026-01-01T00:0{i}:00Z")
+    page = sync.sessions_page(limit=2)
+    assert [r["session_id"] for r in page] == ["s4", "s3"]
+    page2 = sync.sessions_page(
+        before=(page[-1]["started_at"], page[-1]["session_id"]), limit=2
+    )
+    assert [r["session_id"] for r in page2] == ["s2", "s1"]
+    assert set(page[0]) >= {
+        "session_id", "agent", "provider", "model", "started_at", "ended_at",
+        "unseen", "edit_count", "last_edit_at",
+    }
+    codex = sync.sessions_page(search="codex", limit=100)
+    assert {r["session_id"] for r in codex} == {"s0", "s2", "s4"}
+    one = sync.sessions_page(session_id="s3")
+    assert [r["session_id"] for r in one] == ["s3"]
+    with pytest.raises(ValidationError):
+        sync.sessions_page(limit=0)
+    with pytest.raises(ValidationError):
+        sync.sessions_page(before=("only-one",))
+    with pytest.raises(ValidationError):
+        sync.sessions_page(search="x" * (SEARCH_TEXT_MAX + 1))
+
+
+def test_session_counts_and_worktrees_for(sync, project_root):
+    sync.register_session("claude-code", session_id="s1")
+    sync.register_session("claude-code", session_id="s2")
+    sync.end_session("s2")
+    assert sync.session_counts() == {"total": 2, "ended": 1, "active": 1}
+    sync.track_edit(
+        "s1", worktree=os.path.normcase(str(project_root)),
+        path="a.py", display_path="a.py", digest="d",
+    )
+    sync.track_edit(
+        "s2", worktree=os.path.normcase(str(project_root)),
+        path="b.py", display_path="b.py", digest="d",
+    )
+    assert sync.session_worktrees_for(["s1"]) == {
+        "s1": [os.path.normcase(str(project_root))]
+    }
+    assert sync.session_worktrees_for([]) == {}
+    with pytest.raises(ValidationError):
+        sync.session_worktrees_for(["s1"] * (PAGE_LIMIT_MAX + 1))
+    with pytest.raises(ValidationError):
+        sync.session_worktrees_for([""])
+
+
+def test_events_referencing_matches_whole_element(sync):
+    sync.publish_event({
+        "type": "finding_reported", "summary": "review of 12",
+        "references": ["completion-event:12"],
+    }, author_kind="user")
+    sync.publish_event({
+        "type": "finding_reported", "summary": "review of 123",
+        "references": ["completion-event:123"],
+    }, author_kind="user")
+    hits = sync.events_referencing("completion-event:12")
+    assert [e.summary for e in hits] == ["review of 12"]
+    assert sync.events_referencing("completion-event:1") == []
+    with pytest.raises(ValidationError):
+        sync.events_referencing("")
+    with pytest.raises(ValidationError):
+        sync.events_referencing("x", limit=0)
+
+
+# ---------------------------------------------------------------------------
+# Web overview: contract shape, bounds, dedupe, cache freshness
+# ---------------------------------------------------------------------------
+
+CONTRACT_KEYS = {
+    "id", "root", "roots", "db_status", "error", "revision",
+    "sessions", "delegations", "activity",
+}
+
+
+def test_overview_contract_and_stable_ids(sync, project_root):
+    sync.register_session("claude-code", session_id="s1", model="qwen4-max")
+    sync.publish_event(
+        {"type": "finding_reported", "summary": "x"}, author_kind="user"
+    )
+    document = hub.web_overview([project_root])
+    assert set(document) >= {"projects"}
+    project = document["projects"][0]
+    assert set(project) == CONTRACT_KEYS
+    assert re.fullmatch(r"[0-9a-f]{16}", project["id"])
+    assert project["db_status"] == "ok" and project["error"] is None
+    assert project["revision"] == 1
+    assert project["root"] == str(project_root.resolve())
+    session = project["sessions"][0]
+    assert session["session_id"] == "s1"
+    assert session["state"] == "active_unconfirmed"
+    assert session["agent_label"] == "claude-code"
+    # The id matches the server's lookup index and is stable across calls.
+    index = hub.project_index([project_root])
+    assert index[0]["id"] == project["id"]
+    assert hub.web_overview([project_root])["projects"][0]["id"] == project["id"]
+    # The legacy snapshot keeps its exact shape (no id key added).
+    legacy = hub.snapshot([project_root])
+    assert "id" not in legacy["projects"][0]
+    assert set(legacy["projects"][0]) == {
+        "root", "roots", "database", "db_status", "error", "revision",
+        "sessions", "delegations", "activity",
+    }
+
+
+def test_overview_sections_are_bounded(sync, project_root):
+    for i in range(30):
+        sid = f"s{i:02d}"
+        sync.register_session("claude-code", session_id=sid)
+        _age_session(sync, sid, f"2026-01-01T00:{i:02d}:00Z")
+    for i in range(30):
+        sync.publish_event({
+            "type": "task_completed", "summary": f"report {i}",
+            "references": [f"delegation:{i:012x}"],
+        }, author_kind="user")
+    for i in range(40):
+        sync.publish_event(
+            {"type": "finding_reported", "summary": f"activity {i}"},
+            author_kind="user",
+        )
+    project = hub.web_overview([project_root])["projects"][0]
+    assert hub.WEB_SECTION_LIMIT == 24
+    assert len(project["sessions"]) == 24
+    assert {s["session_id"] for s in project["sessions"]} == {
+        f"s{i:02d}" for i in range(6, 30)
+    }  # newest first
+    assert len(project["delegations"]) == 24
+    assert {d["id"] for d in project["delegations"]} == {
+        f"{i:012x}" for i in range(6, 30)
+    }  # newest reports
+    assert len(project["activity"]) == 24
+    ids = [e["event_id"] for e in project["activity"]]
+    assert ids == sorted(ids, reverse=True)
+    assert project["activity"][0]["summary"] == "activity 39"
+
+
+def test_overview_error_project_has_same_shape(tmp_path):
+    broken = tmp_path / "config only"
+    _make_config(broken)
+    project = hub.web_overview([broken])["projects"][0]
+    assert set(project) == CONTRACT_KEYS
+    assert project["db_status"] == "missing"
+    assert "init" in project["error"]
+    assert project["revision"] is None
+    assert project["sessions"] == [] and project["delegations"] == []
+    assert project["activity"] == []
+    assert re.fullmatch(r"[0-9a-f]{16}", project["id"])
+    assert not (broken / ".agent-sync" / "runtime").exists()
+
+
+def test_overview_dedupes_shared_database(tmp_path, monkeypatch, project_root):
+    other = tmp_path / "other"
+    _make_config(other)
+    monkeypatch.setenv(
+        "AGENT_SYNC_DB",
+        str(project_root / ".agent-sync" / "runtime" / "state.db"),
+    )
+    document = hub.web_overview([project_root, other])
+    assert document["db_override"] is True
+    assert len(document["projects"]) == 1
+    assert document["projects"][0]["roots"] == [
+        str(project_root.resolve()), str(other.resolve())
+    ]
+    assert not (other / ".agent-sync" / "runtime").exists()
+
+
+def test_overview_cache_reuses_event_rows_until_revision_moves(sync, project_root, monkeypatch):
+    sync.publish_event(
+        {"type": "finding_reported", "summary": "one"}, author_kind="user"
+    )
+    cache: dict = {}
+    first = hub.web_overview([project_root], cache=cache)
+    assert cache  # populated on the first poll
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("event rows must be reused while revision is unchanged")
+
+    with monkeypatch.context() as m:
+        m.setattr(AgentSync, "events_page", forbidden)
+        m.setattr(AgentSync, "latest_events", forbidden)
+        second = hub.web_overview([project_root], cache=cache)
+    assert second["projects"][0]["activity"] == first["projects"][0]["activity"]
+
+    sync.publish_event(
+        {"type": "finding_reported", "summary": "two"}, author_kind="user"
+    )
+    third = hub.web_overview([project_root], cache=cache)
+    assert third["projects"][0]["activity"][0]["summary"] == "two"
+    assert third["projects"][0]["revision"] == 2
+
+
+def test_overview_session_end_and_locks_refresh_without_events(sync, project_root):
+    sync.register_session("claude-code", session_id="s1")
+    cache: dict = {}
+    did = completion.new_id()
+    with completion.running(project_root, did):
+        inside = hub.web_overview([project_root], cache=cache)["projects"][0]
+        assert inside["sessions"][0]["state"] == "active_unconfirmed"
+        assert inside["delegations"][0]["state"] == "started_lock_held"
+        revision = inside["revision"]
+    sync.end_session("s1")
+    after = hub.web_overview([project_root], cache=cache)["projects"][0]
+    assert after["revision"] == revision  # no event was published
+    assert after["sessions"][0]["state"] == "ended"
+    assert after["delegations"][0]["state"] == "ended"
+
+
+def test_overview_live_delegation_ranks_first_when_bounded(sync, project_root):
+    for i in range(30):
+        sync.publish_event({
+            "type": "task_completed", "summary": f"report {i}",
+            "references": [f"delegation:{i:012x}"],
+        }, author_kind="user")
+    live = completion.new_id()
+    with completion.running(project_root, live):
+        delegations = hub.web_overview([project_root])["projects"][0]["delegations"]
+    assert len(delegations) == 24
+    assert delegations[0]["id"] == live
+    assert delegations[0]["state"] == "started_lock_held"
+
+
+# ---------------------------------------------------------------------------
+# History pages: tasks/sessions/events, search, reviews, keyset cursors
+# ---------------------------------------------------------------------------
+
+
+def _project(root: Path) -> dict:
+    return hub.project_index([root])[0]
+
+
+def test_history_tasks_reports_reviews_and_handoff(sync, project_root, monkeypatch):
+    did = completion.new_id()
+    monkeypatch.setenv(completion.ID_ENV, did)
+    monkeypatch.setenv(completion.TASK_ENV, "Docs/Tasks/T 1.md")
+    task = project_root / "Docs/Tasks/T 1.md"
+    task.parent.mkdir(parents=True)
+    task.write_text("Expected handoff: Docs/Handoffs/H 1.md\n", encoding="utf-8")
+    handoff = project_root / "Docs/Handoffs/H 1.md"
+    handoff.parent.mkdir(parents=True)
+    handoff.write_text("# Handoff\n", encoding="utf-8")
+    with completion.running(project_root, did):
+        completion.finish(sync, "done ✓", None)
+    report = sync.events_of_type("task_completed")[-1]
+    review.record_review(
+        sync, did, base="a" * 40, target="b" * 40, outcome="pass",
+        summary="looks right", completion_event_id=report.event_id,
+    )
+    # A repeated report is preserved as its own row.
+    sync.publish_event({
+        "type": "task_completed", "summary": "second report",
+        "references": [f"delegation:{did}"],
+    }, author_kind="user")
+    # A non-task event never appears under tasks.
+    sync.publish_event(
+        {"type": "finding_reported", "summary": "not a task"}, author_kind="user"
+    )
+
+    page = hub.history_page(_project(project_root), "tasks", limit=25)
+    assert [item["summary"] for item in page["items"]] == [
+        "second report", "done ✓"
+    ]
+    assert all(item["type"] == "task_completed" for item in page["items"])
+    reviewed = page["items"][1]
+    assert reviewed["references"] == [
+        "Docs/Tasks/T 1.md", "handoff:Docs/Handoffs/H 1.md", f"delegation:{did}"
+    ]
+    assert reviewed["review"]["outcome"] == "pass"
+    assert reviewed["review"]["completion_event_id"] == report.event_id
+    assert reviewed["review"]["base"] == "a" * 40
+    assert "review" not in page["items"][0]  # the newer report is unreviewed
+    assert page["next_before"] is None
+
+    # Server-side text search over the same rows.
+    found = hub.history_page(_project(project_root), "tasks", q="second", limit=25)
+    assert [item["summary"] for item in found["items"]] == ["second report"]
+
+
+def test_history_sessions_contract_keys_and_order(sync, project_root):
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 1, 1, 0, 30, tzinfo=timezone.utc)
+    for i, agent in enumerate(("claude-code", "codex", "claude-code")):
+        sid = f"s{i}"
+        sync.register_session(agent, session_id=sid, model=f"m{i}")
+        _age_session(sync, sid, f"2026-01-01T00:0{i}:00Z")
+    sync.end_session("s0")
+    page = hub.history_page(_project(project_root), "sessions", limit=2, now=now)
+    assert [r["session_id"] for r in page["items"]] == ["s2", "s1"]
+    row = page["items"][0]
+    assert set(row) >= {
+        "session_id", "agent", "provider", "model", "started_at", "ended_at",
+    }
+    assert row["agent"] == "claude-code" and row["model"] == "m2"
+    assert row["state"] == "active_unconfirmed"  # honest hub labels travel too
+    last = page["items"][-1]
+    assert page["next_before"] == [last["started_at"], last["session_id"]]
+    older = hub.history_page(
+        _project(project_root), "sessions", before=page["next_before"],
+        limit=2, now=now,
+    )
+    assert [r["session_id"] for r in older["items"]] == ["s0"]
+    assert older["items"][0]["state"] == "ended"
+    assert older["next_before"] is None
+    found = hub.history_page(
+        _project(project_root), "sessions", q="codex", now=now
+    )
+    assert [r["session_id"] for r in found["items"]] == ["s1"]
+
+
+def test_history_events_pages_and_validation(sync, project_root):
+    for i in range(12):
+        sync.publish_event(
+            {"type": "finding_reported", "summary": f"e{i}"}, author_kind="user"
+        )
+    project = _project(project_root)
+    page1 = hub.history_page(project, "events", limit=5)
+    assert [e["event_id"] for e in page1["items"]] == [12, 11, 10, 9, 8]
+    assert page1["next_before"] == 8
+    page2 = hub.history_page(project, "events", before=8, limit=5)
+    assert [e["event_id"] for e in page2["items"]] == [7, 6, 5, 4, 3]
+    page3 = hub.history_page(project, "events", before=3, limit=5)
+    assert [e["event_id"] for e in page3["items"]] == [2, 1]
+    assert page3["next_before"] is None
+    with pytest.raises(ValidationError):
+        hub.history_page(project, "bogus")
+    with pytest.raises(ValidationError):
+        hub.history_page(project, "events", limit=0)
+    with pytest.raises(ValidationError):
+        hub.history_page(project, "events", q="x" * (SEARCH_TEXT_MAX + 1))
+
+
+def test_history_unavailable_database_is_reported(tmp_path):
+    broken = tmp_path / "config only"
+    _make_config(broken)
+    with pytest.raises(DatabaseError):
+        hub.history_page(_project(broken), "events")
+    # A grouping error (no database path at all) is reported too.
+    with pytest.raises(DatabaseError):
+        hub.history_page({"root": str(broken), "roots": [str(broken)],
+                          "database": None, "error": "bad override"}, "events")
+
+
+# ---------------------------------------------------------------------------
+# The HTTP server: real sockets on 127.0.0.1
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def server(project_root):
+    srv = hub_web.HubServer([project_root], 0)
+    thread = threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    try:
+        yield srv
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(5)
+
+
+def _request(srv, method, path, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+    try:
+        conn.request(method, path, headers=headers or {})
+        response = conn.getresponse()
+        body = response.read()
+        return response.status, dict(response.getheaders()), body
+    finally:
+        conn.close()
+
+
+def _json_request(srv, path, headers=None):
+    status, response_headers, body = _request(srv, "GET", path, headers)
+    return status, response_headers, json.loads(body.decode("utf-8"))
+
+
+def test_server_binds_loopback_and_serves_overview(server, project_root):
+    assert server.server_address[0] == "127.0.0.1"
+    with AgentSync.open(project_root) as sync:
+        sync.publish_event(
+            {"type": "finding_reported", "summary": "hello ✓"}, author_kind="user"
+        )
+    status, headers, document = _json_request(server, "/api/overview")
+    assert status == 200
+    assert headers["Content-Type"] == "application/json; charset=utf-8"
+    project = document["projects"][0]
+    assert set(project) == CONTRACT_KEYS
+    assert project["root"] == str(project_root.resolve())
+    assert project["activity"][0]["summary"] == "hello ✓"
+
+
+def test_server_host_and_origin_validation(server):
+    port = server.server_port
+    assert _json_request(server, "/api/overview")[0] == 200  # default Host
+    assert _request(
+        server, "GET", "/api/overview", {"Host": "evil.example"}
+    )[0] == 403
+    assert _request(
+        server, "GET", "/api/overview", {"Host": f"localhost:{port + 1}"}
+    )[0] == 403
+    assert _request(
+        server, "GET", "/api/overview", {"Host": f"localhost:{port}"}
+    )[0] == 200
+    assert _request(
+        server, "GET", "/api/overview", {"Host": ""}
+    )[0] == 403
+    assert _request(
+        server, "GET", "/api/overview", {"Origin": "http://evil.example"}
+    )[0] == 403
+    assert _request(
+        server, "GET", "/api/overview", {"Origin": "null"}
+    )[0] == 403
+    assert _request(
+        server, "GET", "/api/overview", {"Origin": f"http://127.0.0.1:{port}"}
+    )[0] == 200
+    assert _request(
+        server, "GET", "/api/overview", {"Origin": f"http://localhost:{port}"}
+    )[0] == 200
+
+
+def test_server_methods_routes_and_query_errors(server):
+    for method in ("POST", "PUT", "DELETE", "PATCH", "OPTIONS"):
+        status, headers, body = _request(server, method, "/api/overview")
+        assert status == 405
+        assert headers["Allow"] == "GET"
+        assert json.loads(body)["error"]
+    status, _, body = _request(server, "HEAD", "/api/overview")
+    assert status == 405 and body == b""
+    assert _json_request(server, "/nope")[0] == 404
+    assert _json_request(server, "/../agent_sync/core.py")[0] == 404
+    assert _json_request(server, "/%2e%2e/secret")[0] == 404
+    assert _json_request(server, "/api/history?a")[0] == 400  # strict parsing
+    assert _json_request(server, "/api/overview?unknown=1")[0] == 200
+
+
+def test_server_security_headers_and_no_cors(server, project_root, monkeypatch):
+    monkeypatch.setattr(hub_web, "_asset_bytes", lambda name: b"/* asset */")
+    for path in ("/api/overview", "/"):
+        status, headers, _ = _request(server, "GET", path)
+        assert status == 200
+        assert "default-src 'none'" in headers["Content-Security-Policy"]
+        assert headers["X-Content-Type-Options"] == "nosniff"
+        assert not any(k.lower().startswith("access-control") for k in headers)
+
+
+def test_server_assets_fixed_and_missing(server, monkeypatch):
+    # A missing bundle (it ships separately, TASK-011B) is a clean 404 JSON.
+    def missing(name):
+        raise FileNotFoundError(name)
+
+    monkeypatch.setattr(hub_web, "_asset_bytes", missing)
+    for path in ("/", "/app.css", "/app.js"):
+        status, _, document = _json_request(server, path)
+        assert status == 404 and "error" in document
+    # Fixed routes serve exactly the bundled bytes with the right types.
+    bundled = {
+        "index.html": b"<html><body>ok</body></html>",
+        "app.css": b"body{}",
+        "app.js": b"// js",
+    }
+    monkeypatch.setattr(hub_web, "_asset_bytes", lambda name: bundled[name])
+    for path, content_type in (
+        ("/", "text/html; charset=utf-8"),
+        ("/app.css", "text/css; charset=utf-8"),
+        ("/app.js", "text/javascript; charset=utf-8"),
+    ):
+        status, headers, body = _request(server, "GET", path)
+        assert status == 200
+        assert headers["Content-Type"] == content_type
+        assert body == bundled[hub_web.ASSETS[path][0]]
+    assert _request(server, "GET", "/app2.js")[0] == 404
+
+
+def test_server_history_cursor_roundtrip(server, project_root):
+    with AgentSync.open(project_root) as sync:
+        for i in range(12):
+            sync.publish_event(
+                {"type": "finding_reported", "summary": f"e{i}"},
+                author_kind="user",
+            )
+    project_id = hub.project_index([project_root])[0]["id"]
+    base = f"/api/history?project={project_id}&kind=events&limit=5"
+    seen = []
+    cursor = None
+    for _ in range(3):
+        path = base + (f"&cursor={cursor}" if cursor else "")
+        status, _, document = _json_request(server, path)
+        assert status == 200
+        seen.extend(item["event_id"] for item in document["items"])
+        cursor = document["next_cursor"]
+    assert seen == list(range(12, 0, -1))  # every event exactly once, newest first
+    assert cursor is None
+    # A cursor is bound to its kind and opaque-but-validated.
+    status, _, document = _json_request(
+        server, f"/api/history?project={project_id}&kind=tasks&cursor="
+        + hub_web._encode_cursor("events", 8)
+    )
+    assert status == 400 and "error" in document
+    assert _json_request(
+        server, f"/api/history?project={project_id}&kind=events&cursor=abc"
+    )[0] == 400
+    assert _json_request(
+        server, f"/api/history?project={project_id}&kind=events&limit=0"
+    )[0] == 400
+    assert _json_request(
+        server, f"/api/history?project={project_id}&kind=events&limit=101"
+    )[0] == 400
+    assert _json_request(
+        server, f"/api/history?project={project_id}&kind=events&limit=abc"
+    )[0] == 400
+    assert _json_request(
+        server, f"/api/history?project={project_id}&kind=bogus"
+    )[0] == 400
+    assert _json_request(server, "/api/history?kind=events")[0] == 400
+    assert _json_request(
+        server, "/api/history?project=ffffffffffffffff&kind=events"
+    )[0] == 404
+
+
+def test_server_history_search_and_unavailable_project(server, project_root, tmp_path):
+    with AgentSync.open(project_root) as sync:
+        sync.publish_event(
+            {"type": "finding_reported", "summary": "apple"}, author_kind="user"
+        )
+        sync.publish_event(
+            {"type": "finding_reported", "summary": "banana needle"},
+            author_kind="user",
+        )
+    broken = tmp_path / "config only"
+    _make_config(broken)
+    server.roots = [project_root, broken]
+    index = hub.project_index(server.roots)
+    good, bad = index[0]["id"], index[1]["id"]
+    status, _, document = _json_request(
+        server, f"/api/history?project={good}&kind=events&q=needle"
+    )
+    assert status == 200
+    assert [item["summary"] for item in document["items"]] == ["banana needle"]
+    # An unavailable database is a per-project 503, never a crash or a write.
+    status, _, document = _json_request(
+        server, f"/api/history?project={bad}&kind=events"
+    )
+    assert status == 503 and "error" in document
+    assert not (broken / ".agent-sync" / "runtime").exists()
+    overview = _json_request(server, "/api/overview")[2]
+    assert [p["db_status"] for p in overview["projects"]] == ["ok", "missing"]
+
+
+def test_server_leaves_database_untouched(project_root):
+    with AgentSync.open(project_root) as sync:
+        sync.register_session("claude-code", session_id="s1")
+        sync.publish_event(
+            {"type": "finding_reported", "summary": "committed"}, author_kind="user"
+        )
+    before = _runtime_state(project_root)
+    assert before["files"] == {"state.db"}
+    srv = hub_web.HubServer([project_root], 0)
+    thread = threading.Thread(
+        target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    try:
+        project_id = hub.project_index([project_root])[0]["id"]
+        for _ in range(3):
+            assert _json_request(srv, "/api/overview")[0] == 200
+            for kind in ("tasks", "sessions", "events"):
+                assert _json_request(
+                    srv, f"/api/history?project={project_id}&kind={kind}"
+                )[0] == 200
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(5)
+    after = _runtime_state(project_root)
+    assert after["user_version"] == before["user_version"] == db.SCHEMA_VERSION
+    assert after["size"] == before["size"]
+    assert after["mtime"] == before["mtime"]
+    assert after["files"] - before["files"] <= {"state.db-shm", "state.db-wal"}
+
+
+def test_server_agent_text_is_sanitized_in_json(server, project_root):
+    with AgentSync.open(project_root) as sync:
+        sync.publish_event({
+            "type": "finding_reported",
+            "summary": "\x1b[31mRED\x1b[0m <script>alert(1)</script> Fertig ✓",
+            "details": "x" * 5000,
+        }, author_kind="user")
+    _, _, document = _json_request(server, "/api/overview")
+    serialized = json.dumps(document, ensure_ascii=False)
+    assert "\x1b" not in serialized and "\\u001b" not in serialized
+    assert "Fertig ✓" in serialized
+    event = document["projects"][0]["activity"][0]
+    assert "<script>alert(1)</script>" in event["summary"]  # inert data
+    assert event["details"].endswith("... [truncated]")
+
+
+# ---------------------------------------------------------------------------
+# serve() lifecycle and the --serve CLI
+# ---------------------------------------------------------------------------
+
+
+def test_serve_prints_url_ctrl_c_exits_zero(project_root, monkeypatch, capsys):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(hub_web.HubServer, "serve_forever", interrupted)
+    opened = []
+    monkeypatch.setattr(hub_web.webbrowser, "open", lambda url: opened.append(url))
+    assert hub_web.serve([project_root], open_browser=True) == 0
+    out = capsys.readouterr().out
+    match = re.search(r"http://127\.0\.0\.1:(\d+)/", out)
+    assert match and "Ctrl+C" in out
+    assert opened == [match.group(0)]
+    # The listener was closed: the port is free again.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", int(match.group(1))))
+
+
+def test_serve_no_open_and_bad_port(project_root, monkeypatch, capsys):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(hub_web.HubServer, "serve_forever", interrupted)
+
+    def forbidden(url):
+        raise AssertionError("--no-open must not launch a browser")
+
+    monkeypatch.setattr(hub_web.webbrowser, "open", forbidden)
+    assert hub_web.serve([project_root], open_browser=False) == 0
+    with pytest.raises(ValidationError):
+        hub_web.serve([project_root], port=-1)
+    with pytest.raises(ValidationError):
+        hub_web.serve([project_root], port=65536)
+
+
+def test_serve_fixed_port_in_use_is_an_error(project_root):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen(1)
+        port = taken.getsockname()[1]
+        with pytest.raises(AgentSyncError, match="cannot bind"):
+            hub_web.serve([project_root], port=port)
+
+
+def test_cli_serve_flag_validation(project_root, run_cli):
+    assert run_cli(["hub", "--serve", "--json"], project_root).returncode == 2
+    assert run_cli(["hub", "--serve", "--watch", "1"], project_root).returncode == 2
+    assert run_cli(["hub", "--port", "8765"], project_root).returncode == 2
+    assert run_cli(["hub", "--no-open"], project_root).returncode == 2
+    assert run_cli(["hub", "--serve", "--port", "99999"], project_root).returncode == 2
+    assert run_cli(["hub", "--serve", "--port", "abc"], project_root).returncode == 2
+    assert run_cli(
+        ["hub", "--serve", "projects", "list"], project_root
+    ).returncode == 2
+    # Not a project -> 3, exactly like the rest of the hub.
+    assert run_cli(["hub", "--serve"], project_root.parent).returncode == 3
+
+
+def test_cli_serve_smoke(project_root, cli_env):
+    """A real subprocess: prints the URL, serves the API, --no-open honored."""
+    with AgentSync.open(project_root) as sync:
+        sync.publish_event(
+            {"type": "finding_reported", "summary": "smoke"}, author_kind="user"
+        )
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "agent_sync", "hub", "--serve", "--no-open"],
+        cwd=str(project_root), env=cli_env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            line = pool.submit(proc.stdout.readline).result(timeout=30)
+        text = line.decode("utf-8")
+        match = re.search(r"http://127\.0\.0\.1:(\d+)/", text)
+        assert match, text
+        conn = http.client.HTTPConnection("127.0.0.1", int(match.group(1)), timeout=10)
+        try:
+            conn.request("GET", "/api/overview")
+            response = conn.getresponse()
+            document = json.loads(response.read().decode("utf-8"))
+        finally:
+            conn.close()
+        assert response.status == 200
+        assert document["projects"][0]["root"] == str(project_root.resolve())
+        assert document["projects"][0]["activity"][0]["summary"] == "smoke"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def test_cursor_codec_roundtrip():
+    for kind, before in (
+        ("events", 42), ("tasks", 1), ("sessions", ("2026-01-01T00:00:00Z", "s1")),
+    ):
+        token = hub_web._encode_cursor(kind, before)
+        assert re.fullmatch(r"[A-Za-z0-9_-]+", token)  # URL-safe, opaque
+        decoded = hub_web._decode_cursor(kind, token)
+        assert decoded == (tuple(before) if kind == "sessions" else before)
+    with pytest.raises(ValidationError):
+        hub_web._decode_cursor("events", hub_web._encode_cursor("tasks", 5))
+    with pytest.raises(ValidationError):
+        hub_web._decode_cursor("events", "!!!not-base64!!!")
+    with pytest.raises(ValidationError):
+        hub_web._decode_cursor("sessions", hub_web._encode_cursor("sessions", 5))
+    with pytest.raises(ValidationError):
+        hub_web._decode_cursor("events", "")

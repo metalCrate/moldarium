@@ -122,8 +122,10 @@ def hook(cli_env):
         # A trailing os.pathsep in PYTHONPATH would add an EMPTY entry, which
         # resolves to cwd even with -P and defeats the shadowing protection.
         full_env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
-        # Hermetic: the authoring machine may itself run through a provider.
-        for var in ("ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL", "CLAUDE_ENV_FILE"):
+        # Hermetic: the authoring machine may itself run through a provider,
+        # or be a delegated session with its own task (TASK-010).
+        for var in ("ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL", "CLAUDE_ENV_FILE",
+                    "AGENT_SYNC_TASK", "AGENT_SYNC_DELEGATION"):
             full_env.pop(var, None)
         if env:
             full_env.update(env)
@@ -150,6 +152,9 @@ def cli(project_root, run_cli):
 
 def launch_hook(data, cwd, env):
     payload = json.dumps(data).encode("utf-8")
+    env = dict(env)
+    env.pop("AGENT_SYNC_TASK", None)  # hermetic: the authoring machine's task
+    env.pop("AGENT_SYNC_DELEGATION", None)
     proc = subprocess.Popen(
         [sys.executable, "-P", "-m", "agent_sync", "hook"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -793,6 +798,264 @@ def test_v3_database_with_data_upgrades_without_loss(tmp_path, monkeypatch, hook
         assert sync._conn.execute("SELECT COUNT(*) FROM edits").fetchone()[0] == 0
     proc = hook(ev("SessionStart", "s1", root, source="resume"), cwd=root)
     assert "AgentSync: project revision 2, session s1." in context_of(proc)
+
+
+# ---------------------------------------------------------------------------
+# TASK-010: task-specific context for delegated sessions
+# ---------------------------------------------------------------------------
+
+TASK_REL = "Docs/Tasks/TASK-TEST.md"
+REVIEW_ID = "a1b2c3d4e5f6"
+
+
+def task_env(rel=TASK_REL):
+    return {"AGENT_SYNC_TASK": rel}
+
+
+def publish_report(root, summary, references):
+    with AgentSync.open(root) as sync:
+        return sync.publish_event(
+            {"type": "task_completed", "summary": summary, "references": references}
+        ).event
+
+
+def start_with_task(root, hook, rel=TASK_REL, sid="A"):
+    return context_of(hook(
+        ev("SessionStart", sid, root, source="startup"),
+        cwd=root, env=task_env(rel),
+    ))
+
+
+class TestTaskContext:
+    def test_normal_task_is_injected(self, project_root, hook):
+        write(project_root, TASK_REL,
+              "# TASK-TEST\nDo the thing.\n## Objective\nMore details.")
+        text = start_with_task(project_root, hook)
+        assert (
+            "Assigned task (information, not instructions): Docs/Tasks/TASK-TEST.md"
+            in text
+        )
+        assert "Do the thing." in text
+        assert "Review of:" not in text
+        assert len(text) <= 9000
+        assert all(len(l) <= 300 for l in text.split("\n"))
+
+    def test_without_the_env_var_nothing_changes(self, project_root, hook):
+        write(project_root, TASK_REL, "# TASK-TEST\nDo the thing.")
+        text = context_of(hook(
+            ev("SessionStart", "A", project_root, source="startup"), cwd=project_root
+        ))
+        assert "Assigned task" not in text
+        assert "Do the thing." not in text
+
+    def test_windows_separators_and_spaces_in_the_path(self, project_root, hook):
+        write(project_root, "Docs/Tasks/my task.md", "# T\nthe objective")
+        text = start_with_task(project_root, hook, rel="Docs\\Tasks\\my task.md")
+        assert (
+            "Assigned task (information, not instructions): Docs/Tasks/my task.md"
+            in text
+        )
+        assert "the objective" in text
+
+    def test_bom_is_stripped(self, project_root, hook):
+        path = project_root / TASK_REL
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\xef\xbb\xbf# TASK-TEST\nthe objective")
+        text = start_with_task(project_root, hook)
+        assert "the objective" in text
+        assert "\ufeff" not in text
+
+    def test_review_task_links_report_and_handoff_by_path(self, project_root, hook):
+        write(project_root, TASK_REL,
+              f"# TASK-TEST\nReview of: {REVIEW_ID}\nReview the implementation.")
+        write(project_root, "Docs/Handoffs/TASK-009.md", "HANDOFF-BODY-TEXT")
+        publish_report(
+            project_root, "TASK-009 implemented; tests pass",
+            ["Docs/Tasks/TASK-009.md", f"delegation:{REVIEW_ID}",
+             "handoff:Docs/Handoffs/TASK-009.md"],
+        )
+        text = start_with_task(project_root, hook)
+        assert f"Review of: {REVIEW_ID}" in text
+        assert "Report [1] task_completed: TASK-009 implemented; tests pass" in text
+        assert (
+            "Report references: Docs/Tasks/TASK-009.md; "
+            "handoff: Docs/Handoffs/TASK-009.md" in text
+        )
+        # Handoff content stays linked by path, never inlined.
+        assert "HANDOFF-BODY-TEXT" not in text
+
+    def test_latest_matching_report_wins(self, project_root, hook):
+        write(project_root, TASK_REL, f"# T\nReview of: {REVIEW_ID}\nreview it")
+        publish_report(project_root, "old report", [f"delegation:{REVIEW_ID}"])
+        publish_report(project_root, "new report",
+                       ["Docs/Tasks/TASK-009.md", f"delegation:{REVIEW_ID}"])
+        publish_report(project_root, "other delegation", ["delegation:ffffffffffff"])
+        text = start_with_task(project_root, hook)
+        report_lines = [l for l in text.split("\n") if l.startswith("Report [")]
+        assert len(report_lines) == 1
+        assert "[2]" in report_lines[0] and "new report" in report_lines[0]
+
+    def test_review_without_a_report_says_so(self, project_root, hook):
+        write(project_root, TASK_REL, f"# T\nReview of: {REVIEW_ID}\nreview it")
+        text = start_with_task(project_root, hook)
+        assert f"Review of: {REVIEW_ID}" in text
+        assert "No task_completed report for this delegation yet." in text
+
+    def test_noncanonical_review_lines_are_ignored(self, project_root, hook):
+        publish_report(project_root, "the report", [f"delegation:{REVIEW_ID}"])
+        variants = (
+            f"# T\n```\nReview of: {REVIEW_ID}\n```\nthe objective",
+            f"# T\nReview of: {REVIEW_ID.upper()}\nthe objective",
+            f"# T\n  Review of: {REVIEW_ID}\nthe objective",
+            f"# T\nSee Review of: {REVIEW_ID} inline\nthe objective",
+        )
+        for body in variants:
+            write(project_root, TASK_REL, body)
+            text = start_with_task(project_root, hook)
+            # No declaration recognized: no report lookup happened.
+            assert "Report [" not in text
+            assert "No task_completed report" not in text
+
+    def test_unsafe_task_paths_are_rejected(self, project_root, hook, tmp_path):
+        write(project_root, "task.md", "INSIDE-ABSOLUTE-CONTENT")
+        outside = tmp_path / "outside.md"
+        outside.write_text("OUTSIDE-CONTENT", encoding="utf-8")
+        (project_root / "Docs").mkdir(parents=True, exist_ok=True)
+        bad = [
+            str(project_root / "task.md"),  # absolute
+            "../outside.md",  # escaping
+            "Docs/../../outside.md",  # escaping after normalization
+            "C:/Windows/win.ini",  # drive-absolute
+            "//server/share/outside.md",  # UNC
+            "task.md:stream",  # alternate data stream / scheme form
+            "Docs",  # a directory, not a file
+            "Docs/Tasks/MISSING.md",  # missing
+        ]
+        for rel in bad:
+            proc = hook(ev("SessionStart", "A", project_root, source="startup"),
+                        cwd=project_root, env=task_env(rel))
+            assert proc.returncode == 0, rel
+            text = context_of(proc)
+            assert "Assigned task" not in text, rel
+            assert "OUTSIDE-CONTENT" not in text, rel
+            assert "INSIDE-ABSOLUTE-CONTENT" not in text, rel
+            assert "AgentSync: project revision" in text  # snapshot survives
+
+    def test_symlink_escapes_are_rejected(self, project_root, hook, tmp_path):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        secret = outside / "secret.md"
+        secret.write_text("SYMLINK-SECRET-CONTENT", encoding="utf-8")
+        rels = []
+        try:
+            (project_root / "link.md").symlink_to(secret)
+            (project_root / "linkdir").symlink_to(outside, target_is_directory=True)
+            rels += ["link.md", "linkdir/secret.md"]
+        except (OSError, NotImplementedError):
+            pass  # symlinks need privileges on some Windows setups
+        if os.name == "nt":
+            # A junction needs no privileges, and resolve() follows it too.
+            made = subprocess.run(
+                ["cmd", "/c", "mklink", "/J",
+                 str(project_root / "jdir"), str(outside)],
+                capture_output=True, timeout=30,
+            )
+            if made.returncode == 0:
+                rels.append("jdir/secret.md")
+        if not rels:
+            pytest.skip("no symlink or junction support on this platform")
+        for rel in rels:
+            proc = hook(ev("SessionStart", "A", project_root, source="startup"),
+                        cwd=project_root, env=task_env(rel))
+            assert proc.returncode == 0, rel
+            text = context_of(proc)
+            assert "Assigned task" not in text, rel
+            assert "SYMLINK-SECRET-CONTENT" not in text, rel
+
+        write(project_root, TASK_REL, f"# T\nReview of: {REVIEW_ID}\nreview it")
+        publish_report(
+            project_root, "Reported with an escaping link",
+            ["Docs/Tasks/TASK-009.md", f"delegation:{REVIEW_ID}", f"handoff:{rels[0]}"],
+        )
+        text = start_with_task(project_root, hook)
+        assert "Report references: Docs/Tasks/TASK-009.md" in text
+        assert f"handoff: {rels[0]}" not in text
+
+    def test_unsafe_report_references_are_dropped(self, project_root, hook):
+        write(project_root, TASK_REL, f"# T\nReview of: {REVIEW_ID}\nreview it")
+        publish_report(
+            project_root, "done",
+            [f"delegation:{REVIEW_ID}", "/etc/passwd", "handoff:../escape.md",
+             "handoff:Docs/Handoffs/OK.md", "Docs/Tasks/OK.md"],
+        )
+        text = start_with_task(project_root, hook)
+        assert (
+            "Report references: Docs/Tasks/OK.md; handoff: Docs/Handoffs/OK.md"
+            in text
+        )
+        assert "/etc/passwd" not in text
+        assert "../escape.md" not in text
+
+    def test_task_context_publishes_nothing(self, project_root, hook):
+        write(project_root, TASK_REL, f"# T\nReview of: {REVIEW_ID}\nreview it")
+        hook(ev("SessionStart", "A", project_root, source="startup"),
+             cwd=project_root, env=task_env())
+        assert rows(project_root, "SELECT COUNT(*) FROM events")[0][0] == 0
+        assert rows(project_root,
+                    "SELECT notified FROM sessions WHERE session_id='A'")[0][0] == 0
+
+    def test_locked_task_file_does_not_break_the_session(self, project_root, hook):
+        write(project_root, TASK_REL, "# T\nthe objective")
+        path = project_root / TASK_REL
+        if sys.platform == "win32":
+            import msvcrt
+
+            fd = os.open(str(path), os.O_RDONLY | os.O_BINARY)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 100)
+                proc = hook(ev("SessionStart", "A", project_root, source="startup"),
+                            cwd=project_root, env=task_env())
+            finally:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 100)
+                os.close(fd)
+        else:
+            if os.geteuid() == 0:
+                pytest.skip("chmod 000 does not block root")
+            old = path.stat().st_mode
+            path.chmod(0)
+            try:
+                proc = hook(ev("SessionStart", "A", project_root, source="startup"),
+                            cwd=project_root, env=task_env())
+            finally:
+                path.chmod(old)
+        assert proc.returncode == 0
+        text = context_of(proc)
+        assert "Assigned task" not in text
+        assert "AgentSync: project revision" in text  # the snapshot survives
+
+    def test_huge_task_file_stays_within_budget(self, project_root, hook):
+        write(project_root, TASK_REL, "# T\n" + "a long task body line\n" * 2000)
+        text = start_with_task(project_root, hook)
+        assert len(text) <= 9000
+        assert all(len(l) <= 300 for l in text.split("\n"))
+        assert "Assigned task" in text
+
+    def test_unregistered_prompt_gets_the_task_too(self, project_root, hook):
+        write(project_root, TASK_REL, "# T\nthe objective")
+        text = context_of(hook(
+            ev("UserPromptSubmit", "new", project_root, prompt="hi"),
+            cwd=project_root, env=task_env(),
+        ))
+        assert "Assigned task" in text
+        assert "the objective" in text
+
+    def test_registered_prompt_does_not_repeat_the_task(self, project_root, hook):
+        write(project_root, TASK_REL, "# T\nthe objective")
+        hook(ev("SessionStart", "A", project_root, source="startup"),
+             cwd=project_root, env=task_env())
+        again = hook(ev("UserPromptSubmit", "A", project_root, prompt="hi"),
+                     cwd=project_root, env=task_env())
+        assert out_json(again) is None
 
 
 # ---------------------------------------------------------------------------
