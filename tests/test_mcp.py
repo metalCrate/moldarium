@@ -40,6 +40,7 @@ from test_delegate import (  # noqa: F401  (fixtures; no_real_secrets is autouse
     scan_files_for_key,
     shipped_config,
     wait_for,
+    write_trust,
     write_user_providers,
 )
 
@@ -246,7 +247,8 @@ def initialize(version="2025-06-18", id=0):
 
 
 class TestSession:
-    def test_every_method_and_tool_over_pipes(self, start, proj):
+    def test_every_method_and_tool_over_pipes(self, start, home, proj):
+        write_trust(home, proj)
         client = start(NO_LAUNCH)
         init = client.ask(initialize())["result"]
         assert init["protocolVersion"] == "2025-06-18"
@@ -290,6 +292,7 @@ class TestSession:
         outcome = document(client.ask(call("wait", waiting, "w1")))
         assert outcome["outcome"] == "timeout" and outcome["event"] is None
         assert "again" in outcome["note"]
+        assert "agent-sync wait" in outcome["note"]  # the zero-token option
 
         with AgentSync.open(proj) as sync:
             event = sync.publish_event({
@@ -564,6 +567,92 @@ class TestWait:
         assert client.ask(request("ping", id="end"))["result"] == {}
         assert client.close() == 0
 
+    def test_env_opt_in_raises_the_cap(self, start, proj):
+        with completion.running(proj, ID):
+            pass  # an ended session answers at once, whatever the cap
+        client = start(env_extra={mcp_server.WAIT_LIMIT_ENV: "3540"})
+        tools = client.ask(request("tools/list", {}, 1))["result"]["tools"]
+        rule = next(t for t in tools if t["name"] == "wait")[
+            "inputSchema"]["properties"]["timeout_seconds"]
+        assert rule["maximum"] == 3540 and rule["default"] == 3540
+        arguments = {"project": str(proj), "delegation": ID}
+        outcome = document(client.ask(
+            call("wait", {**arguments, "timeout_seconds": 3540}, 2)
+        ))
+        assert outcome["outcome"] == "ended"
+        bad = client.ask(call("wait", {**arguments, "timeout_seconds": 3541}, 3))
+        assert bad["error"]["code"] == -32602
+        assert client.close() == 0
+
+    @pytest.mark.parametrize("extra", [
+        {},
+        {mcp_server.WAIT_LIMIT_ENV: "not-a-number"},
+        {mcp_server.WAIT_LIMIT_ENV: "29"},
+        {mcp_server.WAIT_LIMIT_ENV: "14401"},
+    ])
+    def test_absent_or_invalid_env_keeps_the_legacy_cap(self, start, proj, extra):
+        client = start(env_extra=extra)
+        tools = client.ask(request("tools/list", {}, 1))["result"]["tools"]
+        rule = next(t for t in tools if t["name"] == "wait")[
+            "inputSchema"]["properties"]["timeout_seconds"]
+        assert rule["maximum"] == 270 and rule["default"] == 270
+        bad = client.ask(call("wait", {
+            "project": str(proj), "delegation": ID, "timeout_seconds": 271,
+        }, 2))
+        assert bad["error"]["code"] == -32602
+        assert client.close() == 0
+
+    def test_env_wait_blocks_and_cancels(self, start, running):
+        client = start(env_extra={mcp_server.WAIT_LIMIT_ENV: "3540"})
+        client.send(call("wait", {**running, "timeout_seconds": 3540}, "w"))
+        assert client.ask(request("ping", id=1))["result"] == {}
+        client.send({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                     "params": {"requestId": "w"}})
+        time.sleep(2)
+        # The cancelled request gets no response; its id is free again.
+        outcome = document(client.ask(
+            call("wait", {**running, "timeout_seconds": 1}, "w")
+        ))
+        assert outcome["outcome"] == "timeout"
+        assert client.close() == 0
+
+
+class TestWaitLimit:
+    @pytest.mark.parametrize("raw,expected", [
+        (None, 270), ("", 270), ("   ", 270), ("abc", 270),
+        ("270.0", 270), ("1e3", 270), ("0x10e", 270),
+        ("0", 270), ("29", 270), ("14401", 270),
+        ("-5", 270), ("+3540", 270), ("3_540", 270),
+        ("٣٥٤٠", 270),  # non-ASCII digits are not the documented form
+        ("9" * 5000, 270),  # beyond Python's int-conversion digit limit
+        ("30", 30), ("270", 270), ("3540", 3540), ("14400", 14400),
+        ("  3540  ", 3540),
+    ])
+    def test_parse_wait_limit(self, raw, expected):
+        assert mcp_server._parse_wait_limit(raw) == expected
+
+    def test_build_tools_bounds(self):
+        for cap in (mcp_server.SAFE_MAX_WAIT, mcp_server.LONG_MAX_WAIT):
+            tools = {t["name"]: t for t in mcp_server._build_tools(cap)}
+            assert set(tools) == {"list_models", "delegate", "wait"}
+            schema = tools["wait"]["inputSchema"]
+            rule = schema["properties"]["timeout_seconds"]
+            assert rule["minimum"] == 1
+            assert rule["maximum"] == cap and rule["default"] == cap
+            base = {"project": "p", "delegation": ID}
+            assert mcp_server._check_arguments(
+                schema, {**base, "timeout_seconds": cap}) is None
+            assert mcp_server._check_arguments(
+                schema, {**base, "timeout_seconds": cap + 1}) is not None
+
+    def test_module_defaults_follow_the_env(self):
+        assert mcp_server.MAX_WAIT == mcp_server._parse_wait_limit(
+            os.environ.get(mcp_server.WAIT_LIMIT_ENV))
+        assert mcp_server.DEFAULT_WAIT == mcp_server.MAX_WAIT
+        rule = mcp_server._SCHEMAS["wait"]["properties"]["timeout_seconds"]
+        assert rule["maximum"] == mcp_server.MAX_WAIT
+        assert rule["default"] == mcp_server.MAX_WAIT
+
 
 class TestDelegateFailures:
     @pytest.fixture(autouse=True)
@@ -632,11 +721,17 @@ class TestDelegateFailures:
             project=str(proj), task=TASK, model="opus"
         )
 
+    def test_unattended_env_requires_trust(self, proj, monkeypatch):
+        monkeypatch.setenv(delegate.UNATTENDED_ENV, "1")
+        text = self.error(project=str(proj), task=TASK, model="qwen4-max")
+        assert "unattended" in text and "trust" in text
+
 
 class TestDelegateResult:
     def test_not_launched_gives_a_quoted_command(
         self, monkeypatch, home, proj, tmp_path
     ):
+        write_trust(home, proj)
         monkeypatch.setattr(delegate, "_IS_WINDOWS", False)
         monkeypatch.setattr(
             delegate, "find_claude", lambda p, c: Path("/fake/claude")
@@ -664,6 +759,7 @@ class TestDelegateResult:
         )
         bare = tmp_path / "bare"
         bare.mkdir()
+        write_trust(home, bare, profile=None)
         (bare / "t.md").write_text("x", encoding="utf-8")
         result = document(talk(call("delegate", {
             "project": str(bare), "task": "t.md", "model": "opus",
@@ -672,8 +768,107 @@ class TestDelegateResult:
         assert "agent-sync init" in result["note"]
 
 
+class TestUnattendedMcp:
+    """The MCP opt-in is the user's AGENT_SYNC_UNATTENDED=1, forwarded by the
+    config table; it is never a tool argument (TASK-020)."""
+
+    def _ready(self, home, proj, monkeypatch, *, trust=True):
+        monkeypatch.setenv("QWENCLOUD_API_KEY", FAKE_KEY)
+        if trust:
+            write_trust(home, proj)
+        monkeypatch.setattr(
+            delegate, "find_claude", lambda p, c: Path("C:/fake bin/claude.exe")
+        )
+
+    def _capture_launch(self, monkeypatch):
+        captured = {}
+
+        class FakeProc:
+            def __init__(self, args, **kwargs):
+                captured["args"] = args
+                captured["kwargs"] = kwargs
+                self.pid = 4242
+
+        monkeypatch.setattr(delegate.subprocess, "Popen", FakeProc)
+        return captured
+
+    def _call(self, proj):
+        return mcp_server._delegate(
+            {"task": TASK, "model": "qwen4-max", "project": str(proj)},
+            threading.Event(),
+        )
+
+    def test_default_launches_unattended(self, home, proj, monkeypatch):
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", True)
+        self._ready(home, proj, monkeypatch)
+        captured = self._capture_launch(monkeypatch)
+        result = self._call(proj)
+        assert result["launched"] is True
+        assert result["unattended"] is True
+        assert "--unattended" in captured["args"]
+        assert "Unattended" in result["note"]
+        assert_no_key_plaintext(json.dumps(result, ensure_ascii=False))
+
+    @pytest.mark.parametrize("env_name,value", [
+        (delegate.INTERACTIVE_ENV, "1"),
+        (delegate.UNATTENDED_ENV, "0"),
+    ])
+    def test_env_opt_out_launches_interactive(self, home, proj, monkeypatch, env_name, value):
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", True)
+        self._ready(home, proj, monkeypatch)
+        monkeypatch.setenv(env_name, value)
+        captured = self._capture_launch(monkeypatch)
+        result = self._call(proj)
+        assert result["unattended"] is False
+        assert "--interactive" in captured["args"]
+        assert "--unattended" not in captured["args"]
+        assert "Unattended" not in result["note"]
+
+    @pytest.mark.parametrize("value", ["true", ""])
+    def test_other_env_values_stay_unattended(self, home, proj, monkeypatch, value):
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", True)
+        self._ready(home, proj, monkeypatch)
+        monkeypatch.setenv(delegate.UNATTENDED_ENV, value)
+        captured = self._capture_launch(monkeypatch)
+        result = self._call(proj)
+        assert result["unattended"] is True
+        assert "--unattended" in captured["args"]
+
+    def test_posix_command_carries_the_opt_in(self, home, proj, monkeypatch):
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", False)
+        self._ready(home, proj, monkeypatch)
+        monkeypatch.setenv(delegate.UNATTENDED_ENV, "1")
+        monkeypatch.setattr(delegate.subprocess, "Popen", pytest.fail)
+        result = document(talk(call("delegate", {
+            "project": str(proj), "task": TASK, "model": "qwen4-max",
+        }))[0])
+        assert result["launched"] is False
+        assert result["unattended"] is True
+        assert "--unattended" in result["command"]
+        assert shlex.split(result["command_line"]) == result["command"]
+
+    def test_unattended_is_not_a_tool_argument(self, proj):
+        reply = talk(call("delegate", {
+            "project": str(proj), "task": TASK, "model": "opus", "unattended": True,
+        }))[0]
+        assert reply["error"]["code"] == mcp_server.INVALID_PARAMS
+        assert "unknown argument: unattended" in reply["error"]["message"]
+
+    def test_untrusted_fails_closed_before_launch(self, home, proj, monkeypatch):
+        self._ready(home, proj, monkeypatch, trust=False)
+        monkeypatch.setenv(delegate.UNATTENDED_ENV, "1")
+        monkeypatch.setattr(delegate.subprocess, "Popen", pytest.fail)
+        reply = talk(call("delegate", {
+            "project": str(proj), "task": TASK, "model": "qwen4-max",
+        }))[0]
+        text = failure(reply)
+        assert "unattended" in text and "trust" in text
+        assert_no_key_plaintext(text)
+
+
 @pytest.mark.skipif(not IS_WINDOWS, reason="Windows new console")
 def test_launch_runs_fake_claude_in_its_own_console(start, proj, home, record_path):
+    write_trust(home, proj)
     client = start(HIDDEN_WINDOW)
     client.ask(initialize())
     result = document(client.ask(call(
@@ -727,7 +922,8 @@ class TestConfig:
             "args": ["-P", "-m", "agent_sync", "mcp"],
             "env_vars": [
                 "QWENCLOUD_API_KEY", "SECOND_KEY", "CLAUDE_CODE_GIT_BASH_PATH",
-                "AGENT_SYNC_DELEGATED",
+                "AGENT_SYNC_DELEGATED", "AGENT_SYNC_CLOSE_ON_FINISH",
+                "AGENT_SYNC_UNATTENDED", "AGENT_SYNC_INTERACTIVE",
             ],
             "startup_timeout_sec": 30,
             "tool_timeout_sec": 300,
@@ -746,6 +942,40 @@ class TestConfig:
         monkeypatch.setattr(mcp_server.os.path, "abspath", lambda path: path)
         table = tomllib.loads(mcp_server.config_snippet())["mcp_servers"]["agent-sync"]
         assert table["command"] == executable
+
+    def test_default_table_keeps_the_legacy_pair(self, home):
+        table = tomllib.loads(mcp_server.config_snippet())["mcp_servers"]["agent-sync"]
+        assert table["tool_timeout_sec"] == 300
+        assert "env" not in table
+
+    def test_long_wait_opt_in_pairs_the_values(self, server_env, home, proj):
+        before = sorted(home.rglob("*"))
+        process = subprocess.run(
+            [sys.executable, "-m", "agent_sync", "mcp", "--config", "--long-wait"],
+            cwd=str(proj), env=server_env, capture_output=True, timeout=120,
+        )
+        assert process.returncode == 0, process.stderr
+        text = process.stdout.decode("utf-8")
+        table = tomllib.loads(text)["mcp_servers"]["agent-sync"]
+        assert table["tool_timeout_sec"] == 3600
+        assert table["env"] == {"AGENT_SYNC_MCP_MAX_WAIT": "3540"}
+        assert int(table["env"]["AGENT_SYNC_MCP_MAX_WAIT"]) < table["tool_timeout_sec"]
+        assert table["startup_timeout_sec"] == 30
+        assert table["env_vars"] == [
+            "QWENCLOUD_API_KEY", "CLAUDE_CODE_GIT_BASH_PATH", "AGENT_SYNC_DELEGATED",
+            "AGENT_SYNC_CLOSE_ON_FINISH", "AGENT_SYNC_UNATTENDED",
+            "AGENT_SYNC_INTERACTIVE",
+        ]
+        assert_no_key_plaintext(text)
+        assert sorted(home.rglob("*")) == before  # nothing was changed
+
+    def test_long_wait_requires_config(self, server_env, proj):
+        process = subprocess.run(
+            [sys.executable, "-m", "agent_sync", "mcp", "--long-wait"],
+            cwd=str(proj), env=server_env, capture_output=True, timeout=120,
+        )
+        assert process.returncode == 2
+        assert b"--config" in process.stderr
 
 
 class TestSkill:
@@ -805,7 +1035,12 @@ class TestSkill:
         assert "name: agent-sync-delegate\n" in header
         assert "description: " in header
         for needed in ("list_models", "`delegate`", "`wait`", "MCP server",
-                       "sandbox", "Closing Codex", "Obtain user approval"):
+                       "sandbox", "Closing Codex", "Obtain user approval",
+                       "## Waiting for a report", "no model tokens",
+                       "call `wait` once", "schema maximum",
+                       "agent-sync wait", "agent-sync hub",
+                       "mcp --config --long-wait",
+                       "until the user confirms the printed command is running"):
             assert needed in text
         claude = delegate._data_text("delegate_skill.md")
         for heading in ("## Task specification requirements",

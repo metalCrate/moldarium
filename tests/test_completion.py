@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -11,7 +12,8 @@ from pathlib import Path
 import pytest
 
 from agent_sync import completion
-from agent_sync.errors import DelegationError, ValidationError
+from agent_sync.core import AgentSync
+from agent_sync.errors import DatabaseError, DelegationError, ValidationError
 
 ID = "0123456789ab"
 
@@ -387,3 +389,104 @@ def test_cli_finish_invalid_verification(project_root, run_cli, content):
     )
     assert proc.returncode == 1
     assert b"verification" in proc.stderr or b"invalid JSON" in proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# Read-only report lookup (TASK-016): the same reference rule as wait
+# ---------------------------------------------------------------------------
+
+
+def test_report_event_matches_the_wait_rule(sync, delegated):
+    assert completion.report_event(sync, ID) is None
+    with completion.running(sync.root, ID):
+        event = completion.finish(sync, "done", None)
+        assert completion.report_event(sync, ID) == event
+        assert completion.report_event(sync, ID, since=event.event_id) is None
+    # Still found after the session ended; a report is not an exit signal.
+    assert completion.report_event(sync, ID) == event
+
+
+def test_report_event_ignores_other_delegations(sync, delegated, monkeypatch):
+    monkeypatch.setenv(completion.ID_ENV, "ffffffffffff")
+    completion.finish(sync, "other", None)
+    assert completion.report_event(sync, ID) is None
+
+
+def test_report_event_rejects_invalid_id(sync):
+    with pytest.raises(ValidationError):
+        completion.report_event(sync, "../../x")
+
+
+def test_report_event_rejects_invalid_since(sync):
+    for since in (-1, True, 1.5, "0", None):
+        with pytest.raises(ValidationError):
+            completion.report_event(sync, ID, since=since)
+
+
+def test_report_event_does_not_walk_the_history(sync, delegated, monkeypatch):
+    """L7: a targeted query, never page-by-page get_events over all history."""
+    def forbidden(*args, **kwargs):
+        raise AssertionError("report_event must not page through the event history")
+
+    monkeypatch.setattr(AgentSync, "get_events", forbidden)
+    assert completion.report_event(sync, ID) is None
+    event = completion.finish(sync, "done", None)
+    assert completion.report_event(sync, ID) == event
+
+
+def test_report_event_in_a_large_history(sync, delegated):
+    for number in range(300):
+        sync.publish_event({
+            "type": "finding_reported", "summary": f"noise {number}",
+        })
+    event = completion.finish(sync, "late report", None)
+    assert completion.report_event(sync, ID) == event
+    assert completion.report_event(sync, ID, since=event.event_id) is None
+    assert completion.report_event(sync, "ffffffffffff") is None
+
+
+def test_report_event_safe_on_readonly_instance(sync, delegated, project_root):
+    event = completion.finish(sync, "done", None)
+    with AgentSync.open_readonly(project_root) as readonly:
+        assert completion.report_event(readonly, ID) == event
+
+
+def test_find_report_reads_the_project_database(sync, delegated, project_root):
+    event = completion.finish(sync, "done", None)
+    assert completion.find_report(project_root, ID) == event
+    assert completion.find_report(project_root, "ffffffffffff") is None
+
+
+def test_find_report_missing_database_raises(tmp_path):
+    with pytest.raises(DatabaseError):
+        completion.find_report(tmp_path / "absent", ID)
+
+
+def _set_user_version(db_path, version):
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(f"PRAGMA user_version = {version}")
+    finally:
+        conn.close()
+
+
+def test_find_report_never_migrates_an_older_database(sync, project_root):
+    _set_user_version(sync.db_path, 3)
+    with pytest.raises(DatabaseError, match="schema"):
+        completion.find_report(project_root, ID)
+    conn = sqlite3.connect(str(sync.db_path))
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    finally:
+        conn.close()
+
+
+def test_find_report_refuses_a_newer_database(sync, project_root):
+    _set_user_version(sync.db_path, 99)
+    with pytest.raises(DatabaseError, match="schema"):
+        completion.find_report(project_root, ID)
+    conn = sqlite3.connect(str(sync.db_path))
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 99
+    finally:
+        conn.close()

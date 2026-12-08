@@ -6,12 +6,33 @@
  * data. Honest labels: a lock-held delegation may be queued, an "active"
  * session is not proven running, reports and verification are self-reported
  * claims, and reviews are separate records.
+ *
+ * TASK-011D: the JSON APIs require this server run's access token. It is
+ * bootstrapped from the launch URL fragment (#t=...), which the browser
+ * never sends to the server, and attached as the X-AgentSync-Token header.
+ * The fragment stays in the address bar so a page refresh keeps working;
+ * the token is never placed in a request URL or stored anywhere else.
  */
 "use strict";
 
 (function () {
   var OVERVIEW_POLL_MS = 5000;
   var HISTORY_LIMIT = 25;
+  var TOKEN_HEADER = "X-AgentSync-Token";
+  var apiToken = null;
+
+  function bootstrapToken() {
+    var hash = window.location.hash || "";
+    if (hash.charAt(0) === "#") hash = hash.slice(1);
+    var token = new URLSearchParams(hash).get("t");
+    if (token) apiToken = token;
+  }
+
+  function apiHeaders() {
+    var headers = { Accept: "application/json" };
+    if (apiToken != null) headers[TOKEN_HEADER] = apiToken;
+    return headers;
+  }
 
   var SESSION_STATE_LABELS = {
     ended: "ended",
@@ -351,7 +372,8 @@
       cursors: [null],      // cursors[i] fetched page i
       nextCursor: null,
       seq: 0,
-      lastFetch: { cursor: null, page: 0 }
+      lastFetch: { cursor: null, page: 0 },
+      reloadPending: false  // a token change wants the loaded page again
     }
   };
 
@@ -572,7 +594,7 @@
   function pollOverview() {
     if (state.overviewInFlight) return;
     state.overviewInFlight = true;
-    fetch("/api/overview", { cache: "no-store", headers: { Accept: "application/json" } })
+    fetch("/api/overview", { cache: "no-store", headers: apiHeaders() })
       .then(function (res) {
         return res.json().catch(function () { return null; }).then(function (body) {
           if (!res.ok || !body || body.error || !Array.isArray(body.projects)) {
@@ -597,6 +619,10 @@
         renderConnection();
         renderOverview();
         renderHistory();
+        if (state.history.reloadPending) {
+          state.history.reloadPending = false;
+          if (state.selectedId != null) fetchHistory(null, 0);
+        }
         if (wasDisconnected) announce("Connection restored; overview updated.");
       })
       .catch(function (err) {
@@ -649,7 +675,7 @@
     if (cursor) params.set("cursor", cursor);
 
     fetch("/api/history?" + params.toString(), {
-      cache: "no-store", headers: { Accept: "application/json" }
+      cache: "no-store", headers: apiHeaders()
     })
       .then(function (res) {
         return res.json().catch(function () { return null; }).then(function (body) {
@@ -682,6 +708,21 @@
       });
   }
 
+  // A pasted #t= fragment (a new server run's token) must take effect
+  // without reloading the page: re-read it and retry the overview, then
+  // reload any history the user already had on screen.
+  function refreshForTokenChange() {
+    var previous = apiToken;
+    bootstrapToken();
+    if (apiToken === previous) return;  // unrelated hash change (#main, ...)
+    var reloadHistory = state.history.loaded || state.history.status === "error";
+    resetHistory();
+    renderHistory();
+    if (reloadHistory) state.history.reloadPending = true;
+    announce("Access token updated from the URL; refreshing.");
+    pollOverview();
+  }
+
   // ------------------------------------------------------------------
   // Events and init
   // ------------------------------------------------------------------
@@ -696,6 +737,7 @@
   }
 
   function init() {
+    bootstrapToken();
     dom.connBadge = document.getElementById("conn-badge");
     dom.connDetail = document.getElementById("conn-detail");
     dom.projectSelect = document.getElementById("project-select");
@@ -770,6 +812,7 @@
     document.addEventListener("visibilitychange", function () {
       if (!document.hidden) pollOverview();
     });
+    window.addEventListener("hashchange", refreshForTokenChange);
 
     renderTabs();
     renderConnection();

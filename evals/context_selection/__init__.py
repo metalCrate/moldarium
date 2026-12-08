@@ -1,0 +1,1 @@
+"""Deterministic context-selection eval fixtures (TASK-031)."""

@@ -9,8 +9,11 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
+
+import agent_sync
 
 UNICODE_SUMMARY = "Ünïcödé 测试 🚀 — café"
 
@@ -281,6 +284,19 @@ class TestPublishSyncChanges:
         assert "event_id" in err_text(proc)
         # Non-integer: usage error from argparse.
         assert cli("acknowledge", "abc", "--session", "s1").returncode == 2
+
+
+class TestVersion:
+    def test_version_prints_version_and_package_path(self, cli):
+        proc = cli("--version")
+        assert proc.returncode == 0, err_text(proc)
+        text = proc.stdout.decode("utf-8")
+        assert f"agent-sync {agent_sync.__version__}" in text
+        package = Path(agent_sync.__file__).resolve().parent
+        assert f"package: {package}" in text
+        # The final line is where the import came from, so a stale
+        # site-packages copy that shadows the checkout is visible.
+        assert text.strip().splitlines()[-1].startswith("package: ")
 
 
 class TestUsageAndErrors:

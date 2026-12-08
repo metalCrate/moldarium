@@ -856,6 +856,17 @@ class AgentSync:
             "SELECT COUNT(*) FROM edits WHERE session_id = ?", (session_id,)
         ).fetchone()[0]
 
+    def recent_edit_paths(self, session_id: str, *, limit: int = 20) -> list[str]:
+        """Display paths of the session's unpublished tracked edits, newest
+        first, at most *limit* (read-only scope input for the snapshot,
+        TASK-030 P2.2). Pure SELECT; safe on an open_readonly instance."""
+        rows = self._conn.execute(
+            "SELECT display_path FROM edits WHERE session_id = ? "
+            "ORDER BY updated_at DESC, path LIMIT ?",
+            (session_id, limit),
+        ).fetchall()
+        return [r[0] for r in rows]
+
     def track_edit(
         self,
         session_id: str,

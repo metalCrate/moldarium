@@ -1,0 +1,1 @@
+"""Deterministic delegation-outcome eval fixtures (TASK-031)."""

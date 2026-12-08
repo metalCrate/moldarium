@@ -22,9 +22,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .core import AgentSync
-from .errors import DelegationError, ValidationError
+from .db import SCHEMA_VERSION
+from .errors import DatabaseError, DelegationError, ValidationError
 from .locks import try_lock
-from .models import Event
+from .models import Event, is_int
 from .paths import database_path
 
 ID_ENV = "AGENT_SYNC_DELEGATION"
@@ -187,6 +188,11 @@ def finish(
     return sync.publish_event(event, session_id=session_id).event
 
 
+def _is_report(event: Event, reference: str) -> bool:
+    """The D25 report rule, shared by ``wait`` and the read-only lookup."""
+    return event.type == "task_completed" and reference in event.references
+
+
 def wait(
     sync: AgentSync, delegation: str, *, since: int = 0, timeout: float, poll: float = 2
 ) -> tuple[str, Event | None]:
@@ -200,7 +206,7 @@ def wait(
         # session ended is never missed.
         ended = _has_ended(path)
         for event in sync.get_events(since=since):
-            if event.type == "task_completed" and reference in event.references:
+            if _is_report(event, reference):
                 return "finished", event
             since = event.event_id
         elapsed = time.monotonic() - begin
@@ -212,3 +218,51 @@ def wait(
         if elapsed >= timeout:
             return "timeout", None
         time.sleep(poll)
+
+
+def report_event(
+    sync: AgentSync, delegation: str, *, since: int = 0
+) -> Event | None:
+    """The newest ``task_completed`` report above *since*, or None.
+
+    One targeted, result-bounded query (``AgentSync.events_referencing`` with
+    the event type and ``limit=1``) instead of walking every event page, so a
+    delegation that never reported does not load the whole history. The same
+    reference rule as ``wait`` (D25), as a pure read: safe on an instance
+    opened with ``open_readonly``. A report is a claim, not proof; it says
+    nothing about whether claude has exited.
+    """
+    if not is_int(since) or since < 0:
+        raise ValidationError("since", "must be a non-negative integer")
+    reference = f"delegation:{check_id(delegation)}"
+    for event in sync.events_referencing(
+        reference, event_type="task_completed", limit=1
+    ):
+        # events_referencing matches the reference as a whole JSON array
+        # element; _is_report re-applies the shared wait rule to the row.
+        if event.event_id > since and _is_report(event, reference):
+            return event
+    return None
+
+
+def find_report(root: Path, delegation: str) -> Event | None:
+    """Read-only report lookup for a delegation (TASK-016).
+
+    Opens the project database strictly read-only (never creates, migrates
+    or writes), refuses a schema that does not match the code (D3), and
+    reuses the ``wait`` reference rule. *root* is resolved like every other
+    caller: ``database_path`` asks git for the main worktree, so a linked git
+    worktree reads the shared database of the main worktree (D2), while
+    ``AGENT_SYNC_DB`` still overrides the location and a root outside git
+    uses its own ``.agent-sync/runtime/state.db``. Any failure raises; the
+    caller keeps the console open and preserves the original exit code or
+    exception.
+    """
+    with AgentSync.open_readonly(root) as sync:
+        version = sync.schema_version()
+        if version != SCHEMA_VERSION:
+            raise DatabaseError(
+                f"database schema version {version} does not match the "
+                f"supported version {SCHEMA_VERSION}; report not checked"
+            )
+        return report_event(sync, delegation)

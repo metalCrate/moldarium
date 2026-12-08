@@ -18,18 +18,29 @@ Routes (fixed; no filesystem lookup from browser input):
 - ``GET /api/history?project=&kind=tasks|sessions|events&q=&cursor=&limit=``
                          -> ``{"items": [...], "next_cursor": ...}``
 
-API errors are ``{"error": "message"}`` with 400 (malformed input), 403
-(Host/Origin), 404 (unknown route/project/asset), 405 (non-GET), 503
-(unavailable database) or 500. The cursor is opaque: base64url of a small
-JSON keyset payload bound to its history kind.
+API errors are ``{"error": "message"}`` with 400 (malformed input), 401
+(missing/invalid hub token), 403 (Host/Origin), 404 (unknown
+route/project/asset), 405 (non-GET), 503 (unavailable database) or 500.
+The cursor is opaque: base64url of a small JSON keyset payload bound to
+its history kind; event cursors are bounded to the SQLite INTEGER range.
+
+TASK-011D: loopback alone grants no API access. Every server run generates
+a fresh secret, printed in the launch URL's fragment (``#t=...``). The
+bundled page reads it from the fragment and sends it as the
+``X-AgentSync-Token`` header on ``/api/*`` requests; the token never
+appears in HTTP request URLs, server logs or API responses. Static assets
+stay open so the page can bootstrap. Host/Origin checks are unchanged.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import hmac
 import json
+import secrets
 import sqlite3
+import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
@@ -40,6 +51,10 @@ from .core import PAGE_LIMIT_MAX
 from .errors import AgentSyncError, DatabaseError, ValidationError
 
 HOST_ALLOWLIST = ("127.0.0.1", "localhost")
+TOKEN_HEADER = "X-AgentSync-Token"
+# Largest integer SQLite can bind (SQLITE_MAX_INTEGER); a wider cursor
+# would raise OverflowError inside sqlite3 instead of a clean 400.
+SQLITE_INT_MAX = 2**63 - 1
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; "
     "connect-src 'self'; base-uri 'none'; form-action 'none'; "
@@ -105,7 +120,11 @@ def _decode_cursor(kind: str, token: str):
         ):
             raise ValidationError("cursor", "malformed session cursor")
         return tuple(before)
-    if not isinstance(before, int) or isinstance(before, bool) or before < 0:
+    if (
+        not isinstance(before, int)
+        or isinstance(before, bool)
+        or not 0 <= before <= SQLITE_INT_MAX
+    ):
         raise ValidationError("cursor", "malformed event cursor")
     return before
 
@@ -171,6 +190,16 @@ class _HubHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _token_ok(self) -> bool:
+        """Fresh per-server secret (TASK-011D): loopback alone grants no
+        API access. The browser bootstraps it from the launch URL fragment
+        and sends it as a header — never in a request URL, log or response.
+        Compared in constant time; the token is never echoed back."""
+        supplied = self.headers.get(TOKEN_HEADER) or ""
+        return supplied.isascii() and hmac.compare_digest(
+            supplied, self.server.token
+        )
+
     def _query_params(self, query: str) -> dict:
         try:
             parsed = parse_qs(
@@ -198,6 +227,13 @@ class _HubHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "malformed request URI")
             return
         path = parts.path  # never unquoted: no filesystem lookup from input
+        if path.startswith("/api/") and not self._token_ok():
+            self._send_error_json(
+                401,
+                "missing or invalid hub token; open the full URL printed "
+                "by 'agent-sync hub --serve' (it carries the token)",
+            )
+            return
         if path in ASSETS:
             self._serve_asset(path)
         elif path == "/api/overview":
@@ -227,9 +263,7 @@ class _HubHandler(BaseHTTPRequestHandler):
 
     def _api_overview(self) -> None:
         try:
-            document = hub.web_overview(
-                self.server.roots, cache=self.server.cache
-            )
+            document = self.server.overview()
         except (AgentSyncError, sqlite3.Error, OSError, ValueError) as exc:
             self._send_error_json(500, str(exc))
             return
@@ -262,7 +296,9 @@ class _HubHandler(BaseHTTPRequestHandler):
             project = next(
                 (
                     p
-                    for p in hub.project_index(self.server.roots)
+                    for p in hub.project_index(
+                        self.server.roots, cache=self.server.cache
+                    )
                     if p["id"] == project_id
                 ),
                 None,
@@ -287,7 +323,9 @@ class _HubHandler(BaseHTTPRequestHandler):
             self._send_error_json(503, str(exc))
         except AgentSyncError as exc:
             self._send_error_json(500, str(exc))
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError, OverflowError):
+            # OverflowError is defense in depth: _decode_cursor already
+            # bounds event cursors to the SQLite INTEGER range.
             self._send_error_json(400, "malformed request")
 
     # -- everything else is refused ------------------------------------------
@@ -326,16 +364,38 @@ class HubServer(ThreadingHTTPServer):
     """127.0.0.1 only. ``allow_reuse_address`` stays False so a fixed --port
     that is taken fails loudly instead of sharing/hijacking the bind
     (SO_REUSEADDR semantics differ on Windows). Each request opens its own
-    read-only connection; the shared row cache holds immutable Event objects
-    keyed by normcased database path + revision."""
+    read-only connection; the shared cache holds immutable Event objects
+    keyed by normcased database path + revision, the resolved project
+    groups (refreshed when roots or AGENT_SYNC_DB change) and final
+    delegation lock states (TASK-011D)."""
 
     daemon_threads = True
     allow_reuse_address = False
 
     def __init__(self, roots, port: int = 0) -> None:
         self.roots = list(roots)
-        self.cache: dict = {}
+        self.cache: dict | None = {}
+        self._overview_lock = threading.Lock()
+        # Fresh per-server secret (TASK-011D): never reused across runs,
+        # never sent in a request URL, never logged, never in a response.
+        self.token = secrets.token_urlsafe(32)
         super().__init__(("127.0.0.1", port), _HubHandler)
+
+    def overview(self) -> dict:
+        with self._overview_lock:
+            return hub.web_overview(self.roots, cache=self.cache)
+
+    def server_close(self) -> None:
+        super().server_close()
+        with self._overview_lock:
+            cache, self.cache = self.cache, None
+            # A concurrent /api/history may add its cached root resolution
+            # to this dict without _overview_lock, so iterate a snapshot:
+            # a live dict view could raise "dictionary changed size during
+            # iteration" as the server shuts down.
+            for entry in list((cache or {}).values()):
+                if isinstance(entry, hub._WebLockDiscovery):
+                    entry.close()
 
 
 def serve(roots, *, port: int = 0, open_browser: bool = True) -> int:
@@ -347,8 +407,15 @@ def serve(roots, *, port: int = 0, open_browser: bool = True) -> int:
         server = HubServer(roots, port)
     except OSError as exc:
         raise AgentSyncError(f"cannot bind 127.0.0.1:{port}: {exc}") from exc
-    url = f"http://127.0.0.1:{server.server_port}/"
+    # The token rides in the URL fragment: fragments are never sent to the
+    # server (not in request URLs, logs or Referer); the bundled page reads
+    # it and attaches it as the X-AgentSync-Token header on /api/* calls.
+    url = f"http://127.0.0.1:{server.server_port}/#t={server.token}"
     print(f"AgentSync web hub (read-only): {url}", flush=True)
+    print(
+        "The #t= fragment is this run's access token; keep the URL private.",
+        flush=True,
+    )
     print("Ctrl+C stops the server.", flush=True)
     if open_browser:
         try:

@@ -1,10 +1,22 @@
 """Built-in delegation and the delegate skill (TASK-006, architecture D24).
 
-Starts an interactive Claude Code session against another provider. Provider
-definitions come from the package and from ``~/.agent-sync/providers.json``,
-never from the project. Keys are read from the environment (on Windows also
-from the user's registry environment) and never appear in files, arguments,
-output or logs. Delegated sessions cannot delegate.
+Starts a Claude Code session against another provider. Provider definitions
+come from the package and from ``~/.agent-sync/providers.json``, never from the
+project. Keys are read from the environment (on Windows also from the user's
+registry environment) and never appear in files, arguments, output or logs.
+Delegated sessions cannot delegate.
+
+By default, delegation runs Claude Code in unattended print mode, with every
+permission prompt denied and only the existing user-approved rules plus the
+narrow finish pre-approval and (TASK-029) Write/Edit of exactly the task's
+declared handoff file. It requires the exact project root to be trusted in the
+Claude profile that will run, because print mode skips the trust dialog;
+otherwise it fails closed. Pass ``--interactive`` (or ``AGENT_SYNC_INTERACTIVE=1``
+/ ``AGENT_SYNC_UNATTENDED=0``) to opt out to an interactive session.
+
+Launch also emits non-blocking warnings for the canonical task schema
+(``Docs/Tasks/TEMPLATE.md``): a missing ``Expected handoff:`` declaration,
+scope or acceptance section (TASK-029 P1.1).
 """
 
 from __future__ import annotations
@@ -46,17 +58,40 @@ _MAIN_PROFILE = ".claude"
 # Marks the new-console child (stripped from claude's env by AGENT_SYNC_*).
 WINDOW_ENV = "AGENT_SYNC_DELEGATE_WINDOW"
 DISABLE_WEB_SEARCH_ENV = "AGENT_SYNC_DISABLE_WEB_SEARCH"
+# A spawned Windows console skips its final pause on a clean, reported exit
+# unless the user disables auto-close.
+# Inherited by the window child through launch(); never passed to claude.
+CLOSE_ENV = "AGENT_SYNC_CLOSE_ON_FINISH"
+# Unattended print mode is the default; --interactive or AGENT_SYNC_INTERACTIVE=1
+# (or AGENT_SYNC_UNATTENDED=0) opts out to an interactive session.
+# Like CLOSE_ENV these are stripped from claude's own env by build_claude_env.
+UNATTENDED_ENV = "AGENT_SYNC_UNATTENDED"
+INTERACTIVE_ENV = "AGENT_SYNC_INTERACTIVE"
 
+# Five shared clauses; build_prompt adds exactly one mode-aware scope clause
+# (TASK-029 P1.2), keeping the template single-line and at six clauses.
 PROMPT_TEMPLATE = (
     "You are an external development agent. "
-    "Read the task specification at: {task}. "
-    "Read the relevant project instructions and documentation. "
-    "Complete only the specified assignment. "
-    "Do not delegate recursively to another external agent. "
-    "Do not modify unrelated systems. "
+    "Read the task specification at: {task} and the project files it names. "
+    "Complete only the specified assignment; do not delegate recursively to "
+    "another external agent and do not modify unrelated systems. "
     "Record actual results, changed files, tests, limitations and unresolved "
     "issues in the handoff file specified by the task. "
-    "Ask before exceeding the approved scope."
+    "Before finishing, check each acceptance criterion and run the required "
+    "tests; report actual pass/fail or why not. "
+)
+INTERACTIVE_SCOPE_CLAUSE = "Ask before exceeding the approved scope."
+# Unattended: nobody can answer a question, so a denial or a scope limit ends
+# the work with a report instead of a wait (P1.2).
+UNATTENDED_SCOPE_CLAUSE = (
+    "No user is available: if a permission is denied or you would exceed the "
+    "approved scope, stop and report what is blocked via agent-sync finish; "
+    "do not wait for approval."
+)
+# Without a delegation there is no finish pre-approval and no report to make.
+UNATTENDED_SCOPE_CLAUSE_NO_FINISH = (
+    "No user is available: if a permission is denied or you would exceed the "
+    "approved scope, stop; do not wait for approval."
 )
 FINISH_PROMPT = (
     " As your very last step, also if you could not complete the task, run the "
@@ -65,6 +100,34 @@ FINISH_PROMPT = (
 )
 # Reporting must not wait for a permission prompt that nobody is watching.
 FINISH_TOOLS = "Bash(agent-sync finish *),PowerShell(agent-sync finish *)"
+
+
+def handoff_prompt(handoff_rel: str) -> str:
+    """Names the declared handoff and that finish links it (P1.2)."""
+    return (
+        f" The task's handoff file is {handoff_rel}; write your report there "
+        "and agent-sync finish links it automatically."
+    )
+
+
+def build_prompt(
+    task_rel: str, *, unattended: bool = False,
+    delegation: str | None = None, handoff_rel: str | None = None,
+) -> str:
+    """The single-line delegation prompt: the shared template, one mode-aware
+    scope clause, then the finish instruction when the session is tracked."""
+    prompt = PROMPT_TEMPLATE.format(task=task_rel)
+    if not unattended:
+        prompt += INTERACTIVE_SCOPE_CLAUSE
+    elif delegation:
+        prompt += UNATTENDED_SCOPE_CLAUSE
+    else:
+        prompt += UNATTENDED_SCOPE_CLAUSE_NO_FINISH
+    if delegation:
+        prompt += FINISH_PROMPT
+        if handoff_rel:
+            prompt += handoff_prompt(handoff_rel)
+    return prompt
 
 
 def _data_text(name: str) -> str:
@@ -78,6 +141,22 @@ def _data_text(name: str) -> str:
 
 def _home() -> Path:
     return Path(os.path.expanduser("~"))
+
+
+def unattended_requested(flag: bool = False, *, interactive: bool = False) -> bool:
+    """Return True when delegation should run in unattended print mode.
+
+    Unattended is the default (D24). ``--interactive`` (``interactive=True``),
+    ``AGENT_SYNC_INTERACTIVE=1``, or ``AGENT_SYNC_UNATTENDED=0`` opts out to an
+    interactive session. ``--unattended`` (``flag=True``) remains accepted.
+    """
+    if interactive:
+        return False
+    if flag:
+        return True
+    if os.environ.get(INTERACTIVE_ENV) == "1" or os.environ.get(UNATTENDED_ENV) == "0":
+        return False
+    return True
 
 
 def _norm(path: Path | str) -> str:
@@ -338,15 +417,15 @@ def is_cmd_launcher(claude: Path) -> bool:
     return _IS_WINDOWS and claude.suffix.lower() in (".cmd", ".bat")
 
 
-def check_cmd_task_path(claude: Path, *texts: str) -> None:
+def check_cmd_task_path(claude: Path, *texts: str, kind: str = "task") -> None:
     if not is_cmd_launcher(claude):
         return
     for text in texts:
         bad = sorted({ch for ch in text if ch in CMD_UNSAFE})
         if bad:
             raise DelegationError(
-                f"task path contains {''.join(bad)!r}, unsafe for the "
-                f".cmd launcher {claude}; rename the task file"
+                f"{kind} path contains {''.join(bad)!r}, unsafe for the "
+                f".cmd launcher {claude}; rename the {kind} file"
             )
 
 
@@ -363,6 +442,97 @@ def resolve_task(task_arg: str, project: Path, cwd: Path) -> tuple[Path, str]:
     if not task.is_file():
         raise DelegationError(f"task file does not exist: {task_arg}")
     return task, task.relative_to(proj).as_posix()
+
+
+# gitignore metacharacters and --allowedTools list/specifier delimiters
+# (comma, parentheses) could widen or inject a scoped Edit/Write rule beyond
+# the exact declared file; such a declaration is never pre-approved (P0.4, H1).
+_HANDOFF_UNSAFE = '*?[]!#\\,()'
+# The canonical task schema (Docs/Tasks/TEMPLATE.md) checked at launch (P1.1).
+_SCHEMA_HEADINGS = (
+    ("Allowed modifications", "the approved scope"),
+    ("Acceptance criteria", "the definition of done"),
+)
+
+
+def task_handoff_scope(project: Path, task_rel: str) -> tuple[str | None, str | None]:
+    """The task's ``Expected handoff:`` declaration, validated for the scoped
+    unattended write pre-approval (TASK-029 P0.4).
+
+    Returns ``(relative, problem)``: ``(None, None)`` when the task declares
+    no handoff, ``(None, reason)`` when the declaration cannot be pre-approved
+    safely, and ``(project-relative '/' path, None)`` otherwise. The file need
+    not exist yet; symlinks are resolved, so one pointing outside the project
+    is rejected. The canonical parser is completion's (fence-aware, BOM-safe);
+    an unreadable task is a problem, never a launch failure.
+    """
+    try:
+        declared = completion._declared_handoff(project, task_rel)
+    except (ValidationError, OSError) as exc:
+        return None, f"cannot read the task declaration: {exc}"
+    if declared is None:
+        return None, None
+    path = Path(declared).expanduser()
+    if not path.is_absolute():
+        path = project / path
+    try:
+        resolved = path.resolve()
+        relative = resolved.relative_to(project.resolve()).as_posix()
+    except (ValueError, OSError, RuntimeError):
+        return None, f"outside the project: {declared!r}"
+    if resolved.is_dir():
+        return None, f"not a file path: {declared!r}"
+    if (
+        any(ch in relative for ch in _HANDOFF_UNSAFE)
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in relative)
+        or relative != relative.rstrip()
+    ):
+        return None, f"not safe as an exact path rule: {declared!r}"
+    return relative, None
+
+
+def task_schema_warnings(project: Path, task_rel: str) -> list[str]:
+    """Non-blocking launch warnings for the canonical task schema (P1.1):
+    a missing handoff declaration, scope or acceptance section, or a
+    declaration that cannot be pre-approved. Never raises and never blocks."""
+    warnings: list[str] = []
+    handoff_rel, problem = task_handoff_scope(project, task_rel)
+    if problem:
+        warnings.append(
+            f"Warning: {task_rel} declares a handoff that is not a safe "
+            f"project-relative file path ({problem}); it is not pre-approved."
+        )
+    elif handoff_rel is None:
+        warnings.append(
+            f"Warning: {task_rel} has no top-level 'Expected handoff:' "
+            "declaration; see Docs/Tasks/TEMPLATE.md."
+        )
+    try:
+        text = (project / task_rel).read_bytes().decode("utf-8-sig")  # D12
+    except (OSError, UnicodeDecodeError) as exc:
+        warnings.append(f"Warning: task schema not checked: {exc}")
+        return warnings
+    headings: list[str] = []
+    fence = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if fence:
+            if stripped.startswith(fence):
+                fence = ""
+            continue
+        if stripped.startswith(("```", "~~~")):
+            fence = stripped[:3]
+            continue
+        match = re.match(r"#{1,6}\s+(.+?)\s*$", line)
+        if match:
+            headings.append(match.group(1).lower())
+    for heading, meaning in _SCHEMA_HEADINGS:
+        if not any(h.startswith(heading.lower()) for h in headings):
+            warnings.append(
+                f"Warning: {task_rel} has no '## {heading}' section "
+                f"({meaning}); see Docs/Tasks/TEMPLATE.md."
+            )
+    return warnings
 
 
 def resolve_project(arg: str | None) -> Path:
@@ -384,7 +554,7 @@ TRUST_KEY = "hasTrustDialogAccepted"
 
 
 def _find_project_key(projects: dict, folder: str) -> str | None:
-    """The stored key for a folder, ignoring case and slash direction."""
+    """The stored key for a folder, with platform-native path comparison."""
     wanted = os.path.normcase(folder)
     return next((k for k in projects if os.path.normcase(k) == wanted), None)
 
@@ -428,16 +598,53 @@ def copy_folder_trust(folder: Path, profile_dir: Path) -> str | None:
         return f"Folder trust was not copied: {exc}"
 
 
+def _profile_config_path(provider: dict) -> Path:
+    """The .claude.json of the profile claude will use: the provider profile,
+    or the main profile for a native provider (the user's own Claude login)."""
+    if provider.get("native"):
+        return _home() / ".claude.json"
+    return Path(provider["profile"]).expanduser() / ".claude.json"
+
+
+def require_folder_trust(project: Path, provider: dict) -> None:
+    """The exact project root must be trusted in the profile claude will use
+    (TASK-020). Print mode skips Claude's trust dialog, so an unverified folder
+    must never start: every failure to read or verify trust raises. A parent's
+    trust does not cover a child, and only a literal ``true`` counts."""
+    config_path = _profile_config_path(provider)
+    folder = str(Path(project).resolve())
+    try:
+        with open(config_path, encoding="utf-8-sig") as handle:  # D12
+            config = json.load(handle)
+    except (OSError, ValueError) as exc:  # UnicodeDecodeError is a ValueError
+        raise DelegationError(
+            f"unattended delegation: cannot read folder trust from "
+            f"{config_path}: {exc}"
+        ) from exc
+    projects = config.get("projects") if isinstance(config, dict) else None
+    key = _find_project_key(projects, folder) if isinstance(projects, dict) else None
+    entry = projects.get(key) if key is not None else None
+    if not isinstance(entry, dict) or entry.get(TRUST_KEY) is not True:
+        raise DelegationError(
+            f"unattended delegation: {project} is not trusted in {config_path}; "
+            "print mode skips the trust dialog. Trust this exact folder in "
+            "an interactive Claude session using that profile first."
+        )
+
+
 def here_command(
-    task: Path, model: str, project: Path, delegation: str | None
+    task: Path, model: str, project: Path, delegation: str | None,
+    unattended: bool = True,
 ) -> list[str]:
     """The same delegate command with --here, for the new console. -P keeps
-    a planted agent_sync package in the project off sys.path."""
+    a planted agent_sync package in the project off sys.path. --unattended /
+    --interactive carries the resolved mode to the actual launcher."""
     return [
         sys.executable, "-P", "-m", "agent_sync", "delegate",
         "--task", str(task), "--model", model,
         "--project", str(project), "--here",
         *(["--delegation", delegation] if delegation else []),
+        "--unattended" if unattended else "--interactive",
     ]
 
 
@@ -509,40 +716,117 @@ def _print_trust(project: Path, provider: dict) -> None:
         print(note, flush=True)
 
 
+def may_skip_pause(
+    exit_code: int | None, has_report: bool, enabled: bool, is_window: bool
+) -> bool:
+    """Pure auto-close decision (TASK-016; TASK-013 phase 1).
+
+    Only an AgentSync-spawned Windows console whose claude exited 0 and whose
+    delegation has a real completion report may skip the final Enter pause.
+    Evaluated only after the process has exited: a finish event alone never
+    implies exit, and nothing here terminates a process. An error exit (or an
+    exception, *exit_code* None), a missing report, an explicit opt-out and a
+    manual terminal all keep the pause.
+    """
+    return bool(
+        enabled and is_window and _IS_WINDOWS and exit_code == 0 and has_report
+    )
+
+
+def _report_received(project: Path, delegation: str) -> bool:
+    """Read-only report lookup for the auto-close gate (TASK-016).
+
+    Any failure (missing, locked or mismatched database) is a one-line note
+    and False: the window keeps its pause and the original exit code or
+    exception is preserved. Never writes, migrates or scans.
+    """
+    try:
+        return completion.find_report(project, delegation) is not None
+    except Exception as exc:
+        print(f"Completion report not checked: {exc}", flush=True)
+        return False
+
+
 def run_here(
     task_rel: str, model: str, provider: dict, key: str | None,
     claude: Path, project: Path, pause: bool = False,
-    delegation: str | None = None, slot=None,
+    delegation: str | None = None, slot=None, close_on_finish: bool = True,
+    unattended: bool = False,
 ) -> int:
     """Run claude interactively in this terminal and wait for it. With *pause*
-    (the new window), wait for Enter afterwards, so that errors stay readable."""
+    (the new window), wait for Enter afterwards, so that errors stay readable.
+    With *close_on_finish* enabled, a spawned Windows console skips
+    that pause only when claude exited 0 and the delegation has a report.
+
+    With *unattended* (the explicit TASK-020 opt-in), claude runs in print
+    mode and exits on its own. Permission prompts are denied explicitly
+    (dontAsk + --permission-prompts none), never bypassed: only the user's
+    existing approved rules, the narrow finish pre-approval and (TASK-029
+    P0.4) Write/Edit of exactly the task's declared handoff file apply. The
+    exact folder trust is required before claude starts; a failure raises
+    and the pause keeps the console inspectable. The slot is still released
+    only when the process exits, and the auto-close gate is unchanged."""
     env = build_claude_env(provider, model, key)
-    prompt = PROMPT_TEMPLATE.format(task=task_rel)
+    handoff_rel, _ = task_handoff_scope(project, task_rel)
+    prompt = build_prompt(
+        task_rel, unattended=unattended, delegation=delegation,
+        handoff_rel=handoff_rel,
+    )
     search_args = web_search_args(provider)
-    args = [str(claude), "--model", model, prompt, *search_args]
+    args = [str(claude), "--model", model]
+    if unattended:
+        args += [
+            "-p", prompt, *search_args,
+            "--permission-mode", "dontAsk",
+            "--permission-prompts", "none",
+        ]
+    else:
+        args += [prompt, *search_args]
     tracked = nullcontext()
     if delegation:
-        args = [
-            str(claude), "--model", model, prompt + FINISH_PROMPT,
-            *search_args,
-            "--allowedTools", FINISH_TOOLS,  # last: it takes several values
-        ]
+        # Last: --allowedTools takes several values. Nothing else is allowed.
+        rules = FINISH_TOOLS
+        if unattended and handoff_rel:
+            # P0.4: pre-approve writing exactly the declared handoff, no
+            # wildcard and no other file. Claude Code matches file rules as
+            # Edit(path) for Edit, Write and NotebookEdit alike; a Write(path)
+            # rule is accepted but never matches current versions (kept for
+            # older ones). Both spell the same exact project-relative path.
+            rules += f",Edit({handoff_rel}),Write({handoff_rel})"
+        args += ["--allowedTools", rules]
         env[completion.ID_ENV] = delegation
         env[completion.TASK_ENV] = task_rel
         tracked = completion.running(project, delegation)
     print("External delegated agent")
     print(f"Model:   {model}")
     print(f"Project: {project}")
-    print(f"Task:    {task_rel}", flush=True)
+    print(f"Task:    {task_rel}")
+    if unattended:
+        print("Mode:    unattended (print mode; permission prompts denied)", flush=True)
+    else:
+        sys.stdout.flush()
+    code: int | None = None
     try:
         # Tracked while queued too, so that `wait` sees a closed window.
         with tracked, slot or nullcontext():
-            _print_trust(project, provider)
-            return _run_claude(args, claude, project, env)
+            if unattended:
+                # Fail closed before claude starts; the finally pause keeps
+                # the error readable in a spawned window.
+                require_folder_trust(project, provider)
+            else:
+                _print_trust(project, provider)
+            code = _run_claude(args, claude, project, env)
     finally:
         if pause:
-            print("\nPress Enter to close this window.", flush=True)
-            sys.stdin.readline()
+            # The report is checked only after claude exited, never mid-run,
+            # and only on Windows: elsewhere the terminal is the user's.
+            has_report = False
+            if close_on_finish and code == 0 and delegation and _IS_WINDOWS:
+                has_report = _report_received(project, delegation)
+            if not may_skip_pause(code, has_report, close_on_finish, pause):
+                print("\nPress Enter to close this window.", flush=True)
+                sys.stdin.readline()
+    return code
 
 
 def model_list() -> dict:
@@ -687,15 +971,18 @@ class Plan:
     task: Path
     task_rel: str
     delegation: str | None
+    unattended: bool = True
 
 
 def prepare(
     task_arg: str, model: str | None, project_arg: str | None, *,
     delegation: str | None = None, task_in_project: bool = False,
+    unattended: bool = False, interactive: bool = False,
 ) -> Plan:
     """Every check before anything starts, for the CLI and the MCP server.
     A relative task is taken from the current directory, or with
-    *task_in_project* from the project."""
+    *task_in_project* from the project. Unattended is the default;
+    *interactive* or AGENT_SYNC_INTERACTIVE=1 / AGENT_SYNC_UNATTENDED=0 opts out."""
     _refuse_nested()
     config = load_providers()
     model = model or config["default_model"]
@@ -707,7 +994,21 @@ def prepare(
     check_cmd_task_path(claude, task_arg)
     task, task_rel = resolve_task(task_arg, project, project if task_in_project else cwd)
     check_cmd_task_path(claude, str(task), task_rel)
+    # The declared handoff reaches the prompt (both modes) and the scoped
+    # write rule (unattended), so it is cmd-checked before a window opens.
+    handoff_rel, _ = task_handoff_scope(project, task_rel)
+    if handoff_rel:
+        check_cmd_task_path(claude, handoff_rel, kind="handoff")
+    # Non-blocking schema warnings (P1.1), on stderr so that --json stdout
+    # and the MCP protocol stream stay pure.
+    for warning in task_schema_warnings(project, task_rel):
+        print(warning, file=sys.stderr, flush=True)
     key = _require_key(provider)
+    unattended = unattended_requested(unattended, interactive=interactive)
+    if unattended:
+        # Check existing trust without editing either profile. The launcher
+        # repeats this check after acquiring its slot.
+        require_folder_trust(project, provider)
     # Reporting completion needs an AgentSync project.
     if (project / ".agent-sync" / "config.json").is_file():
         delegation = completion.check_id(delegation or completion.new_id())
@@ -715,19 +1016,22 @@ def prepare(
         delegation = None
     return Plan(
         config, model, provider_name, provider, key, claude, project, task,
-        task_rel, delegation,
+        task_rel, delegation, unattended,
     )
 
 
 def launch(plan: Plan) -> dict:
     """Open the delegated agent's window (Windows). Elsewhere nothing starts,
-    and the result holds the command for the user to run."""
-    cmd = here_command(plan.task, plan.model, plan.project, plan.delegation)
+    and the result holds the command for the user to run. The unattended
+    opt-in travels in the command itself, so the actual launcher re-checks it."""
+    cmd = here_command(
+        plan.task, plan.model, plan.project, plan.delegation, plan.unattended
+    )
     if not _IS_WINDOWS:
         return {
             "launched": False, "command": cmd, "model": plan.model,
             "task": plan.task_rel, "project": str(plan.project),
-            "delegation": plan.delegation,
+            "delegation": plan.delegation, "unattended": plan.unattended,
         }
     # Without explicit handles, Windows gives the child those of its own new
     # console, even if this process has pipes. Do not pass DEVNULL: isatty()
@@ -741,15 +1045,20 @@ def launch(plan: Plan) -> dict:
     return {
         "launched": True, "pid": proc.pid, "model": plan.model,
         "task": plan.task_rel, "project": str(plan.project), "verified": False,
-        "delegation": plan.delegation,
+        "delegation": plan.delegation, "unattended": plan.unattended,
     }
 
 
 def run(args) -> int:
-    """CLI entry: args has .list, .task, .model, .project, .here, .json."""
+    """CLI entry: args has .list, .task, .model, .project, .here, .json,
+    .unattended, and optional .interactive."""
     if args.list:
         return list_models(args.json)
-    plan = prepare(args.task, args.model, args.project, delegation=args.delegation)
+    plan = prepare(
+        args.task, args.model, args.project, delegation=args.delegation,
+        unattended=args.unattended,
+        interactive=getattr(args, "interactive", False),
+    )
     if args.here:
         # The new-console child is marked so that ONLY that window pauses
         # for Enter; a plain --here in a terminal (or piped, without a
@@ -759,6 +1068,8 @@ def run(args) -> int:
             plan.task_rel, plan.model, plan.provider, plan.key, plan.claude,
             plan.project, pause, plan.delegation,
             _session_slot(plan.config, plan.provider_name),
+            close_on_finish=os.environ.get(CLOSE_ENV, "1") == "1",
+            unattended=plan.unattended,
         )
     result = launch(plan)
     if args.json:
@@ -771,6 +1082,8 @@ def run(args) -> int:
     else:
         print("Run this command in a terminal to start the delegated agent:")
         print(shlex.join(result["command"]))
+    if plan.unattended:
+        print("Unattended print mode: permission prompts are denied, not bypassed.")
     print("Completion has not yet been verified.")
     _print_wait_hint(plan.delegation)
     return 0

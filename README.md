@@ -11,11 +11,24 @@ the provider you configure.
 Python 3.11+ (standard library only); Claude Code (`claude`) on PATH for hooks
 and delegation. Windows and POSIX, including paths with spaces and non-ASCII.
 
+Install from a checkout in editable mode so the `agent-sync` command always
+runs the code in `src/`:
+
 ```
-pip install .        # or: pip install -e .
-agent-sync init      # inside your project
+pip install -e .             # editable install of this checkout
+agent-sync init              # inside your project
 agent-sync hooks install     # merge into .claude/settings.local.json
 ```
+
+Without installing, run the module from the checkout with `src/` on the path:
+`PYTHONPATH=src python -m agent_sync ...` (PowerShell:
+`$env:PYTHONPATH = "src"`).
+
+`pip install .` without `-e` copies a snapshot into `site-packages`, so later
+source edits keep running the old code. `agent-sync --version` prints both the
+version and the package directory actually imported: if it points into
+`site-packages` instead of a `src/agent_sync` checkout, reinstall with
+`pip install -e .` (or uninstall the stale copy) before continuing.
 
 Hooks inject the knowledge snapshot, track edits and detect external changes;
 they never break a session (every failure exits 0 and is logged).
@@ -63,17 +76,42 @@ agent-sync skill install     # .claude/skills/agent-sync-delegate/SKILL.md
 ```
 
 `delegate` checks model, task file, key and `claude` before opening anything.
-On Windows it opens a new console with an interactive Claude Code session
-against the provider and returns at once; the window stays open until Enter
-after Claude exits. Elsewhere it prints the `--here` command to run.
-`--project DIR` selects the project (default: the AgentSync root, else cwd);
-the task must be a file inside it. Launching is not completion: review the
-handoff and the diff. Delegated sessions cannot delegate again.
+On Windows it opens a new console running Claude Code against the provider in
+unattended print mode by default (exiting and closing cleanly when finished and
+reported) and returns at once; elsewhere it prints the `--here` command to run.
+Pass `--interactive` (or set `AGENT_SYNC_INTERACTIVE=1` / `AGENT_SYNC_UNATTENDED=0`)
+to open an interactive session instead (the window then stays open until Enter
+after Claude exits). `--project DIR` selects the project (default: the AgentSync
+root, else cwd); the task must be a file inside it. Launching is not completion:
+review the handoff and the diff. Delegated sessions cannot delegate again.
 
 `agent-sync wait ID` blocks until the delegated agent reports with
 `agent-sync finish` or its session ends. Run as a background command in Claude
 Code, it wakes the delegating session. `finish` is the only command that a
 delegated session may run without a permission prompt.
+
+### Unattended delegation (default) and interactive opt-out
+
+By default, `agent-sync delegate` — and the MCP server — runs the delegated
+Claude Code in noninteractive print mode (`--unattended`). It finishes the task
+and exits on its own, so a clean, reported run closes its console and frees the
+provider slot without anyone pressing Enter. Pass `--interactive` (or
+`AGENT_SYNC_INTERACTIVE=1` / `AGENT_SYNC_UNATTENDED=0`) to opt out to an
+interactive, human-supervised session.
+
+Claude Code applies its existing permission rules and the narrow
+`agent-sync finish` approval. It denies any action that would otherwise
+prompt (`--permission-mode dontAsk` and `--permission-prompts none`).
+
+Print mode skips Claude's workspace trust dialog, so the exact project root
+must already be trusted in the Claude profile that will run. If that trust
+cannot be read or verified, open an interactive session with that provider
+and trust the folder there first. Unattended validation reads the trust file.
+
+Everything else is unchanged: a nonzero exit or a missing report keeps the
+console open for inspection, the provider slot is released only when the
+process exits, and a report is still a claim, not proof. On POSIX the printed
+command carries `--unattended`; you run it in a terminal by hand as usual.
 
 ### Completion evidence and review
 
@@ -131,6 +169,11 @@ Copy the printed `[mcp_servers.agent-sync]` table into your
 redirecting it with PowerShell 5.1, which changes the file encoding.) It names
 the Python that printed it, so AgentSync must be installed there.
 
+For long delegations, `agent-sync mcp --config --long-wait` prints a matched
+configuration with a 59-minute server wait and a 60-minute Codex tool timeout.
+Copy the entire table and restart Codex. The standard configuration uses a
+270-second server wait and a 300-second tool timeout.
+
 Tools: `list_models`, `delegate` (project, task, model) and `wait` (project,
 delegation). They apply the same checks as the command line. `delegate` is
 marked as destructive and open-world so that Codex asks you first; whether it
@@ -138,9 +181,25 @@ asks depends on your Codex approval settings.
 
 Codex passes only a few environment variables to MCP servers. `env_vars` in the
 table forwards, by name, each provider's key variable and
-`CLAUDE_CODE_GIT_BASH_PATH` and `AGENT_SYNC_DELEGATED` (keeps delegated sessions
-from delegating through Codex); print it again after adding a provider. The
-delegated window gets only the environment that the server has.
+`CLAUDE_CODE_GIT_BASH_PATH`, `AGENT_SYNC_DELEGATED` (keeps delegated sessions
+from delegating through Codex), `AGENT_SYNC_CLOSE_ON_FINISH`, and
+`AGENT_SYNC_UNATTENDED`. Regenerate the table after adding a provider or
+changing these settings. The delegated window inherits the server's
+environment.
+
+To make MCP delegations unattended, set `AGENT_SYNC_UNATTENDED=1` in your user
+environment before starting Codex and regenerate the table so the variable is
+forwarded. The `delegate` tool has no unattended argument: the opt-in is
+yours, not the calling model's. The same trust and deny-on-prompt rules as
+`--unattended` apply.
+
+On Windows, AgentSync-owned delegation consoles close automatically after a
+clean Claude exit and a matching completion report. Failed or unreported runs
+keep the console open for inspection. Set `AGENT_SYNC_CLOSE_ON_FINISH=0`
+before starting AgentSync or Codex to keep the final Enter prompt. With the
+unattended opt-in, Claude exits on its own after the task, so a clean reported
+run closes without input; an interactive session still waits for you to exit
+Claude.
 
 Limits:
 
@@ -195,6 +254,23 @@ to search task reports, sessions, and activity, then select a row for
 details. The browser refreshes the overview while you work. AgentSync
 binds to `127.0.0.1` and prints the address. It opens the browser by default,
 and Ctrl+C stops the server. The web hub reads local data only.
+
+The printed URL carries a fresh access token in its fragment (`#t=…`),
+generated anew for every server run. Loopback alone does not grant access:
+the JSON APIs require the token, which the page reads from the fragment and
+sends as a header — it never appears in request URLs, server logs or API
+responses. With `--no-open`, copy the full printed URL (fragment included)
+into the browser; keep it private. The fragment stays in the address bar so
+a page refresh keeps working. Static assets are served without the token;
+the data APIs are not.
+
+Refresh cost is bounded: the server resolves project database locations
+once (re-resolving only if the root set or `AGENT_SYNC_DB` changes — restart
+it if a project's git worktree layout changes while it runs), and each
+overview refresh probes at most 64 delegation locks and visits at most 128
+directory entries per project. Recent reports and observed live locks get
+priority. The hub discovers unreported delegations over successive refreshes,
+so large lock directories can delay when a new unreported delegation appears.
 
 `agent-sync hub` is a read-only overview of sessions, task-completion reports
 and recent activity — for the project around the current directory, for

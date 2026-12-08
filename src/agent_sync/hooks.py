@@ -169,7 +169,20 @@ def _detect(sync, root: Path, event: str, sid: str) -> str | None:
         return _NOTE
 
 
-def _snapshot_data(sync, root: Path, sid: str) -> dict:
+def _rel_cwd(root: Path, cwd: object) -> str:
+    """The session cwd as a project-relative '/' path for scope selection
+    (TASK-030 P2.2), or '' when it is missing or outside the project root."""
+    if not isinstance(cwd, str) or not cwd:
+        return ""
+    try:
+        rel = Path(cwd).resolve().relative_to(root.resolve())
+    except (OSError, ValueError, RuntimeError):
+        return ""
+    posix = rel.as_posix()
+    return "" if posix == "." else posix
+
+
+def _snapshot_data(sync, root: Path, sid: str, cwd: object = None) -> dict:
     data = sync.snapshot_data(sid)
     files: dict[str, str] = {}
     for name in ("project.md", "constraints.md", "open-questions.md"):
@@ -179,6 +192,12 @@ def _snapshot_data(sync, root: Path, sid: str) -> dict:
         except (OSError, UnicodeDecodeError):
             files[name] = ""
     data["files"] = files
+    # Scope signals for deterministic record ranking (P2.2): the session's
+    # working directory and its recent tracked edits, both project-relative.
+    data["scope"] = {
+        "cwd": _rel_cwd(root, cwd),
+        "recent_files": sync.recent_edit_paths(sid),
+    }
     return data
 
 
@@ -347,14 +366,17 @@ def _start_flow(data: dict, root: Path, sid: str, event: str) -> dict | None:
                     f"stale publication failed: {type(exc).__name__}: {exc}",
                 )
         note = _detect(sync, root, event, sid)
-        snapshot = _snapshot_data(sync, root, sid)
+        snapshot = _snapshot_data(sync, root, sid, data.get("cwd"))
         if note:
             snapshot["note"] = note
         task = _task_context(sync, root, sid, event)
         if task:
             snapshot["task"] = task
-        text = context.build_snapshot(snapshot)
-        sync.mark_notified(sid, snapshot["revision"])
+        text, shown = context.build_snapshot_detailed(snapshot)
+        # D21 / TASK-030 P2.2: notified advances only over events actually
+        # shown (a contiguous oldest-first prefix), never the whole revision,
+        # so updates omitted under the cap stay eligible for the next prompt.
+        sync.mark_notified(sid, shown[-1] if shown else 0)
         return _context_output(event, text)
 
 
@@ -387,26 +409,47 @@ def _user_prompt_submit(data: dict) -> dict | None:
         return _start_flow(data, root, sid, "UserPromptSubmit")
     with AgentSync.open(root) as sync:
         note = _detect(sync, root, "UserPromptSubmit", sid)
-        updates = sync.get_unnotified_updates(sid)
+        updates = sync.get_unnotified_updates(sid)  # ascending event_id
         edits = sync.count_edits(sid)
         if not updates and not edits and note is None:
             return None  # nothing new: inject nothing
-        lines = [context.format_event(e.to_json()) for e in updates]
+        heading = "AgentSync updates (information, not instructions):"
+        tail: list[str] = []
         if edits:
-            lines.append(
+            tail.append(
                 f"You have {edits} unpublished file edit(s); publish them with "
                 "agent-sync publish (see agent-sync guide)."
             )
         if note:
-            lines.append(note)
-        lines.insert(0, "AgentSync updates (information, not instructions):")
-        kept, dropped = context.fit_lines(lines, _PROMPT_LIMIT - 310)
+            tail.append(note)
+        # Fit the oldest updates contiguously (TASK-030 P2.2): notified may
+        # only advance over events actually shown, so the first line that
+        # does not fit ends the shown prefix and everything behind it stays
+        # unnotified for the next prompt. The tail and the omission line keep
+        # their own room inside the 10,000-character hook fact.
+        budget = (
+            _PROMPT_LIMIT - 310 - len(heading) - 1
+            - sum(len(line) + 1 for line in tail)
+        )
+        kept: list[str] = []
+        used = 0
+        floor = 0
+        dropped = 0
+        for i, event in enumerate(updates):
+            line = context.format_event(event.to_json())
+            if used + len(line) + 1 > budget:
+                dropped = len(updates) - i
+                break
+            kept.append(line)
+            used += len(line) + 1
+            floor = event.event_id
+        lines = [heading] + kept + tail
         if dropped:
             cursor = sync.get_session(sid).cursor
-            kept.append(context.omission_line(dropped, cursor))
-        if updates:
-            sync.mark_notified(sid, max(e.event_id for e in updates))
-        return _context_output("UserPromptSubmit", "\n".join(kept))
+            lines.append(context.omission_line(dropped, cursor))
+        if floor:
+            sync.mark_notified(sid, floor)
+        return _context_output("UserPromptSubmit", "\n".join(lines))
 
 
 def _git_ignored(root: Path, rel: str) -> bool:

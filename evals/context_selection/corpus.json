@@ -1,0 +1,342 @@
+{
+  "schema_version": 1,
+  "description": "Deterministic context-selection fixtures. Each case names the project-relative working directory, recent edited paths and a per-case character budget for the reference selector. Records carry the same fields AgentSync stores; 'recency' is a fixture-only ranking hint (higher is newer).",
+  "default_budget_chars": 9000,
+  "cases": [
+    {
+      "id": "global-invariants-survive-tight-budget",
+      "description": "Every accepted global invariant is selected before scoped records, and src/b-only records are not selected when the budget is tight.",
+      "cwd": "src/a",
+      "recent_paths": ["src/a/parser.py"],
+      "budget_chars": 260,
+      "records": [
+        {
+          "id": "global.inv.one",
+          "revision": 1,
+          "status": "accepted",
+          "category": "invariant",
+          "statement": "Never rewrite persisted events.",
+          "files": [],
+          "system": null,
+          "recency": 1
+        },
+        {
+          "id": "global.inv.two",
+          "revision": 1,
+          "status": "accepted",
+          "category": "invariant",
+          "statement": "Keep runtime output free of secrets.",
+          "files": [],
+          "system": null,
+          "recency": 0
+        },
+        {
+          "id": "a.parser",
+          "revision": 2,
+          "status": "accepted",
+          "category": "implementation",
+          "statement": "Parser handles Windows BOMs.",
+          "files": ["src/a/parser.py"],
+          "system": null,
+          "recency": 5
+        },
+        {
+          "id": "a.helper",
+          "revision": 1,
+          "status": "accepted",
+          "category": "implementation",
+          "statement": "Helper normalizes paths.",
+          "files": ["src/a/helper.py"],
+          "system": null,
+          "recency": 4
+        },
+        {
+          "id": "b.view",
+          "revision": 1,
+          "status": "accepted",
+          "category": "implementation",
+          "statement": "View renders src/b data.",
+          "files": ["src/b/view.py"],
+          "system": null,
+          "recency": 9
+        },
+        {
+          "id": "b.model",
+          "revision": 1,
+          "status": "accepted",
+          "category": "implementation",
+          "statement": "Model belongs to src/b.",
+          "files": ["src/b/model.py"],
+          "system": null,
+          "recency": 8
+        },
+        {
+          "id": "misc.note",
+          "revision": 1,
+          "status": "hypothesis",
+          "category": "question",
+          "statement": "An unaccepted global note.",
+          "files": [],
+          "system": null,
+          "recency": 7
+        },
+        {
+          "id": "old.decision",
+          "revision": 3,
+          "status": "superseded",
+          "category": "decision",
+          "statement": "An inactive decision.",
+          "files": ["src/a/old.py"],
+          "system": null,
+          "recency": 0
+        }
+      ],
+      "updates": [],
+      "files": {},
+      "expect": {
+        "must_include": ["global.inv.one", "global.inv.two", "a.parser"],
+        "must_exclude": ["b.view", "b.model", "old.decision"],
+        "max_chars": 260,
+        "no_duplicates": true
+      }
+    },
+    {
+      "id": "scoped-negative-control",
+      "description": "A relevant scoped record is selected; an accepted record scoped only to another directory is the negative control.",
+      "cwd": "src/a",
+      "recent_paths": [],
+      "budget_chars": 60,
+      "records": [
+        {
+          "id": "a.only",
+          "revision": 1,
+          "status": "accepted",
+          "category": "implementation",
+          "statement": "Scoped only record.",
+          "files": ["src/a/only.py"],
+          "system": null,
+          "recency": 1
+        },
+        {
+          "id": "b.only",
+          "revision": 1,
+          "status": "accepted",
+          "category": "implementation",
+          "statement": "Other directory record.",
+          "files": ["src/b/only.py"],
+          "system": null,
+          "recency": 2
+        },
+        {
+          "id": "global.note",
+          "revision": 1,
+          "status": "hypothesis",
+          "category": "question",
+          "statement": "Unaccepted global note.",
+          "files": [],
+          "system": null,
+          "recency": 0
+        }
+      ],
+      "updates": [],
+      "files": {},
+      "expect": {
+        "must_include": ["a.only"],
+        "must_exclude": ["b.only"],
+        "max_chars": 60,
+        "no_duplicates": true
+      }
+    },
+    {
+      "id": "noop-empty-store",
+      "description": "No-op control: an empty store produces no selection and no failure.",
+      "cwd": "src/a",
+      "recent_paths": [],
+      "budget_chars": 500,
+      "records": [],
+      "updates": [],
+      "files": {},
+      "expect": {
+        "must_include": [],
+        "must_exclude": [],
+        "max_chars": 500,
+        "no_duplicates": true,
+        "empty": true
+      }
+    },
+    {
+      "id": "windows-path-separators",
+      "description": "Backslash separators and spaces in the working directory and file paths are normalized before scope matching.",
+      "cwd": "src\\my module",
+      "recent_paths": ["src\\my module\\core file.py"],
+      "budget_chars": 60,
+      "records": [
+        {
+          "id": "win.core",
+          "revision": 1,
+          "status": "accepted",
+          "category": "implementation",
+          "statement": "Handles Windows paths.",
+          "files": ["src/my module/core file.py"],
+          "system": null,
+          "recency": 1
+        },
+        {
+          "id": "win.other",
+          "revision": 1,
+          "status": "accepted",
+          "category": "implementation",
+          "statement": "Unrelated module.",
+          "files": ["src/other/thing.py"],
+          "system": null,
+          "recency": 2
+        }
+      ],
+      "updates": [],
+      "files": {},
+      "expect": {
+        "must_include": ["win.core"],
+        "must_exclude": ["win.other"],
+        "max_chars": 60,
+        "no_duplicates": true
+      }
+    },
+    {
+      "id": "global-invariant-under-pressure",
+      "description": "A low-recency accepted global invariant still ranks ahead of newer scoped records and is selected under a tight budget.",
+      "cwd": "src/a",
+      "recent_paths": ["src/a/x.py"],
+      "budget_chars": 70,
+      "records": [
+        {
+          "id": "global.pressure",
+          "revision": 1,
+          "status": "accepted",
+          "category": "invariant",
+          "statement": "Global rule must survive.",
+          "files": [],
+          "system": null,
+          "recency": -1
+        },
+        {
+          "id": "a.pressure",
+          "revision": 1,
+          "status": "accepted",
+          "category": "implementation",
+          "statement": "Newer scoped record.",
+          "files": ["src/a/x.py"],
+          "system": null,
+          "recency": 100
+        },
+        {
+          "id": "b.pressure",
+          "revision": 1,
+          "status": "accepted",
+          "category": "implementation",
+          "statement": "Out of scope record.",
+          "files": ["src/b/y.py"],
+          "system": null,
+          "recency": 200
+        }
+      ],
+      "updates": [],
+      "files": {},
+      "expect": {
+        "must_include": ["global.pressure"],
+        "must_exclude": ["b.pressure"],
+        "max_chars": 70,
+        "no_duplicates": true
+      }
+    },
+    {
+      "id": "duplicate-and-inactive-reference-only",
+      "description": "Reference control: duplicate IDs are deduplicated and inactive records are never selected. The production snapshot is not evaluated for this case because the DB layer already excludes inactive records.",
+      "cwd": "src/a",
+      "recent_paths": [],
+      "budget_chars": 500,
+      "evaluate_production": false,
+      "records": [
+        {
+          "id": "dup.one",
+          "revision": 1,
+          "status": "accepted",
+          "category": "implementation",
+          "statement": "First copy.",
+          "files": ["src/a/dup.py"],
+          "system": null,
+          "recency": 3
+        },
+        {
+          "id": "dup.one",
+          "revision": 1,
+          "status": "accepted",
+          "category": "implementation",
+          "statement": "Duplicate copy.",
+          "files": ["src/a/dup.py"],
+          "system": null,
+          "recency": 2
+        },
+        {
+          "id": "dead.record",
+          "revision": 2,
+          "status": "invalidated",
+          "category": "decision",
+          "statement": "Inactive record.",
+          "files": ["src/a/dead.py"],
+          "system": null,
+          "recency": 1
+        }
+      ],
+      "updates": [],
+      "files": {},
+      "expect": {
+        "must_include": ["dup.one"],
+        "must_exclude": ["dead.record"],
+        "max_chars": 500,
+        "no_duplicates": true
+      }
+    },
+    {
+      "id": "updates-negative-control",
+      "description": "Updates alone never select a knowledge record.",
+      "cwd": "src/a",
+      "recent_paths": [],
+      "budget_chars": 500,
+      "records": [],
+      "updates": [
+        {
+          "event_id": 1,
+          "type": "implementation_changed",
+          "priority": "high",
+          "summary": "Priority update.",
+          "changed_files": ["src/a/parser.py"],
+          "author": {"kind": "agent", "provider": null, "model": "opus", "session_id": "s"}
+        },
+        {
+          "event_id": 2,
+          "type": "task_completed",
+          "priority": "normal",
+          "summary": "Report.",
+          "changed_files": [],
+          "author": {"kind": "agent", "provider": null, "model": "sonnet", "session_id": "s"}
+        },
+        {
+          "event_id": 3,
+          "type": "knowledge_updated",
+          "priority": "normal",
+          "summary": "Record update.",
+          "changed_files": [],
+          "author": {"kind": "user", "provider": null, "model": null, "session_id": null}
+        }
+      ],
+      "files": {},
+      "expect": {
+        "must_include": [],
+        "must_exclude": [],
+        "max_chars": 500,
+        "no_duplicates": true,
+        "empty": true
+      }
+    }
+  ]
+}

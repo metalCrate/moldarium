@@ -10,6 +10,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import __version__
 from .core import AgentSync
 from .errors import (
     AgentSyncError,
@@ -109,6 +110,7 @@ SessionStart hook); the commands below pick it up automatically, or take
    agent-sync delegate --list
    agent-sync delegate --task Docs/Tasks/TASK-007.md --model qwen4-max
    agent-sync delegate --task Docs/Tasks/REVIEW-007.md --model opus
+   agent-sync delegate --task Docs/Tasks/TASK-007.md --interactive
    agent-sync start
    agent-sync start --model qwen4-max
    agent-sync start --resume
@@ -123,9 +125,16 @@ SessionStart hook); the commands below pick it up automatically, or take
    agent-sync mcp --config
    --list shows models, roles, the default and whether each key is set,
    never a key value. delegate checks model, task, key and claude before
-   it opens an interactive window (Windows) or prints the --here command
-   to run in a terminal. skill install --force replaces a modified skill
-   file. start runs a main session on another model in the user's terminal.
+   it opens a window (Windows) or prints the --here command to run in a
+   terminal. By default delegation runs in unattended print mode: permission
+   prompts are denied, never bypassed; only the user's existing approved
+   rules, agent-sync finish, and the declared handoff write are pre-approved,
+   and the exact project root must be trusted in the provider's Claude
+   profile or the delegation fails closed. Pass --interactive (or
+   AGENT_SYNC_INTERACTIVE=1 / AGENT_SYNC_UNATTENDED=0) to opt out to an
+   interactive session. skill install --force replaces
+   a modified skill file. start runs a main session on another model in
+   the user's terminal.
    If a provider's session limit is reached, a new window waits its turn.
    Run wait in the background with the ID that delegate printed: it
    ends when the delegated agent runs finish, its session ends, or after 4
@@ -141,6 +150,15 @@ SessionStart hook); the commands below pick it up automatically, or take
    table for the user's ~/.codex/config.toml and changes nothing; skill
    install --agent codex writes .agents/skills/agent-sync-delegate/SKILL.md.
 """
+
+
+def _version_text() -> str:
+    """The version and the directory actually imported (P0.3).
+
+    Printing the package directory makes a stale copy in ``site-packages``
+    that shadows the checkout immediately visible.
+    """
+    return f"agent-sync {__version__}\npackage: {Path(__file__).resolve().parent}"
 
 
 def _project_relative(path_str: str, root: Path) -> str:
@@ -166,6 +184,15 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="agent-sync",
         description="Local-first project knowledge and synchronization for coding agents.",
         allow_abbrev=False,
+        # --version prints through the help formatter; raw text keeps the
+        # package path on its own unwrapped line (P0.3 drift guard).
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=_version_text(),
+        help="print the version and the imported package directory",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -383,6 +410,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "--here", action="store_true",
         help="run the agent in this terminal instead of opening a window",
     )
+    p_delegate.add_argument(
+        "--unattended", action="store_true",
+        help="run in noninteractive print mode (default); permission prompts are "
+             "denied, never bypassed",
+    )
+    p_delegate.add_argument(
+        "--interactive", action="store_true",
+        help="opt out of unattended print mode and open an interactive Claude "
+             "Code session instead (also: AGENT_SYNC_INTERACTIVE=1 or "
+             "AGENT_SYNC_UNATTENDED=0)",
+    )
 
     p_delegate.add_argument("--delegation", default=None, help=argparse.SUPPRESS)
 
@@ -549,6 +587,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument(
         "--config", action="store_true",
         help="print the Codex config.toml table and change nothing",
+    )
+    p_mcp.add_argument(
+        "--long-wait", action="store_true",
+        help="with --config: opt in to a 3600 s client timeout paired with a "
+             "3540 s server wait (env AGENT_SYNC_MCP_MAX_WAIT); the default "
+             "table keeps 300 s / 270 s",
     )
 
     sub.add_parser(
@@ -952,10 +996,17 @@ def _dispatch(args: argparse.Namespace) -> int:
         from . import delegate
 
         if args.list:
-            if args.task or args.model or args.project or args.here:
+            if (
+                args.task or args.model or args.project
+                or args.here or args.unattended or args.interactive
+            ):
                 raise UsageError(
                     "delegate: --list cannot be combined with other flags"
                 )
+        elif args.unattended and args.interactive:
+            raise UsageError(
+                "delegate: --unattended and --interactive cannot be combined"
+            )
         elif not args.task:
             raise UsageError("delegate: --task FILE is required (or --list)")
         return delegate.run(args)
@@ -984,8 +1035,10 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "mcp":
         from . import mcp_server
 
+        if args.long_wait and not args.config:
+            raise UsageError("mcp: --long-wait requires --config")
         if args.config:
-            print(mcp_server.config_snippet(), end="")
+            print(mcp_server.config_snippet(long_wait=args.long_wait), end="")
             return 0
         return mcp_server.main()
 

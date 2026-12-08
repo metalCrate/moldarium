@@ -19,6 +19,13 @@ The web hub backend (TASK-011A: ``project_index``, ``web_overview``,
 and labels, with every section bounded to ``WEB_SECTION_LIMIT`` rows and
 keyset-paginated history reads in ``core``. The terminal snapshot keeps its
 exact legacy shape. ``hub_web`` serves these reads on loopback only.
+
+TASK-011D hardening: the server-owned cache also memoizes the root->database
+resolution (refreshed when the root set or ``AGENT_SYNC_DB`` changes) and
+final delegation lock states, and each overview refresh opens/probes at most
+``WEB_LOCK_PROBE_LIMIT`` lock files — so poll cost does not grow with git
+subprocesses or the historical lock directory. Live sessions, lock observations and
+the staleness cutoff still refresh on every poll.
 """
 
 from __future__ import annotations
@@ -36,7 +43,7 @@ from pathlib import Path
 
 from . import locks, review
 from .core import AgentSync
-from .db import SCHEMA_VERSION
+from .db import SCHEMA_VERSION, connect_readonly
 from .errors import (
     AgentSyncError,
     DatabaseError,
@@ -53,6 +60,9 @@ STALE_AFTER_SECONDS = 7200  # matches core.stale_edit_sessions' default
 # and history pages are capped by core.PAGE_LIMIT_MAX. The overview never
 # fetches all history: newest-N keyset reads only (PLAN-003 W2).
 WEB_SECTION_LIMIT = 24
+# TASK-011D: at most this many delegation lock files are opened/probed per
+# overview refresh. Directory discovery also advances in bounded batches.
+WEB_LOCK_PROBE_LIMIT = 64
 HISTORY_KINDS = ("tasks", "sessions", "events")
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -374,22 +384,10 @@ def _handoff_reference(report: dict) -> str | None:
     return None
 
 
-def _delegations(
-    db_path: Path,
-    reports_by_id: dict[str, list[dict]],
-    *,
-    section_limit: int | None = None,
+def _delegation_rows(
+    states: dict[str, str], reports_by_id: dict[str, list[dict]]
 ) -> list[dict]:
-    directory = db_path.parent / "delegations"
-    states: dict[str, str] = {}
-    try:
-        candidates = sorted(directory.glob("*.lock"))
-    except OSError:
-        candidates = []
-    for path in candidates:
-        did = path.stem
-        if _DELEGATION_ID_RE.fullmatch(did):
-            states[did] = _lock_state(path)
+    """One row per delegation id (lock state or report), ordered by id."""
     out = []
     for did in sorted(set(states) | set(reports_by_id)):
         reports = reports_by_id.get(did, [])
@@ -407,21 +405,129 @@ def _delegations(
             "report": report,
             "report_count": len(reports),
         })
-    if section_limit is not None:
-        # Bounded web view: live work first (a held lock may be queued, C2),
-        # then the most recently reported delegations, then the rest. The
-        # legacy terminal/JSON order (by id) is untouched when unbounded.
-        def rank(delegation: dict):
-            if delegation["state"] == "started_lock_held":
-                return (0, 0, delegation["id"])
-            report = delegation["report"]
-            if report is not None:
-                return (1, -report["event_id"], delegation["id"])
-            return (2, 0, delegation["id"])
-
-        out.sort(key=rank)
-        out = out[:section_limit]
     return out
+
+
+def _rank_delegations(out: list[dict], section_limit: int) -> list[dict]:
+    """Bounded web view: live work first (a held lock may be queued, C2),
+    then the most recently reported delegations, then the rest. The legacy
+    terminal/JSON order (by id) is untouched when unbounded."""
+    def rank(delegation: dict):
+        if delegation["state"] == "started_lock_held":
+            return (0, 0, delegation["id"])
+        report = delegation["report"]
+        if report is not None:
+            return (1, -report["event_id"], delegation["id"])
+        return (2, 0, delegation["id"])
+
+    out.sort(key=rank)
+    return out[:section_limit]
+
+
+def _delegations(
+    db_path: Path,
+    reports_by_id: dict[str, list[dict]],
+    *,
+    section_limit: int | None = None,
+) -> list[dict]:
+    directory = db_path.parent / "delegations"
+    states: dict[str, str] = {}
+    try:
+        candidates = sorted(directory.glob("*.lock"))
+    except OSError:
+        candidates = []
+    for path in candidates:
+        did = path.stem
+        if _DELEGATION_ID_RE.fullmatch(did):
+            states[did] = _lock_state(path)
+    out = _delegation_rows(states, reports_by_id)
+    if section_limit is not None:
+        out = _rank_delegations(out, section_limit)
+    return out
+
+
+class _WebLockDiscovery:
+    """Discover lock files incrementally and retain a bounded set of states."""
+
+    def __init__(self) -> None:
+        self.states: dict[str, str] = {}
+        self.entries = None
+
+    def close(self) -> None:
+        if self.entries is not None:
+            self.entries.close()
+            self.entries = None
+
+    def refresh(self, directory: Path, reports_by_id: dict[str, list[dict]]) -> dict:
+        states = self.states
+        probed: set[str] = set()
+
+        def probe(did: str) -> None:
+            path = directory / f"{did}.lock"
+            probed.add(did)
+            states.pop(did, None)
+            try:
+                if path.is_file():
+                    states[did] = _lock_state(path)
+            except OSError:
+                states[did] = "unknown"
+
+        # Refresh reported and known live locks first. Reserve at least
+        # half the probe budget for discovery and round-robin rechecks.
+        priority = dict.fromkeys(reports_by_id)
+        priority.update(dict.fromkeys(
+            did for did, state in states.items() if state != "ended"
+        ))
+        for did in priority:
+            if len(probed) >= WEB_LOCK_PROBE_LIMIT // 2:
+                break
+            if states.get(did) != "ended":
+                probe(did)
+
+        try:
+            if self.entries is None:
+                self.entries = os.scandir(directory)
+            # Bound directory entries visited as well as native lock probes.
+            for _ in range(WEB_LOCK_PROBE_LIMIT * 2):
+                if len(probed) >= WEB_LOCK_PROBE_LIMIT:
+                    break
+                entry = next(self.entries, None)
+                if entry is None:
+                    self.close()
+                    break
+                did = entry.name.removesuffix(".lock")
+                if did != entry.name and _DELEGATION_ID_RE.fullmatch(did):
+                    if did not in states and did not in probed:
+                        probe(did)
+        except OSError:
+            self.close()
+
+        # Eviction order: released ("ended") history goes first and, inside
+        # each group, the earliest-inserted entry first. Probing an existing
+        # lock pops and reinserts it, so still-observed live/unknown
+        # (non-ended) locks move to the back and are the last to be dropped.
+        capacity = WEB_LOCK_PROBE_LIMIT * 4
+        if len(states) > capacity:
+            evict = sorted(states, key=lambda did: states[did] != "ended")
+            for did in evict[:len(states) - capacity]:
+                del states[did]
+        return states
+
+
+def _web_delegations(
+    db_path: Path,
+    reports_by_id: dict[str, list[dict]],
+    discovery: _WebLockDiscovery | None,
+) -> list[dict]:
+    tracker = discovery if discovery is not None else _WebLockDiscovery()
+    try:
+        states = tracker.refresh(db_path.parent / "delegations", reports_by_id)
+        return _rank_delegations(
+            _delegation_rows(states, reports_by_id), WEB_SECTION_LIMIT
+        )
+    finally:
+        if discovery is None:
+            tracker.close()
 
 
 # ---------------------------------------------------------------------------
@@ -710,11 +816,55 @@ def _project_key(root: Path, db_path: Path | None) -> str:
     return hashlib.sha256(os.fsencode(basis)).hexdigest()[:16]
 
 
-def project_index(roots: list[Path]) -> list[dict]:
+# Reserved key in the server-owned web cache for the resolved project
+# groups. Event-row cache keys are normcased absolute database paths and
+# lock caches use ("locks", path) tuples, so neither can collide with it.
+_RESOLUTION_CACHE_KEY = "resolution"
+
+
+def _resolved_groups(roots: list[Path], cache: dict | None):
+    """``_group_roots`` with a per-server resolution cache (TASK-011D).
+
+    Refresh policy: recompute when the ordered, normcased root set or the
+    ``AGENT_SYNC_DB`` override changes; otherwise reuse for the server's
+    lifetime. Only the root->database resolution (which runs ``git
+    rev-parse`` subprocesses) is cached — database existence, sessions,
+    locks and events are still re-read every poll. A git worktree layout
+    change while the server runs is picked up on restart.
+    """
+    key = (
+        tuple(_root_key(Path(r)) for r in roots),
+        os.environ.get("AGENT_SYNC_DB"),
+    )
+    if cache is not None:
+        hit = cache.get(_RESOLUTION_CACHE_KEY)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+    resolved = _group_roots(roots)
+    if cache is not None:
+        cache[_RESOLUTION_CACHE_KEY] = (key, resolved)
+    return resolved
+
+
+def _open_readonly_at(root: Path, db_path: Path) -> AgentSync:
+    """Read-only open at an already-resolved database path (TASK-011D).
+
+    Same guarantees as ``AgentSync.open_readonly`` (never creates,
+    migrates or writes; ``db.connect_readonly``), but skips re-running
+    ``database_path``: the server resolved it once through the cached
+    project index, so a poll spawns no git subprocesses.
+    """
+    root = Path(root).expanduser().resolve()
+    return AgentSync(root, db_path, connect_readonly(db_path))
+
+
+def project_index(roots: list[Path], *, cache: dict | None = None) -> list[dict]:
     """The project groups as ``{id, root, roots, database, ...}`` without
     opening any database. The web server maps ``?project=<id>`` through this
-    on every history request, so it never trusts a browser-supplied path."""
-    ordered, groups, _ = _group_roots(roots)
+    on every history request, so it never trusts a browser-supplied path.
+    ``cache`` (owned by the server) memoizes the root->database resolution;
+    pass None to always re-resolve."""
+    ordered, groups, _ = _resolved_groups(roots, cache)
     out: list[dict] = []
     for kind, item in ordered:
         if kind == "entry":
@@ -779,7 +929,7 @@ def _web_project_snapshot(
     else:
         sync = None
         try:
-            sync = AgentSync.open_readonly(root)
+            sync = _open_readonly_at(root, db_path)
             if _schema_status(sync, entry):
                 revision = sync.revision()
                 entry["revision"] = revision
@@ -829,9 +979,14 @@ def _web_project_snapshot(
         finally:
             if sync is not None:
                 sync.close()
-    entry["delegations"] = _delegations(
-        db_path, reports_by_id, section_limit=WEB_SECTION_LIMIT
+    # Lock files are independent of the database; probe them either way,
+    # within the per-refresh budget and with the server-owned state cache.
+    lock_cache = (
+        cache.setdefault(("locks", os.path.normcase(str(db_path))), _WebLockDiscovery())
+        if cache is not None
+        else None
     )
+    entry["delegations"] = _web_delegations(db_path, reports_by_id, lock_cache)
     _attach_reviews(entry["delegations"], reviews_by_id)
     return entry
 
@@ -846,11 +1001,12 @@ def web_overview(
     the fixed contract keys per project. Same dedupe, error isolation and
     honest labels as ``snapshot``; every section capped at
     ``WEB_SECTION_LIMIT`` rows. ``cache`` (owned by the server) lets idle
-    polls reuse event-derived rows; pass None to always re-read."""
+    polls reuse event-derived rows, the resolved project groups and final
+    delegation lock states; pass None to always re-read/re-resolve."""
     if now is None:
         now = datetime.now(timezone.utc)
     cutoff = _stale_cutoff(now)
-    ordered, groups, override = _group_roots(roots)
+    ordered, groups, override = _resolved_groups(roots, cache)
     projects = []
     for kind, item in ordered:
         if kind == "entry":
@@ -925,7 +1081,9 @@ def history_page(
     roots = [Path(r) for r in project["roots"]]
     items: list[dict] = []
     next_before = None
-    with AgentSync.open_readonly(root) as sync:
+    # The index already resolved this path; opening at it directly keeps
+    # history requests free of git subprocesses (TASK-011D).
+    with _open_readonly_at(root, db_path) as sync:
         version = sync.schema_version()
         if version != SCHEMA_VERSION:
             entry: dict = {}

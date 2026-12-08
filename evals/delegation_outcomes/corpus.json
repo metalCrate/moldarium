@@ -1,0 +1,315 @@
+{
+  "schema_version": 1,
+  "description": "Deterministic delegation-outcome fixtures with fixed timestamps. The runner seeds an isolated SQLite database with these rows, computes metrics, and compares the aggregate and per-delegation fields below. Covers a reported delegation with a task_started event, one with only a session start, one with no session at all, an ended lock without a report, a recorded timeout, and an unknown running state.",
+  "sessions": [
+    {
+      "session_id": "sess-ok",
+      "agent": "claude",
+      "provider": "native",
+      "model": "opus",
+      "cursor": 0,
+      "started_at": "2026-01-01T10:00:00Z",
+      "ended_at": "2026-01-01T10:10:00Z"
+    },
+    {
+      "session_id": "sess-partial",
+      "agent": "claude",
+      "provider": "native",
+      "model": "sonnet",
+      "cursor": 0,
+      "started_at": "2026-01-01T11:00:00Z",
+      "ended_at": "2026-01-01T11:05:00Z"
+    },
+    {
+      "session_id": "sess-open",
+      "agent": "codex",
+      "provider": "openai",
+      "model": "gpt-x",
+      "cursor": 0,
+      "started_at": "2026-01-01T12:00:00Z",
+      "ended_at": null
+    },
+    {
+      "session_id": "sess-review",
+      "agent": "claude",
+      "provider": "native",
+      "model": "opus",
+      "cursor": 0,
+      "started_at": "2026-01-01T13:00:00Z",
+      "ended_at": "2026-01-01T13:02:00Z"
+    }
+  ],
+  "events": [
+    {
+      "event_id": 1,
+      "type": "task_started",
+      "timestamp": "2026-01-01T10:01:00Z",
+      "author_session_id": "sess-ok",
+      "references": ["Docs/Tasks/T1.md", "delegation:aaaaaaaaaaaa"],
+      "changed_files": [],
+      "verification": null
+    },
+    {
+      "event_id": 2,
+      "type": "task_completed",
+      "timestamp": "2026-01-01T10:09:00Z",
+      "author_session_id": "sess-ok",
+      "references": [
+        "Docs/Tasks/T1.md",
+        "handoff:Docs/Handoffs/T1.md",
+        "delegation:aaaaaaaaaaaa"
+      ],
+      "changed_files": ["src/a.py", "src/b.py"],
+      "verification": {
+        "status": "verified",
+        "tests_passed": 12,
+        "tests_failed": 0,
+        "tests_not_run": []
+      }
+    },
+    {
+      "event_id": 3,
+      "type": "task_started",
+      "timestamp": "2026-01-01T11:00:30Z",
+      "author_session_id": "sess-partial",
+      "references": ["delegation:bbbbbbbbbbbb"],
+      "changed_files": [],
+      "verification": null
+    },
+    {
+      "event_id": 4,
+      "type": "task_completed",
+      "timestamp": "2026-01-01T11:02:00Z",
+      "author_session_id": "sess-partial",
+      "references": ["delegation:bbbbbbbbbbbb"],
+      "changed_files": ["README.md"],
+      "verification": {
+        "status": "partially_verified",
+        "tests_passed": 4,
+        "tests_failed": 1,
+        "tests_not_run": ["manual check"]
+      }
+    },
+    {
+      "event_id": 5,
+      "type": "implementation_changed",
+      "timestamp": "2026-01-01T11:03:00Z",
+      "author_session_id": "sess-partial",
+      "references": [],
+      "changed_files": ["README.md"],
+      "verification": {
+        "status": "failed",
+        "tests_passed": 0,
+        "tests_failed": 2,
+        "tests_not_run": []
+      }
+    },
+    {
+      "event_id": 6,
+      "type": "finding_reported",
+      "timestamp": "2026-01-01T13:01:00Z",
+      "author_session_id": "sess-review",
+      "references": ["delegation:aaaaaaaaaaaa"],
+      "changed_files": [],
+      "verification": null
+    },
+    {
+      "event_id": 7,
+      "type": "implementation_changed",
+      "timestamp": "2026-01-01T14:00:00Z",
+      "author_session_id": null,
+      "references": [],
+      "changed_files": [],
+      "verification_raw": "not-json"
+    },
+    {
+      "event_id": 8,
+      "type": "task_completed",
+      "timestamp": "2026-01-01T15:00:00Z",
+      "author_session_id": null,
+      "references": ["delegation:ffffffffffff"],
+      "changed_files": [],
+      "verification": {"status": "unverified"}
+    },
+    {
+      "event_id": 9,
+      "type": "task_completed",
+      "timestamp": "2026-01-01T12:02:00Z",
+      "author_session_id": "sess-open",
+      "references": ["delegation:999999999999"],
+      "changed_files": [],
+      "verification": {"status": "unverified"}
+    }
+  ],
+  "delegation_ids": [
+    "aaaaaaaaaaaa",
+    "bbbbbbbbbbbb",
+    "cccccccccccc",
+    "dddddddddddd",
+    "eeeeeeeeeeee",
+    "ffffffffffff",
+    "999999999999"
+  ],
+  "lock_states": {
+    "dddddddddddd": "ended",
+    "eeeeeeeeeeee": "running"
+  },
+  "timeouts": ["cccccccccccc"],
+  "expected": {
+    "revision": 9,
+    "sessions": {
+      "total": 4,
+      "ended": 3,
+      "active": 1,
+      "by_agent": {"claude": 3, "codex": 1},
+      "by_provider": {"native": 3, "openai": 1},
+      "by_model": {"gpt-x": 1, "opus": 2, "sonnet": 1},
+      "duration_seconds": {
+        "observed": 3,
+        "unknown": 0,
+        "total_seconds": 1020,
+        "min_seconds": 120,
+        "max_seconds": 600,
+        "mean_seconds": 340.0,
+        "median_seconds": 300
+      }
+    },
+    "events": {
+      "total": 9,
+      "by_type": {
+        "finding_reported": 1,
+        "implementation_changed": 2,
+        "task_completed": 4,
+        "task_started": 2
+      },
+      "verification": {
+        "present": 6,
+        "absent": 3,
+        "by_status": {
+          "unverified": 2,
+          "partially_verified": 1,
+          "verified": 1,
+          "failed": 1,
+          "unknown": 1
+        },
+        "self_reported_tests": {
+          "passed": 16,
+          "failed": 3,
+          "not_run": 1,
+          "events_with_counts": 3
+        }
+      }
+    },
+    "delegations": {
+      "discovered": 7,
+      "reported": 4,
+      "reports": 4,
+      "outcomes": {
+        "reported": 4,
+        "ended": 1,
+        "timeout": 1,
+        "unknown": 1
+      },
+      "timeout_measured": true,
+      "session_states": {"ended": 2, "active": 1, "missing": 4},
+      "verification": {
+        "by_status": {
+          "unverified": 2,
+          "partially_verified": 1,
+          "verified": 1,
+          "failed": 0,
+          "unknown": 0,
+          "not_reported": 3
+        }
+      },
+      "duration_seconds": {
+        "observed": 3,
+        "unknown": 4,
+        "total_seconds": 690,
+        "min_seconds": 90,
+        "max_seconds": 480,
+        "mean_seconds": 230.0,
+        "median_seconds": 120
+      }
+    }
+  },
+  "items": {
+    "aaaaaaaaaaaa": {
+      "outcome": "reported",
+      "report_count": 1,
+      "session_state": "ended",
+      "lock_state": null,
+      "duration_seconds": 480,
+      "duration_basis": "task_started_to_report",
+      "verification_status": "verified",
+      "changed_files_count": 2,
+      "handoff": "Docs/Handoffs/T1.md"
+    },
+    "bbbbbbbbbbbb": {
+      "outcome": "reported",
+      "report_count": 1,
+      "session_state": "ended",
+      "lock_state": null,
+      "duration_seconds": 90,
+      "duration_basis": "task_started_to_report",
+      "verification_status": "partially_verified",
+      "changed_files_count": 1,
+      "handoff": null
+    },
+    "cccccccccccc": {
+      "outcome": "timeout",
+      "report_count": 0,
+      "session_state": "missing",
+      "lock_state": null,
+      "duration_seconds": null,
+      "duration_basis": null,
+      "verification_status": null,
+      "changed_files_count": null,
+      "handoff": null
+    },
+    "dddddddddddd": {
+      "outcome": "ended",
+      "report_count": 0,
+      "session_state": "missing",
+      "lock_state": "ended",
+      "duration_seconds": null,
+      "duration_basis": null,
+      "verification_status": null,
+      "changed_files_count": null,
+      "handoff": null
+    },
+    "eeeeeeeeeeee": {
+      "outcome": "unknown",
+      "report_count": 0,
+      "session_state": "missing",
+      "lock_state": "running",
+      "duration_seconds": null,
+      "duration_basis": null,
+      "verification_status": null,
+      "changed_files_count": null,
+      "handoff": null
+    },
+    "ffffffffffff": {
+      "outcome": "reported",
+      "report_count": 1,
+      "session_state": "missing",
+      "lock_state": null,
+      "duration_seconds": null,
+      "duration_basis": null,
+      "verification_status": "unverified",
+      "changed_files_count": 0,
+      "handoff": null
+    },
+    "999999999999": {
+      "outcome": "reported",
+      "report_count": 1,
+      "session_state": "active",
+      "lock_state": null,
+      "duration_seconds": 120,
+      "duration_basis": "session_start_to_report",
+      "verification_status": "unverified",
+      "changed_files_count": 0,
+      "handoff": null
+    }
+  }
+}

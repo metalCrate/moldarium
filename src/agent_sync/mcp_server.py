@@ -29,9 +29,46 @@ METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
-MAX_WAIT = 270  # below the tool_timeout_sec of config_snippet()
-DEFAULT_WAIT = 240
+# The server cannot know the client's tool_timeout_sec, so a longer wait is
+# an explicit opt-in: config_snippet(long_wait=True) prints a table that pairs
+# the client timeout with WAIT_LIMIT_ENV for the server. Without a valid env
+# value the legacy cap applies, which stays below the legacy 300 s table.
+WAIT_LIMIT_ENV = "AGENT_SYNC_MCP_MAX_WAIT"
+SAFE_MAX_WAIT = 270  # legacy cap: 30 s below LEGACY_TOOL_TIMEOUT
+LEGACY_TOOL_TIMEOUT = 300
+MIN_WAIT_LIMIT = 30
+MAX_WAIT_LIMIT = 14400  # 4 hours, like the CLI wait default
+LONG_MAX_WAIT = 3540  # opt-in server wait, 60 s below the client timeout
+LONG_TOOL_TIMEOUT = LONG_MAX_WAIT + 60
 WAIT_POLL = 0.5  # also how long a cancellation can take
+
+
+def _parse_wait_limit(raw: str | None) -> int:
+    """The server wait cap from WAIT_LIMIT_ENV.
+
+    Accepts ASCII digits only, with a resulting value inside
+    MIN_WAIT_LIMIT..MAX_WAIT_LIMIT. Absent or malformed values (signs,
+    decimals, underscores, non-ASCII digits, out of range) keep SAFE_MAX_WAIT.
+    This checks only the server's own cap: it cannot know or enforce the
+    client's tool_timeout_sec, so the config table must pair the two values
+    itself (see config_snippet).
+    """
+    if raw is None:
+        return SAFE_MAX_WAIT
+    text = raw.strip()
+    if not (text.isascii() and text.isdigit()):
+        return SAFE_MAX_WAIT
+    try:
+        value = int(text)
+    except ValueError:  # more digits than Python's int conversion limit
+        return SAFE_MAX_WAIT
+    if not MIN_WAIT_LIMIT <= value <= MAX_WAIT_LIMIT:
+        return SAFE_MAX_WAIT
+    return value
+
+
+MAX_WAIT = _parse_wait_limit(os.environ.get(WAIT_LIMIT_ENV))
+DEFAULT_WAIT = MAX_WAIT  # omitting the argument gets the full supported window
 
 INSTRUCTIONS = (
     "AgentSync delegates a task file of a project to another coding agent: "
@@ -39,10 +76,16 @@ INSTRUCTIONS = (
     "its report. A report is a claim, not proof.\n"
     "project is always the absolute path of the project directory. The task "
     "file must be inside it and say what may be changed, how to test and which "
-    "handoff to write. delegate opens an interactive window on Windows; "
-    "elsewhere it returns a command for the user to run. A timeout of wait "
-    "means that there is no report yet. Review the handoff and the actual "
-    "changes before accepting any result."
+    "handoff to write. By default, delegate opens an unattended print-mode "
+    "window on Windows (permission prompts denied, exact folder trust "
+    "required); elsewhere it returns a command for the user to run. Only "
+    "the user's AGENT_SYNC_INTERACTIVE=1 or AGENT_SYNC_UNATTENDED=0 in the "
+    "server environment switches delegation to interactive mode; you cannot "
+    "request it as an argument. A timeout "
+    "of wait means that there is no report yet. A blocked wait uses no model tokens; "
+    "every returned wait is a new model turn. The user can also run "
+    "agent-sync wait ID in a terminal, which uses no model tokens. Review "
+    "the handoff and the actual changes before accepting any result."
 )
 
 _PROJECT = {
@@ -50,76 +93,88 @@ _PROJECT = {
     "description": "Absolute path of the existing project directory.",
 }
 
-TOOLS = (
-    {
-        "name": "list_models",
-        "description": (
-            "List the models that can be delegated to, their roles, the default "
-            "model and whether each provider key is set (never its value)."
-        ),
-        "inputSchema": {
-            "type": "object", "properties": {}, "additionalProperties": False,
-        },
-        "annotations": {"readOnlyHint": True, "openWorldHint": False},
-    },
-    {
-        "name": "delegate",
-        "description": (
-            "Start another coding agent on a task file of the project. Ask the "
-            "user before calling this. It does not wait for the agent, and "
-            "completion is not verified."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project": _PROJECT,
-                "task": {
-                    "type": "string",
-                    "description": "Task file: relative to the project, or "
-                                   "absolute inside it.",
-                },
-                "model": {
-                    "type": "string",
-                    "description": "A model name from list_models.",
-                },
+def _build_tools(max_wait: int) -> tuple:
+    """The tool list for a wait cap, so tests can exercise a non-default one."""
+    return (
+        {
+            "name": "list_models",
+            "description": (
+                "List the models that can be delegated to, their roles, the "
+                "default model and whether each provider key is set (never "
+                "its value)."
+            ),
+            "inputSchema": {
+                "type": "object", "properties": {}, "additionalProperties": False,
             },
-            "required": ["project", "task", "model"],
-            "additionalProperties": False,
+            "annotations": {"readOnlyHint": True, "openWorldHint": False},
         },
-        "annotations": {
-            "readOnlyHint": False, "destructiveHint": True, "openWorldHint": True,
-        },
-    },
-    {
-        "name": "wait",
-        "description": (
-            "Block until the delegated agent reports, its session ends or the "
-            "time limit passes (outcome timeout: call again to keep waiting). "
-            "A report is the agent's own claim, not proof."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project": _PROJECT,
-                "delegation": {
-                    "type": "string",
-                    "description": "The delegation ID that delegate returned.",
+        {
+            "name": "delegate",
+            "description": (
+                "Start another coding agent on a task file of the project. Ask "
+                "the user before calling this. It does not wait for the agent, "
+                "and completion is not verified. Runs unattended by default "
+                "unless the user set AGENT_SYNC_INTERACTIVE=1 or "
+                "AGENT_SYNC_UNATTENDED=0 in the server environment; that opt-out "
+                "cannot be passed as an argument."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": _PROJECT,
+                    "task": {
+                        "type": "string",
+                        "description": "Task file: relative to the project, or "
+                                       "absolute inside it.",
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "A model name from list_models.",
+                    },
                 },
-                "since": {
-                    "type": "integer", "minimum": 0, "default": 0,
-                    "description": "Ignore reports up to this event_id.",
-                },
-                "timeout_seconds": {
-                    "type": "number", "minimum": 1, "maximum": MAX_WAIT,
-                    "default": DEFAULT_WAIT,
-                },
+                "required": ["project", "task", "model"],
+                "additionalProperties": False,
             },
-            "required": ["project", "delegation"],
-            "additionalProperties": False,
+            "annotations": {
+                "readOnlyHint": False, "destructiveHint": True,
+                "openWorldHint": True,
+            },
         },
-        "annotations": {"readOnlyHint": True, "openWorldHint": False},
-    },
-)
+        {
+            "name": "wait",
+            "description": (
+                "Block until the delegated agent reports, its session ends or "
+                "the time limit passes. While blocked it uses no model tokens; "
+                "every returned wait starts a new model turn, so when the user "
+                "asks to wait for completion, wait once with timeout_seconds "
+                "at the maximum. A report is the agent's own claim, not proof."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": _PROJECT,
+                    "delegation": {
+                        "type": "string",
+                        "description": "The delegation ID that delegate returned.",
+                    },
+                    "since": {
+                        "type": "integer", "minimum": 0, "default": 0,
+                        "description": "Ignore reports up to this event_id.",
+                    },
+                    "timeout_seconds": {
+                        "type": "number", "minimum": 1, "maximum": max_wait,
+                        "default": max_wait,
+                    },
+                },
+                "required": ["project", "delegation"],
+                "additionalProperties": False,
+            },
+            "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        },
+    )
+
+
+TOOLS = _build_tools(MAX_WAIT)
 _SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
 
 _WAIT_NOTES = {
@@ -130,8 +185,10 @@ _WAIT_NOTES = {
     "ended": "The session ended without a report. Check its changes.",
     "not_started": "The delegated session did not start.",
     "timeout": (
-        "No report yet; the session may still be running. Call wait again to "
-        "keep waiting."
+        "No report yet; the session may still be running. Call wait again "
+        "only if the user asked you to wait for completion; otherwise the "
+        "user can run agent-sync wait ID in a terminal, which uses no model "
+        "tokens."
     ),
 }
 
@@ -145,23 +202,43 @@ def _toml_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
-def config_snippet() -> str:
-    """The Codex config.toml table. Names of variables, never their values."""
+def config_snippet(*, long_wait: bool = False) -> str:
+    """The Codex config.toml table. Names of variables, never their values.
+
+    The default table keeps the legacy pair: tool_timeout_sec = 300 and no
+    env, so the server falls back to SAFE_MAX_WAIT (270). long_wait is the
+    explicit opt-in: it prints a literal env value beside the matching client
+    timeout. The two values are a pair and belong together; the server wait
+    must stay below the client's tool_timeout_sec.
+    """
     providers = delegate.load_providers()["providers"].values()
     names = [p["key_env"] for p in providers if not p.get("native")]
     # Without AGENT_SYNC_DELEGATED, Codex would drop the nesting guard (D24).
-    names += ["CLAUDE_CODE_GIT_BASH_PATH", "AGENT_SYNC_DELEGATED"]
+    # UNATTENDED_ENV forwards the user's explicit unattended opt-in (TASK-020).
+    names += [
+        "CLAUDE_CODE_GIT_BASH_PATH", "AGENT_SYNC_DELEGATED",
+        delegate.CLOSE_ENV, delegate.UNATTENDED_ENV, delegate.INTERACTIVE_ENV,
+    ]
     args = ["-P", "-m", "agent_sync", "mcp"]
-    return "\n".join([
-        "# Add this to your ~/.codex/config.toml",
+    lines = ["# Add this to your ~/.codex/config.toml"]
+    if long_wait:
+        lines += [
+            "# Opt-in long wait: tool_timeout_sec and the env value below are",
+            "# a pair. Keep them together, re-copy the table and restart Codex.",
+        ]
+    lines += [
         "[mcp_servers.agent-sync]",
         f"command = {_toml_string(os.path.abspath(sys.executable))}",
         f"args = [{', '.join(map(_toml_string, args))}]",
         f"env_vars = [{', '.join(map(_toml_string, dict.fromkeys(names)))}]",
         "startup_timeout_sec = 30",
-        "tool_timeout_sec = 300",
-        "",
-    ])
+        f"tool_timeout_sec = {LONG_TOOL_TIMEOUT if long_wait else LEGACY_TOOL_TIMEOUT}",
+    ]
+    if long_wait:
+        value = _toml_string(str(LONG_MAX_WAIT))
+        lines.append(f"env = {{ {WAIT_LIMIT_ENV} = {value} }}")
+    lines.append("")
+    return "\n".join(lines)
 
 
 # -- tools ------------------------------------------------------------------
@@ -253,6 +330,10 @@ def _delegate(arguments: dict, cancelled: threading.Event) -> dict:
         note += " Use wait with this project and delegation to get the report."
     else:
         note += " Without 'agent-sync init' in the project, wait cannot be used."
+    if plan.unattended:
+        note += (
+            " Unattended print mode: permission prompts are denied, not bypassed."
+        )
     result["note"] = note
     return result
 

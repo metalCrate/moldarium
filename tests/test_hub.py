@@ -403,6 +403,73 @@ def test_multiple_reports_latest_shown(sync, project_root):
     assert "latest shown" in hub.render_text(hub.snapshot([project_root]))
 
 
+def test_web_lock_discovery_eviction_past_capacity(tmp_path, monkeypatch):
+    """L6: past the cache cap, released history is evicted first (oldest
+    insertion first) while observed live locks are retained, and the cache
+    stays bounded."""
+    from types import SimpleNamespace
+
+    capacity = hub.WEB_LOCK_PROBE_LIMIT * 4
+    total = capacity + 100
+    live_start = total - 20
+    directory = tmp_path / "delegations"
+    directory.mkdir()
+    names = [f"{i:012x}.lock" for i in range(total)]
+    for name in names:
+        (directory / name).write_bytes(b"started")
+
+    class Scan:
+        """A deterministic scandir: names in creation order, restartable."""
+
+        def __init__(self):
+            self._entries = iter(names)
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return SimpleNamespace(name=next(self._entries))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(hub.os, "scandir", lambda path: Scan())
+    monkeypatch.setattr(
+        hub,
+        "_lock_state",
+        lambda path: (
+            "started_lock_held"
+            if int(path.stem, 16) >= live_start
+            else "ended"
+        ),
+    )
+
+    discovery = hub._WebLockDiscovery()
+    seen: set[str] = set()
+    live = {f"{i:012x}" for i in range(live_start, total)}
+    try:
+        for _ in range(50):
+            states = discovery.refresh(directory, {})
+            assert len(states) <= capacity
+            seen.update(states)
+            if live <= set(states) and len(seen) > capacity:
+                break
+        else:
+            pytest.fail("eviction or live-lock discovery never completed")
+    finally:
+        discovery.close()
+
+    # Eviction ran: more observations were retained at some point than fit.
+    assert len(states) == capacity
+    assert len(seen) > capacity
+    dropped = seen - set(states)
+    assert dropped
+    # Evicted states are released lock history, never a live lock, and the
+    # live locks survive every eviction.
+    assert all(int(did, 16) < live_start for did in dropped)
+    assert live <= set(states)
+
+
 # ---------------------------------------------------------------------------
 # Completion evidence (TASK-008): handoff in text, JSON contract unchanged
 # ---------------------------------------------------------------------------

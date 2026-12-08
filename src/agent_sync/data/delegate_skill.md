@@ -42,12 +42,12 @@ outweigh the expected benefit.
 
 1. Inspect relevant implementation.
 2. Select a model by role from `agent-sync delegate --list`.
-3. Prepare a self-contained task specification.
+3. Prepare a self-contained task specification from `Docs/Tasks/TEMPLATE.md`.
 4. Identify relevant files and dependencies.
 5. Define scope, constraints and acceptance criteria.
 6. Save the task under Docs/Tasks/.
 7. Obtain user approval.
-8. Launch the external agent interactively:
+8. Launch the external agent:
    `agent-sync delegate --task Docs/Tasks/TASK-XXX.md --model MODEL`
    (add `--project DIR` when the project is not the current one).
 9. Run the printed `agent-sync wait ID` as a background command, then end
@@ -60,9 +60,10 @@ outweigh the expected benefit.
 
 `agent-sync delegate` checks the model, task file, provider key and the
 `claude` executable before it opens anything. On Windows it opens a new
-console window running an interactive Claude Code session against the
-selected provider and returns at once; the window stays open until Enter
-is pressed after Claude exits. On other systems it prints the `--here`
+console window running Claude Code in unattended print mode by default against
+the selected provider (exiting and closing cleanly on a reported finish) and
+returns at once; in interactive mode (`--interactive`) the window stays open
+until Enter is pressed after Claude exits. On other systems it prints the `--here`
 command for the user to run in a terminal.
 
 The task file must exist inside the project. Use paths relative to the
@@ -73,7 +74,7 @@ report from the same session, add `--since N` with the first report's event.
 
 ## Task specification requirements
 
-Each task must contain:
+Use `Docs/Tasks/TEMPLATE.md`. Each task must contain:
 
 - Objective
 - Relevant files
@@ -82,7 +83,18 @@ Each task must contain:
 - Prohibited modifications
 - Acceptance criteria
 - Required tests
-- Expected handoff file
+- Stop conditions
+- A top-level `Expected handoff: <project-relative path>` line (column 0,
+  no Markdown markup, outside code fences). Every task declares a handoff,
+  including research and review tasks; "read-only" means only the handoff
+  file may be written. `agent-sync finish` links the declared handoff, and
+  an unattended launch pre-approves writing exactly that file.
+- For a review task, a top-level `Review of: <12-hex delegation id>` line,
+  so the prior report is injected as context (a claim, not proof).
+
+`delegate` prints non-blocking warnings when the handoff declaration, the
+Allowed modifications section or the Acceptance criteria section is missing;
+fix the task rather than ignoring the warnings.
 
 ## Security and coordination
 
@@ -90,7 +102,14 @@ Never include API keys or credentials in tasks.
 
 Do not bypass tool permissions.
 
-Do not launch unattended or scheduled agents.
+Unattended launch is the default (D24); opt out to an interactive session with
+`--interactive` on the CLI, or `AGENT_SYNC_INTERACTIVE=1` /
+`AGENT_SYNC_UNATTENDED=0` in the environment.
+Unattended mode runs print mode with permission prompts denied, not bypassed,
+pre-approving only `agent-sync finish` and the task's declared handoff
+file, and it requires the exact project root to be trusted in the provider
+profile. Use it only when the user explicitly asks; never set the opt-in
+yourself and never launch scheduled agents.
 
 Do not delegate recursively; a delegated session cannot delegate again.
 

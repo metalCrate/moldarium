@@ -17,12 +17,13 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-from agent_sync import cli, completion, db, hub, hub_web, review
+from agent_sync import cli, completion, db, hub, hub_web, paths, review
 from agent_sync.core import AgentSync, PAGE_LIMIT_MAX, SEARCH_TEXT_MAX
 from agent_sync.errors import AgentSyncError, DatabaseError, ValidationError
 
@@ -501,10 +502,13 @@ def server(project_root):
         thread.join(5)
 
 
-def _request(srv, method, path, headers=None):
+def _request(srv, method, path, headers=None, with_token=True):
+    merged = dict(headers or {})
+    if with_token:
+        merged.setdefault(hub_web.TOKEN_HEADER, srv.token)
     conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
     try:
-        conn.request(method, path, headers=headers or {})
+        conn.request(method, path, headers=merged)
         response = conn.getresponse()
         body = response.read()
         return response.status, dict(response.getheaders()), body
@@ -512,8 +516,10 @@ def _request(srv, method, path, headers=None):
         conn.close()
 
 
-def _json_request(srv, path, headers=None):
-    status, response_headers, body = _request(srv, "GET", path, headers)
+def _json_request(srv, path, headers=None, with_token=True):
+    status, response_headers, body = _request(
+        srv, "GET", path, headers, with_token=with_token
+    )
     return status, response_headers, json.loads(body.decode("utf-8"))
 
 
@@ -738,6 +744,253 @@ def test_server_agent_text_is_sanitized_in_json(server, project_root):
 
 
 # ---------------------------------------------------------------------------
+# TASK-011D hardening: cursor bounds, per-server token, cached resolution,
+# bounded delegation lock work
+# ---------------------------------------------------------------------------
+
+
+def test_overview_discovery_advances_in_bounded_batches(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    class Directory:
+        visited = 0
+        closed = False
+
+        def __next__(self):
+            self.visited += 1
+            return SimpleNamespace(name="unrelated")
+
+        def close(self):
+            self.closed = True
+
+    directory = Directory()
+    monkeypatch.setattr(hub.os, "scandir", lambda path: directory)
+    discovery = hub._WebLockDiscovery()
+    try:
+        limit = hub.WEB_LOCK_PROBE_LIMIT * 2
+        assert discovery.refresh(tmp_path, {}) == {}
+        assert directory.visited == limit
+        assert discovery.refresh(tmp_path, {}) == {}
+        assert directory.visited == limit * 2
+    finally:
+        discovery.close()
+    assert directory.closed
+
+
+def test_cursor_integer_bounds():
+    assert hub_web.SQLITE_INT_MAX == 2**63 - 1
+    assert hub_web._decode_cursor(
+        "events", hub_web._encode_cursor("events", hub_web.SQLITE_INT_MAX)
+    ) == hub_web.SQLITE_INT_MAX
+    for bad in (hub_web.SQLITE_INT_MAX + 1, 2**64, 10**40):
+        for kind in ("events", "tasks"):
+            with pytest.raises(ValidationError):
+                hub_web._decode_cursor(kind, hub_web._encode_cursor(kind, bad))
+
+
+def test_server_oversized_cursor_is_400_and_server_survives(server, project_root):
+    project_id = hub.project_index([project_root])[0]["id"]
+    for kind in ("events", "tasks"):
+        cursor = hub_web._encode_cursor(kind, 2**63)
+        status, _, document = _json_request(
+            server,
+            f"/api/history?project={project_id}&kind={kind}&cursor={cursor}",
+        )
+        assert status == 400 and "error" in document
+    # The connection was refused cleanly; the server keeps serving.
+    assert _json_request(server, "/api/overview")[0] == 200
+
+
+def test_server_api_requires_token(server, project_root):
+    project_id = hub.project_index([project_root])[0]["id"]
+    history = f"/api/history?project={project_id}&kind=events"
+    for path in ("/api/overview", history):
+        status, _, document = _json_request(server, path, with_token=False)
+        assert status == 401 and "error" in document
+        status, _, document = _json_request(
+            server, path, headers={hub_web.TOKEN_HEADER: "not-the-token"}
+        )
+        assert status == 401 and "error" in document
+        assert _json_request(server, path)[0] == 200
+    # A non-ASCII header value is a clean 401, never a traceback.
+    assert _request(
+        server, "GET", "/api/overview", {hub_web.TOKEN_HEADER: "tökén"}
+    )[0] == 401
+
+
+def test_server_token_is_fresh_per_server_and_never_leaks(server, project_root):
+    assert re.fullmatch(r"[A-Za-z0-9_-]{43}", server.token)
+    other = hub_web.HubServer([project_root], 0)
+    try:
+        assert other.token != server.token
+    finally:
+        other.server_close()
+    with AgentSync.open(project_root) as sync:
+        sync.publish_event(
+            {"type": "finding_reported", "summary": "leak check"},
+            author_kind="user",
+        )
+    project_id = hub.project_index([project_root])[0]["id"]
+    for path in (
+        "/api/overview",
+        f"/api/history?project={project_id}&kind=events",
+    ):
+        status, headers, body = _request(server, "GET", path)
+        assert status == 200
+        assert server.token.encode("ascii") not in body
+        assert not any(server.token in value for value in headers.values())
+
+
+def test_server_assets_do_not_require_token(server, monkeypatch):
+    monkeypatch.setattr(hub_web, "_asset_bytes", lambda name: b"/* asset */")
+    for path in ("/", "/app.css", "/app.js"):
+        assert _request(server, "GET", path, with_token=False)[0] == 200
+
+
+def test_app_js_refreshes_on_hash_token_change():
+    """L2: a pasted #t= fragment refreshes the open tab without a reload."""
+    source = hub_web._asset_bytes("app.js").decode("utf-8")
+    assert 'addEventListener("hashchange"' in source
+    assert "bootstrapToken" in source
+    # The bundle stays text-only: untrusted text never becomes markup.
+    assert ".innerHTML" not in source
+
+
+def test_server_close_snapshots_cache_against_concurrent_insertion(project_root):
+    """L1: /api/history caches its root resolution without the overview lock,
+    so server_close must iterate a snapshot of the cache, not a live view."""
+    srv = hub_web.HubServer([project_root], 0)
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingDiscovery(hub._WebLockDiscovery):
+        def close(self):
+            entered.set()
+            release.wait(10)
+            super().close()
+
+    first = BlockingDiscovery()
+    cache = srv.cache = {"slow": first, "last": hub._WebLockDiscovery()}
+    errors = []
+
+    def close_server():
+        try:
+            srv.server_close()
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            errors.append(exc)
+
+    thread = threading.Thread(target=close_server, daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(5)
+        # A concurrent /api/history resolution lands while close iterates.
+        cache["resolution"] = (None, None)
+        release.set()
+        thread.join(10)
+    finally:
+        release.set()
+        thread.join(10)
+        srv.server_close()
+    assert errors == []
+
+
+def test_server_resolution_is_cached_across_polls(server, project_root, monkeypatch):
+    project_id = hub.project_index([project_root])[0]["id"]
+    calls = []
+    real = paths._main_worktree_root
+
+    def counting(root):
+        calls.append(root)
+        return real(root)
+
+    monkeypatch.setattr(paths, "_main_worktree_root", counting)
+    for _ in range(3):
+        assert _json_request(server, "/api/overview")[0] == 200
+        assert _json_request(
+            server, f"/api/history?project={project_id}&kind=events"
+        )[0] == 200
+    # One resolution for the server's lifetime; polls and history reuse it.
+    assert len(calls) == 1
+
+
+def test_server_resolution_refreshes_when_roots_change(server, project_root, tmp_path):
+    other = tmp_path / "other"
+    _make_config(other)
+    assert len(_json_request(server, "/api/overview")[2]["projects"]) == 1
+    server.roots = [project_root, other]
+    document = _json_request(server, "/api/overview")[2]
+    assert len(document["projects"]) == 2
+    assert document["projects"][1]["db_status"] == "missing"
+
+
+def test_resolution_cache_tracks_db_override(sync, project_root, tmp_path, monkeypatch):
+    cache: dict = {}
+    assert hub.web_overview([project_root], cache=cache)["db_override"] is False
+    other = tmp_path / "other"
+    _make_config(other)
+    monkeypatch.setenv(
+        "AGENT_SYNC_DB",
+        str(project_root / ".agent-sync" / "runtime" / "state.db"),
+    )
+    document = hub.web_overview([project_root, other], cache=cache)
+    assert document["db_override"] is True
+    assert len(document["projects"]) == 1
+
+
+def test_overview_lock_work_bounded_and_live_state_fresh(
+    sync, project_root, monkeypatch
+):
+    # A large historical lock directory: 150 released ("ended") locks.
+    directory = project_root / ".agent-sync" / "runtime" / "delegations"
+    directory.mkdir(parents=True, exist_ok=True)
+    old = time.time() - 3600
+    for i in range(150):
+        path = directory / f"{i:012x}.lock"
+        path.write_bytes(b"started")
+        os.utime(path, (old - i, old - i))
+    live = completion.new_id()
+    probes = []
+    real = hub._lock_state
+
+    def counting(path):
+        probes.append(path)
+        return real(path)
+
+    cache: dict = {}
+    with completion.running(project_root, live):
+        sync.publish_event({
+            "type": "task_completed", "summary": "live report",
+            "references": [f"delegation:{live}"],
+        }, author_kind="user")
+        with monkeypatch.context() as m:
+            m.setattr(hub, "_lock_state", counting)
+            first = hub.web_overview([project_root], cache=cache)["projects"][0]
+            assert len(probes) <= hub.WEB_LOCK_PROBE_LIMIT
+            # The live (newest) lock is probed and ranked first even with
+            # a cold 150-file backlog.
+            assert first["delegations"][0]["id"] == live
+            assert first["delegations"][0]["state"] == "started_lock_held"
+            # The backlog drains within the per-poll budget, newest first.
+            for _ in range(4):
+                probes.clear()
+                hub.web_overview([project_root], cache=cache)
+                assert len(probes) <= hub.WEB_LOCK_PROBE_LIMIT
+            probes.clear()
+            hub.web_overview([project_root], cache=cache)
+            # Steady state: only the live lock is re-probed; released
+            # history is remembered and never opened again.
+            assert len(probes) == 1
+    # The held->released transition is visible without any new event.
+    probes.clear()
+    after = hub.web_overview([project_root], cache=cache)["projects"][0]
+    row = next(d for d in after["delegations"] if d["id"] == live)
+    assert row["state"] == "ended"
+    probes.clear()
+    hub.web_overview([project_root], cache=cache)
+    assert probes == []  # every lock is final now
+
+
+# ---------------------------------------------------------------------------
 # serve() lifecycle and the --serve CLI
 # ---------------------------------------------------------------------------
 
@@ -751,8 +1004,9 @@ def test_serve_prints_url_ctrl_c_exits_zero(project_root, monkeypatch, capsys):
     monkeypatch.setattr(hub_web.webbrowser, "open", lambda url: opened.append(url))
     assert hub_web.serve([project_root], open_browser=True) == 0
     out = capsys.readouterr().out
-    match = re.search(r"http://127\.0\.0\.1:(\d+)/", out)
+    match = re.search(r"http://127\.0\.0\.1:(\d+)/#t=([A-Za-z0-9_-]+)", out)
     assert match and "Ctrl+C" in out
+    # The browser is launched with the full fragment URL (the bootstrap).
     assert opened == [match.group(0)]
     # The listener was closed: the port is free again.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
@@ -814,11 +1068,22 @@ def test_cli_serve_smoke(project_root, cli_env):
         with ThreadPoolExecutor(max_workers=1) as pool:
             line = pool.submit(proc.stdout.readline).result(timeout=30)
         text = line.decode("utf-8")
-        match = re.search(r"http://127\.0\.0\.1:(\d+)/", text)
+        match = re.search(
+            r"http://127\.0\.0\.1:(\d+)/#t=([A-Za-z0-9_-]+)", text
+        )
         assert match, text
-        conn = http.client.HTTPConnection("127.0.0.1", int(match.group(1)), timeout=10)
+        port, token = int(match.group(1)), match.group(2)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         try:
+            # Loopback alone grants no API access (TASK-011D).
             conn.request("GET", "/api/overview")
+            response = conn.getresponse()
+            assert response.status == 401
+            response.read()
+            # The printed fragment bootstraps the header the API requires.
+            conn.request(
+                "GET", "/api/overview", headers={hub_web.TOKEN_HEADER: token}
+            )
             response = conn.getresponse()
             document = json.loads(response.read().decode("utf-8"))
         finally:
@@ -826,6 +1091,7 @@ def test_cli_serve_smoke(project_root, cli_env):
         assert response.status == 200
         assert document["projects"][0]["root"] == str(project_root.resolve())
         assert document["projects"][0]["activity"][0]["summary"] == "smoke"
+        assert token not in json.dumps(document)
     finally:
         proc.terminate()
         proc.wait(timeout=10)
