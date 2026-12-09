@@ -509,3 +509,31 @@ class TestValidation:
         )
         assert result.event.summary == summary
         assert sync.get_events()[0].summary == summary
+
+
+# -- knowledge anchors flow through the core API (TASK-049, D37) -------------
+
+
+class TestKnowledgeAnchors:
+    def test_snapshot_data_includes_anchor_changed(self, sync, project_root):
+        sync.register_session("claude", session_id="s1")
+        path = project_root / "src" / "a.py"
+        path.parent.mkdir(parents=True)
+        path.write_text("v1", encoding="utf-8")
+        sync.put_knowledge(
+            {
+                "id": "test.record",
+                "category": "finding",
+                "statement": "a statement",
+                "status": "hypothesis",
+                "files": ["src/a.py"],
+            },
+            expected_revision=0,
+            author_kind="user",
+        )
+        assert sync.snapshot_data("s1")["records"][0]["review_reasons"] == []
+        path.write_text("v2", encoding="utf-8")
+        records = sync.snapshot_data("s1")["records"]
+        assert records[0]["review_reasons"] == [
+            {"reason": "anchor_changed", "paths": ["src/a.py"]}
+        ]

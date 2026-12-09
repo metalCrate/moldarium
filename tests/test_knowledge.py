@@ -10,11 +10,12 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
-from agent_sync import db
+from agent_sync import db, scanner
 from agent_sync.core import AgentSync
 from agent_sync.errors import StaleWriteError, ValidationError
 from agent_sync.models import (
@@ -749,8 +750,11 @@ class TestReviewFlags:
         (project_root / "src" / "a.py").write_text("v2", encoding="utf-8")
         result = sync.detect_changes()
         assert result.status == "changed"
+        # TASK-049 (D37): the edit also breaks the content anchor recorded
+        # at write time, so anchor_changed is derived next to files_changed.
         assert sync.get_knowledge("test.record").review_reasons == [
-            {"reason": "files_changed", "event_id": result.event.event_id}
+            {"reason": "files_changed", "event_id": result.event.event_id},
+            {"reason": "anchor_changed", "paths": ["src/a.py"]},
         ]
 
     @pytest.mark.parametrize("source", ["invalidates", "published", "external"])
@@ -1560,3 +1564,293 @@ class TestCliKnowledge:
         assert proc.returncode == 1
         assert "type" in err_text(proc)
         assert "Traceback" not in err_text(proc)
+
+
+# ---------------------------------------------------------------------------
+# TASK-049 (D37, M5): content-hash evidence anchors and anchor_changed
+# ---------------------------------------------------------------------------
+
+
+def anchor_rows(sync, knowledge_id="test.record"):
+    return sync._conn.execute(
+        "SELECT revision, path, digest, recorded_at_event FROM knowledge_anchors "
+        "WHERE knowledge_id = ? ORDER BY revision, path",
+        (knowledge_id,),
+    ).fetchall()
+
+
+def write_scan_config(root: Path, scan_section) -> None:
+    data = {"schema_version": 1, "scan": scan_section}
+    (root / ".agent-sync" / "config.json").write_text(
+        json.dumps(data), encoding="utf-8"
+    )
+
+
+@contextmanager
+def lock_for_read(path: Path, monkeypatch):
+    """Make *path* unreadable: a real byte-range lock on Windows, a patched
+    ``scanner.open`` elsewhere (same pattern as test_detection.py)."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        fd = os.open(str(path), os.O_RDONLY | os.O_BINARY)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 10)
+            yield
+        finally:
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 10)
+            os.close(fd)
+    else:
+        import builtins
+
+        real_open = builtins.open
+
+        def denied(file, *args, **kwargs):
+            if os.path.normcase(os.fspath(file)) == os.path.normcase(str(path)):
+                raise PermissionError(13, "locked", str(path))
+            return real_open(file, *args, **kwargs)
+
+        with monkeypatch.context() as m:
+            m.setattr(scanner, "open", denied, raising=False)
+            yield
+
+
+def make_file(root: Path, rel: str, text: str) -> Path:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+class TestAnchors:
+    def test_write_stores_digests(self, sync, project_root):
+        make_file(project_root, "src/a.py", "v1")
+        result = put(sync, record(files=["src/a.py"]), 0, author_kind="user")
+        rows = anchor_rows(sync)
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["revision"] == 1
+        assert row["path"] == "src/a.py"
+        assert row["digest"] == scanner.file_state(project_root, "src/a.py").digest
+        assert row["digest"].startswith("sha256:")
+        assert row["recorded_at_event"] == result.record.event_id
+        assert result.record.review_reasons == []
+
+    def test_edit_flags_and_revert_clears(self, sync, project_root):
+        path = make_file(project_root, "src/a.py", "v1")
+        put(sync, record(files=["src/a.py"]), 0, author_kind="user")
+        assert sync.get_knowledge("test.record").review_reasons == []
+        path.write_text("v2", encoding="utf-8")
+        expected = [{"reason": "anchor_changed", "paths": ["src/a.py"]}]
+        assert sync.get_knowledge("test.record").review_reasons == expected
+        assert sync.list_knowledge()[0].review_reasons == expected
+        assert sync.search_knowledge("statement")[0].review_reasons == expected
+        path.write_text("v1", encoding="utf-8")  # revert
+        assert sync.get_knowledge("test.record").review_reasons == []
+
+    def test_confirmation_reanchors(self, sync, project_root):
+        path = make_file(project_root, "src/a.py", "v1")
+        put(sync, record(files=["src/a.py"]), 0, author_kind="user")
+        path.write_text("v2", encoding="utf-8")
+        assert sync.get_knowledge("test.record").review_reasons == [
+            {"reason": "anchor_changed", "paths": ["src/a.py"]}
+        ]
+        result = put(sync, record(files=["src/a.py"]), 1, author_kind="user")
+        assert result.record.revision == 2
+        assert sync.get_knowledge("test.record").review_reasons == []
+        rows = anchor_rows(sync)
+        assert [r["revision"] for r in rows] == [1, 2]
+        assert rows[0]["digest"] != rows[1]["digest"]
+        assert rows[1]["digest"] == scanner.file_state(project_root, "src/a.py").digest
+        assert rows[1]["recorded_at_event"] == result.record.event_id
+
+    def test_deleted_file_flags(self, sync, project_root):
+        path = make_file(project_root, "src/a.py", "v1")
+        put(sync, record(files=["src/a.py"]), 0, author_kind="user")
+        path.unlink()
+        assert sync.get_knowledge("test.record").review_reasons == [
+            {"reason": "anchor_changed", "paths": ["src/a.py"]}
+        ]
+
+    def test_missing_at_write_is_not_anchored(self, sync, project_root):
+        put(sync, record(files=["ghost.py"]), 0, author_kind="user")
+        assert anchor_rows(sync) == []
+        make_file(project_root, "ghost.py", "appears later")
+        # Nothing was anchored at write time, so there is nothing to compare.
+        assert sync.get_knowledge("test.record").review_reasons == []
+
+    def test_unreadable_file_never_fails_write_or_false_flags(
+        self, sync, project_root, monkeypatch
+    ):
+        a = make_file(project_root, "a.txt", "one")
+        make_file(project_root, "b.txt", "two")
+        with lock_for_read(a, monkeypatch):
+            result = put(
+                sync, record(files=["a.txt", "b.txt"]), 0, author_kind="user"
+            )
+            assert result.record.revision == 1
+            # a.txt was locked: skipped cleanly; b.txt anchored.
+            assert [r["path"] for r in anchor_rows(sync)] == ["b.txt"]
+        with lock_for_read(a, monkeypatch):
+            # a.txt has no anchor; even if it had, a locked file is skipped
+            # on read (D14), never flagged and never crashing.
+            assert sync.get_knowledge("test.record").review_reasons == []
+        # An anchored file that becomes locked keeps its last state (D14).
+        b = project_root / "b.txt"
+        b.write_text("changed", encoding="utf-8")
+        with lock_for_read(b, monkeypatch):
+            assert sync.get_knowledge("test.record").review_reasons == []
+        assert sync.get_knowledge("test.record").review_reasons == [
+            {"reason": "anchor_changed", "paths": ["b.txt"]}
+        ]
+
+    def test_readonly_verifies_without_writing(self, sync, project_root):
+        path = make_file(project_root, "src/a.py", "v1")
+        put(sync, record(files=["src/a.py"]), 0, author_kind="user")
+        write_digest = anchor_rows(sync)[0]["digest"]
+        path.write_text("v2", encoding="utf-8")
+        db_bytes = sync.db_path.read_bytes()
+        version = sync.schema_version()
+        with AgentSync.open_readonly(project_root) as ro:
+            assert ro.schema_version() == version
+            assert ro.get_knowledge("test.record").review_reasons == [
+                {"reason": "anchor_changed", "paths": ["src/a.py"]}
+            ]
+            assert ro.list_knowledge()[0].review_reasons
+            assert ro.search_knowledge("statement")[0].review_reasons
+        # The read-only open changed nothing in the database file.
+        assert sync.db_path.read_bytes() == db_bytes
+        assert sync.schema_version() == version
+        rows = anchor_rows(sync)
+        assert len(rows) == 1
+        # The anchor still holds the WRITE-time digest, not the new one.
+        assert rows[0]["digest"] == write_digest
+        assert rows[0]["digest"] != scanner.file_state(project_root, "src/a.py").digest
+
+    def test_pre_m5_readonly_database_reads_without_anchors(
+        self, tmp_path, monkeypatch
+    ):
+        root = tmp_path / "old proj"
+        monkeypatch.setattr(db, "SCHEMA_VERSION", 4)
+        monkeypatch.setattr(db, "MIGRATIONS", db.MIGRATIONS[:4])
+        with AgentSync.init(root) as old:
+            # ghost.py does not exist, so no anchor insert is attempted and
+            # the write works on the pre-M5 schema.
+            put(old, record(files=["ghost.py"]), 0, author_kind="user")
+        monkeypatch.undo()
+        make_file(root, "ghost.py", "now here")
+        with AgentSync.open_readonly(root) as ro:
+            assert ro.schema_version() == 4  # never migrated
+            rec = ro.get_knowledge("test.record")
+            assert rec.review_reasons == []  # no anchors table: no flag
+            assert ro.list_knowledge()[0].id == "test.record"
+
+    def test_windows_paths_with_spaces(self, tmp_path):
+        root = tmp_path / "my project"
+        with AgentSync.init(root) as sync:
+            make_file(root, "docs/with space.md", "v1")
+            put(
+                sync,
+                record(files=["docs\\with space.md"]),  # backslash input
+                0, author_kind="user",
+            )
+            rows = anchor_rows(sync)
+            assert rows[0]["path"] == "docs/with space.md"  # D11 "/" form
+            make_file(root, "docs/with space.md", "v2")
+            assert sync.get_knowledge("test.record").review_reasons == [
+                {"reason": "anchor_changed", "paths": ["docs/with space.md"]}
+            ]
+
+    def test_large_file_uses_stat_digest_from_config(self, sync, project_root):
+        write_scan_config(project_root, {"max_hash_bytes": 1})
+        path = make_file(project_root, "big.bin", "more than one byte")
+        put(sync, record(files=["big.bin"]), 0, author_kind="user")
+        rows = anchor_rows(sync)
+        assert rows[0]["digest"].startswith("stat:")
+        path.write_text("even more bytes now", encoding="utf-8")
+        assert sync.get_knowledge("test.record").review_reasons == [
+            {"reason": "anchor_changed", "paths": ["big.bin"]}
+        ]
+
+    def test_large_file_default_threshold(self, sync, project_root):
+        path = project_root / "huge.bin"
+        path.write_bytes(b"x" * (scanner.ScanConfig().max_hash_bytes + 1))
+        put(sync, record(files=["huge.bin"]), 0, author_kind="user")
+        rows = anchor_rows(sync)
+        assert rows[0]["digest"].startswith("stat:")
+        assert sync.get_knowledge("test.record").review_reasons == []
+
+    def test_flag_order_and_sorted_paths(self, sync, project_root, sessions):
+        make_file(project_root, "b.py", "b1")
+        make_file(project_root, "a.py", "a1")
+        put(
+            sync,
+            record(id="target.rec", files=["b.py", "a.py"]),
+            0, author_kind="user",
+        )
+        put(sync, record(contradicts=["target.rec"]), 0, session_id="s1")
+        inv = sync.publish_event(
+            {"type": "issue_discovered", "summary": "x",
+             "invalidates": ["target.rec"]}
+        )
+        changed = sync.publish_event(
+            {"type": "implementation_changed", "summary": "x",
+             "changed_files": ["a.py"]},
+            author_kind="user",
+        )
+        make_file(project_root, "b.py", "b2")
+        make_file(project_root, "a.py", "a2")
+        assert sync.get_knowledge("target.rec").review_reasons == [
+            {"reason": "disputed"},
+            {"reason": "invalidated_by_event", "event_id": inv.event.event_id},
+            {"reason": "files_changed", "event_id": changed.event.event_id},
+            {"reason": "anchor_changed", "paths": ["a.py", "b.py"]},
+        ]
+
+    def test_conflicts_carry_anchor_flags(self, sync, project_root, sessions):
+        make_file(project_root, "a.py", "v1")
+        put(
+            sync, record(id="a.one", files=["a.py"]), 0, author_kind="user"
+        )
+        put(sync, record(id="b.two", contradicts=["a.one"]), 0, session_id="s1")
+        make_file(project_root, "a.py", "v2")
+        conflicts = sync.list_conflicts()
+        assert len(conflicts) == 1
+        # a.one is the dispute TARGET and has the broken anchor; b.two
+        # contradicts it but is not itself disputed.
+        assert conflicts[0].a.review_reasons == [
+            {"reason": "disputed"},
+            {"reason": "anchor_changed", "paths": ["a.py"]},
+        ]
+        assert conflicts[0].b.review_reasons == []
+
+    def test_import_does_not_reanchor(self, sync, sessions, tmp_path):
+        make_file(sync.root, "src/a.py", "original")
+        put(
+            sync,
+            record(id="a.one", status="observed", evidence=["e"],
+                   files=["src/a.py"]),
+            0, session_id="s1",
+        )
+        path = sync.export_knowledge()
+        fresh = tmp_path / "fresh"
+        with AgentSync.init(fresh) as sync2:
+            make_file(fresh, "src/a.py", "different content")
+            assert sync2.import_knowledge(path) == 1
+            # Import preserves history; it does not anchor current files.
+            assert anchor_rows(sync2, "a.one") == []
+            assert sync2.get_knowledge("a.one").review_reasons == []
+
+    def test_anchor_flag_never_changes_the_record(self, sync, project_root):
+        path = make_file(project_root, "src/a.py", "v1")
+        put(sync, record(files=["src/a.py"]), 0, author_kind="user")
+        before = sync.get_knowledge("test.record")
+        path.write_text("v2", encoding="utf-8")
+        after = sync.get_knowledge("test.record")
+        assert after.revision == before.revision
+        assert after.statement == before.statement
+        assert after.status == before.status
+        assert after.event_id == before.event_id
+        assert after.review_reasons == [
+            {"reason": "anchor_changed", "paths": ["src/a.py"]}
+        ]

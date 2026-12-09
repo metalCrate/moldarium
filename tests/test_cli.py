@@ -14,6 +14,8 @@ from pathlib import Path
 import pytest
 
 import agent_sync
+from agent_sync import knowledge_index
+from agent_sync.core import AgentSync
 
 UNICODE_SUMMARY = "Ünïcödé 测试 🚀 — café"
 
@@ -374,3 +376,407 @@ class TestDelegateSourceHelp:
         assert proc.returncode == 0
         text = proc.stdout.decode("utf-8")
         assert "--source" in text and "self-reported" in text
+
+
+def _seed(project_root):
+    """One record and one authoritative doc mentioning 'decoder'."""
+    with AgentSync.open(project_root) as sync:
+        sync.put_knowledge(
+            {"id": "arch.decoder", "category": "decision",
+             "statement": "The decoder rejects unknown fields", "status": "proposed"},
+            expected_revision=0, author_kind="user",
+        )
+    docs = project_root / "Docs"
+    docs.mkdir(parents=True, exist_ok=True)
+    (docs / "Architecture.md").write_text(
+        "# Architecture\nThe decoder rejects unknown fields.\n", encoding="utf-8"
+    )
+
+
+class TestIndexCommand:
+    """TASK-047: agent-sync index [--rebuild] [--check] [--json] (D34)."""
+
+    def test_index_build_json(self, cli, project_root):
+        _seed(project_root)
+        data = out_json(cli("index", "--json"))
+        assert set(data) == {
+            "indexed", "updated", "unchanged", "removed", "total", "fts5"
+        }
+        assert data["indexed"] == data["total"] > 0
+        with AgentSync.open(project_root) as sync:
+            assert knowledge_index.index_path(sync).is_file()
+
+    def test_index_incremental_then_rebuild(self, cli, project_root):
+        _seed(project_root)
+        out_json(cli("index", "--json"))
+        second = out_json(cli("index", "--json"))
+        assert second["indexed"] == 0
+        assert second["unchanged"] == second["total"]
+        rebuilt = out_json(cli("index", "--rebuild", "--json"))
+        assert rebuilt["indexed"] == rebuilt["total"]
+        assert rebuilt["unchanged"] == 0
+        assert rebuilt["total"] == second["total"]
+
+    def test_index_check_json(self, cli, project_root):
+        _seed(project_root)
+        out_json(cli("index", "--json"))
+        data = out_json(cli("index", "--check", "--json"))
+        assert data["exists"] is True
+        assert data["stale"] == data["missing"] == data["orphaned"] == 0
+        assert data["total_expected"] > 0
+
+    def test_index_check_without_index_creates_nothing(self, cli, project_root):
+        _seed(project_root)
+        with AgentSync.open(project_root) as sync:
+            path = knowledge_index.index_path(sync)
+        assert not path.exists()
+        data = out_json(cli("index", "--check", "--json"))
+        assert data["exists"] is False
+        assert data["missing"] == data["total_expected"]
+        assert not path.exists()  # --check never creates index.db
+
+    def test_index_human_output(self, cli, project_root):
+        _seed(project_root)
+        proc = cli("index")
+        assert proc.returncode == 0, err_text(proc)
+        assert b"total" in proc.stdout
+        proc = cli("index", "--check")
+        assert proc.returncode == 0
+        assert b"stale" in proc.stdout
+
+    def test_index_not_initialized_exit_3(self, tmp_path, run_cli):
+        (tmp_path / ".git").mkdir()
+        proc = run_cli(["index"], tmp_path)
+        assert proc.returncode == 3, err_text(proc)
+
+
+class TestKnowledgeSearchIndex:
+    """TASK-047: knowledge search --all-docs/--limit and default compatibility."""
+
+    def test_default_search_no_index_keeps_record_format(self, cli, project_root):
+        _seed(project_root)
+        data = out_json(cli("knowledge", "search", "decoder", "--json"))
+        assert "records" in data and "hits" not in data
+        assert [r["id"] for r in data["records"]] == ["arch.decoder"]
+        assert data["records"][0]["revision"] == 1
+
+    def test_default_search_with_index_keeps_record_format(self, cli, project_root):
+        _seed(project_root)
+        out_json(cli("index", "--json"))
+        data = out_json(cli("knowledge", "search", "decoder", "--json"))
+        assert "records" in data and "hits" not in data
+        assert [r["id"] for r in data["records"]] == ["arch.decoder"]
+        # Full record shape preserved (statement/status/revision present).
+        rec = data["records"][0]
+        assert rec["statement"] == "The decoder rejects unknown fields"
+        assert rec["status"] == "proposed"
+
+    def test_default_search_human_format(self, cli, project_root):
+        _seed(project_root)
+        out_json(cli("index", "--json"))
+        proc = cli("knowledge", "search", "decoder")
+        assert proc.returncode == 0, err_text(proc)
+        text = proc.stdout.decode("utf-8")
+        assert "1 record(s)" in text
+        assert "arch.decoder r1 (proposed):" in text
+
+    def test_all_docs_returns_ranked_hits(self, cli, project_root):
+        _seed(project_root)
+        out_json(cli("index", "--json"))
+        data = out_json(cli("knowledge", "search", "decoder", "--all-docs", "--json"))
+        assert data["mode"] == "fts5"
+        assert data["query"] == "decoder"
+        refs = {h["source_ref"] for h in data["hits"]}
+        assert "arch.decoder" in refs
+        assert "Docs/Architecture.md" in refs
+        for hit in data["hits"]:
+            assert set(hit) == {
+                "source_kind", "source_ref", "title", "status", "digest",
+                "score", "snippet",
+            }
+
+    def test_all_docs_limit(self, cli, project_root):
+        _seed(project_root)
+        out_json(cli("index", "--json"))
+        data = out_json(
+            cli("knowledge", "search", "decoder", "--all-docs", "--limit", "1", "--json")
+        )
+        assert len(data["hits"]) == 1
+
+    def test_all_docs_fallback_without_index(self, cli, project_root):
+        _seed(project_root)
+        data = out_json(cli("knowledge", "search", "decoder", "--all-docs", "--json"))
+        assert data["mode"] == "fallback"
+        refs = {h["source_ref"] for h in data["hits"]}
+        assert "arch.decoder" in refs
+
+    def test_all_docs_human_output(self, cli, project_root):
+        _seed(project_root)
+        out_json(cli("index", "--json"))
+        proc = cli("knowledge", "search", "decoder", "--all-docs")
+        assert proc.returncode == 0, err_text(proc)
+        assert b"hit(s)" in proc.stdout
+
+    def test_special_query_all_docs_no_error(self, cli, project_root):
+        _seed(project_root)
+        out_json(cli("index", "--json"))
+        proc = cli("knowledge", "search", "NEAR(decode*)", "--all-docs", "--json")
+        assert proc.returncode == 0, err_text(proc)
+        assert "hits" in out_json(proc)
+
+    def test_guide_documents_index_and_all_docs(self, cli):
+        proc = cli("guide")
+        assert proc.returncode == 0
+        text = proc.stdout.decode("utf-8")
+        assert "agent-sync index" in text
+        assert "--all-docs" in text
+        assert "--rebuild" in text and "--check" in text
+
+
+PROMOTE_HANDOFF = "Docs/Handoffs/TASK-050-demo.md"
+PROMOTE_TEXT = (
+    "# Demo handoff\n\n"
+    "## Knowledge to record\n\n"
+    "- [decision] The decoder rejects unknown fields.\n"
+    "- [fact] Paths are stored project-relative.\n"
+)
+
+
+def _write_promote_handoff(project_root, text=PROMOTE_TEXT):
+    path = project_root / PROMOTE_HANDOFF
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode("utf-8"))
+    return path
+
+
+class TestKnowledgePromote:
+    """TASK-050: agent-sync knowledge promote PATH [--apply] [--max N] (D36)."""
+
+    def test_dry_run_default_writes_nothing(self, cli, project_root):
+        _write_promote_handoff(project_root)
+        data = out_json(cli("knowledge", "promote", PROMOTE_HANDOFF, "--json"))
+        assert set(data) == {
+            "handoff", "candidates", "duplicates", "actionable", "truncated"
+        }
+        assert data["handoff"] == PROMOTE_HANDOFF
+        assert len(data["candidates"]) == 2
+        assert data["actionable"] == 2
+        assert data["duplicates"] == data["truncated"] == 0
+        for candidate in data["candidates"]:
+            assert candidate["duplicate_of"] is None
+            assert candidate["evidence_path"] == PROMOTE_HANDOFF
+            assert "fingerprint" in candidate and "similar" in candidate
+        # Nothing written: no records, no index.db.
+        listed = out_json(cli("knowledge", "list", "--json"))
+        assert listed["records"] == []
+        with AgentSync.open(project_root) as sync:
+            assert not knowledge_index.index_path(sync).exists()
+
+    def test_dry_run_bom_and_fences(self, cli, project_root):
+        text = (
+            "```markdown\n## Knowledge to record\n- fenced fake\n```\n"
+            "## Knowledge to record\n- real statement\n"
+        )
+        path = project_root / PROMOTE_HANDOFF
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
+        data = out_json(cli("knowledge", "promote", PROMOTE_HANDOFF, "--json"))
+        assert [c["statement"] for c in data["candidates"]] == ["real statement"]
+
+    def test_apply_writes_proposed_then_idempotent(self, cli, project_root):
+        _write_promote_handoff(project_root)
+        out_json(cli("session", "start", "--agent", "test", "--id", "s1", "--json"))
+        env = {"AGENT_SYNC_SESSION": "s1"}
+        first = out_json(
+            cli("knowledge", "promote", PROMOTE_HANDOFF, "--apply", "--json", env=env)
+        )
+        assert first["written"] == 2
+        records = out_json(cli("knowledge", "list", "--json"))["records"]
+        assert len(records) == 2
+        for record in records:
+            assert record["status"] == "proposed"
+            assert record["evidence"] == [PROMOTE_HANDOFF]
+        second = out_json(
+            cli("knowledge", "promote", PROMOTE_HANDOFF, "--apply", "--json", env=env)
+        )
+        assert second["written"] == 0
+        assert second["duplicates"] == 2
+        assert len(out_json(cli("knowledge", "list", "--json"))["records"]) == 2
+
+    def test_apply_explicit_session_flag(self, cli, project_root):
+        _write_promote_handoff(project_root)
+        out_json(cli("session", "start", "--agent", "test", "--id", "s2", "--json"))
+        data = out_json(
+            cli(
+                "knowledge", "promote", PROMOTE_HANDOFF, "--apply",
+                "--session", "s2", "--json",
+            )
+        )
+        assert data["written"] == 2
+
+    def test_dry_run_flags_duplicates_and_similar(self, cli, project_root):
+        _seed(project_root)  # arch.decoder: The decoder rejects unknown fields
+        _write_promote_handoff(project_root)
+        out_json(cli("index", "--json"))
+        data = out_json(cli("knowledge", "promote", PROMOTE_HANDOFF, "--json"))
+        assert data["duplicates"] == 1
+        assert data["actionable"] == 1
+        first = data["candidates"][0]
+        assert first["duplicate_of"] == "arch.decoder"
+        assert any(s["id"] == "arch.decoder" for s in first["similar"])
+        # The dry run with an existing index still writes nothing.
+        assert len(out_json(cli("knowledge", "list", "--json"))["records"]) == 1
+
+    def test_max_caps_drafts(self, cli, project_root):
+        _write_promote_handoff(project_root)
+        data = out_json(
+            cli("knowledge", "promote", PROMOTE_HANDOFF, "--max", "1", "--json")
+        )
+        assert len(data["candidates"]) == 1
+        assert data["truncated"] == 1
+        out_json(cli("session", "start", "--agent", "test", "--id", "s3", "--json"))
+        applied = out_json(
+            cli(
+                "knowledge", "promote", PROMOTE_HANDOFF, "--apply", "--max", "1",
+                "--json", env={"AGENT_SYNC_SESSION": "s3"},
+            )
+        )
+        assert applied["written"] == 1
+        assert len(out_json(cli("knowledge", "list", "--json"))["records"]) == 1
+
+    def test_no_section_zero_candidates(self, cli, project_root):
+        _write_promote_handoff(project_root, "# Handoff\n\nNothing to record.\n")
+        data = out_json(cli("knowledge", "promote", PROMOTE_HANDOFF, "--json"))
+        assert data["candidates"] == []
+        assert data["duplicates"] == data["actionable"] == data["truncated"] == 0
+
+    def test_human_output(self, cli, project_root):
+        _write_promote_handoff(project_root)
+        proc = cli("knowledge", "promote", PROMOTE_HANDOFF)
+        assert proc.returncode == 0, err_text(proc)
+        text = proc.stdout.decode("utf-8")
+        assert "dry run" in text and "2 candidate(s)" in text
+        out_json(cli("session", "start", "--agent", "test", "--id", "s4", "--json"))
+        proc = cli(
+            "knowledge", "promote", PROMOTE_HANDOFF, "--apply",
+            env={"AGENT_SYNC_SESSION": "s4"},
+        )
+        assert proc.returncode == 0, err_text(proc)
+        assert b"wrote 2 draft(s) as proposed" in proc.stdout
+
+    def test_missing_file_exit_1(self, cli):
+        proc = cli("knowledge", "promote", "Docs/Handoffs/nope.md")
+        assert proc.returncode == 1
+        assert err_text(proc).startswith("error: ")
+        assert len(err_text(proc).splitlines()) == 1
+
+    def test_outside_project_exit_1(self, cli, tmp_path):
+        outside = tmp_path / "outside.md"
+        outside.write_text("## Knowledge to record\n- a statement\n", encoding="utf-8")
+        proc = cli("knowledge", "promote", str(outside))
+        assert proc.returncode == 1
+        assert "outside the project" in err_text(proc)
+
+    def test_apply_without_session_exit_1(self, cli, project_root):
+        _write_promote_handoff(project_root)
+        proc = cli("knowledge", "promote", PROMOTE_HANDOFF, "--apply")
+        assert proc.returncode == 1
+        assert "Traceback" not in err_text(proc)
+        assert out_json(cli("knowledge", "list", "--json"))["records"] == []
+
+    def test_max_must_be_positive_exit_2(self, cli, project_root):
+        _write_promote_handoff(project_root)
+        proc = cli("knowledge", "promote", PROMOTE_HANDOFF, "--max", "0")
+        assert proc.returncode == 2
+
+    def test_not_initialized_exit_3(self, tmp_path, run_cli):
+        (tmp_path / ".git").mkdir()
+        proc = run_cli(["knowledge", "promote", "handoff.md"], tmp_path)
+        assert proc.returncode == 3, err_text(proc)
+
+    def test_guide_documents_promote(self, cli):
+        proc = cli("guide")
+        assert proc.returncode == 0
+        text = proc.stdout.decode("utf-8")
+        assert "agent-sync knowledge promote" in text
+        assert "--apply" in text and "Knowledge to record" in text
+
+
+class TestProgressCommand:
+    """TASK-052: agent-sync progress MESSAGE [--phase P] [--session ID]
+    [--project DIR] [--json] — a milestone, never a completion report."""
+
+    ENV = {
+        "AGENT_SYNC_DELEGATION": "0123456789ab",
+        "AGENT_SYNC_TASK": "Docs/Tasks/T.md",
+    }
+
+    def test_progress_json(self, cli):
+        event = out_json(cli(
+            "progress", "halfway", "--phase", "testing", "--json", env=self.ENV
+        ))
+        assert event["type"] == "message_sent"
+        assert event["priority"] == "low"
+        assert event["summary"] == "halfway"
+        assert event["references"] == [
+            "Docs/Tasks/T.md", "delegation:0123456789ab",
+            "kind:progress", "phase:testing",
+        ]
+
+    def test_progress_human_output(self, cli):
+        proc = cli("progress", "milestone", env=self.ENV)
+        assert proc.returncode == 0, proc.stderr
+        assert b"progress recorded as event" in proc.stdout
+
+    def test_progress_unicode(self, cli):
+        event = out_json(cli("progress", UNICODE_SUMMARY, "--json", env=self.ENV))
+        assert event["summary"] == UNICODE_SUMMARY
+
+    def test_progress_without_delegation_exit_1(self, cli):
+        # Explicitly blank: the outer environment may itself be delegated.
+        env = {"AGENT_SYNC_DELEGATION": "", "AGENT_SYNC_TASK": ""}
+        proc = cli("progress", "x", env=env)
+        assert proc.returncode == 1
+        assert b"delegate" in proc.stderr
+
+    def test_progress_blank_message_exit_1(self, cli):
+        proc = cli("progress", "   ", env=self.ENV)
+        assert proc.returncode == 1
+        assert b"message" in proc.stderr
+
+    def test_progress_overlong_message_exit_1(self, cli):
+        proc = cli("progress", "x" * 501, env=self.ENV)
+        assert proc.returncode == 1
+        assert b"500" in proc.stderr
+
+    def test_progress_invalid_phase_exit_2(self, cli):
+        proc = cli("progress", "x", "--phase", "done", env=self.ENV)
+        assert proc.returncode == 2
+
+    def test_progress_does_not_end_the_task(self, cli):
+        assert cli("progress", "m", env=self.ENV).returncode == 0
+        proc = cli("wait", "0123456789ab", "--timeout", "0.01")
+        assert proc.returncode == 1 and b"No report yet" in proc.stdout
+
+    def test_progress_project_flag(self, cli, project_root, tmp_path):
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        event = out_json(cli(
+            "progress", "m", "--project", str(project_root), "--json",
+            env=self.ENV, cwd=elsewhere,
+        ))
+        assert event["references"][0] == "Docs/Tasks/T.md"
+
+    def test_progress_session_flag(self, cli):
+        assert cli("session", "start", "--agent", "a", "--id", "p1").returncode == 0
+        event = out_json(cli(
+            "progress", "m", "--session", "p1", "--json", env=self.ENV
+        ))
+        assert event["author"]["session_id"] == "p1"
+
+    def test_guide_documents_progress(self, cli):
+        proc = cli("guide")
+        assert proc.returncode == 0
+        text = proc.stdout.decode("utf-8")
+        assert "agent-sync progress" in text
+        assert "kind:progress" in text

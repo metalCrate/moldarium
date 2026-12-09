@@ -60,12 +60,31 @@ SessionStart hook); the commands below pick it up automatically, or take
    agent-sync knowledge get arch.decoder
    agent-sync knowledge get arch.decoder --history
    agent-sync knowledge search decoder
+   agent-sync knowledge search decoder --all-docs --limit 5
+   Search records and indexed project Markdown together with --all-docs
+   (BM25-ranked when the index exists, substring fallback otherwise).
+   Build the derived, disposable recall index (index.db beside state.db, D34):
+   agent-sync index
+   agent-sync index --rebuild
+   agent-sync index --check
+   index updates incrementally by content digest; --rebuild recreates it and
+   --check reports stale/missing/orphaned entries without writing anything.
+   Losing index.db loses nothing: search falls back to substring when it is
+   absent or FTS5 is unavailable. Read-only callers never create or write it.
    Write a whole record; --expected-revision 0 creates, otherwise name the
    current revision:
    agent-sync knowledge put record.json --expected-revision 0
    agent-sync knowledge put record.json --expected-revision 3
    Only the user may accept a record:
    agent-sync knowledge accept arch.decoder --expected-revision 3 --as-user
+   Propose drafts from a handoff's "## Knowledge to record" section (D36):
+   agent-sync knowledge promote Docs/Handoffs/TASK-001.md
+   agent-sync knowledge promote Docs/Handoffs/TASK-001.md --apply --max 5
+   Dry run by default (read-only, writes nothing); --apply creates
+   non-duplicate candidates as proposed with the handoff as evidence, never
+   accepted, and is idempotent on re-run. Exact normalized duplicates are
+   flagged and similar records from the index attached for human review;
+   --max N caps drafts per run (default 10). --json prints the proposal.
    Version-controlled export, and import into a fresh store:
    agent-sync knowledge export
    agent-sync knowledge import records.json --as-user
@@ -129,6 +148,7 @@ SessionStart hook); the commands below pick it up automatically, or take
    agent-sync wait 0123456789ab
    agent-sync finish "Added the parser; all tests pass"
    agent-sync finish "Done" --file src/parser.py --verification-file verify.json
+   agent-sync progress "Required tests pass; writing the handoff" --phase testing
    agent-sync skill install
    agent-sync skill uninstall
    agent-sync skill install --agent codex
@@ -144,8 +164,8 @@ SessionStart hook); the commands below pick it up automatically, or take
    Claude's auto permissions: a safety checker decides what may run, and
    nothing prompts. With a third-party model the checker probably runs on that
    model too. Use --strict (or AGENT_SYNC_STRICT=1) for reviews and research:
-   only the user's existing approved rules, agent-sync finish, and the
-   declared handoff write are allowed. The exact project root must be trusted
+   only the user's existing approved rules, agent-sync finish/progress, and
+   the declared handoff write are allowed. The exact project root must be trusted
    in the provider's Claude profile or the delegation fails closed. Pass --interactive (or
    AGENT_SYNC_INTERACTIVE=1 / AGENT_SYNC_UNATTENDED=0) to opt out to an
    interactive session. skill install --force replaces
@@ -165,6 +185,10 @@ SessionStart hook); the commands below pick it up automatically, or take
    the declaration). The handoff must be a readable file inside the project.
    --file PATH (repeatable) and --verification-file FILE add changed files
    and a self-reported verification object to the same task_completed event.
+   progress MESSAGE [--phase exploring|implementing|testing|reporting|blocked]
+   records a self-reported milestone from a delegated session: one
+   low-priority message_sent event tagged kind:progress. It never ends the
+   task and never wakes wait; only finish reports completion.
    Other local agents such as Codex delegate through the stdio MCP server
    that mcp runs (tools list_models, delegate, wait). mcp --config prints the
    table for the user's ~/.codex/config.toml and changes nothing; mcp
@@ -344,6 +368,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--all", action="store_true",
         help="include superseded and invalidated records",
     )
+    k_search.add_argument(
+        "--all-docs", action="store_true",
+        help="search records and indexed project Markdown together (ranked)",
+    )
+    k_search.add_argument(
+        "--limit", type=int, default=None, metavar="N",
+        help="maximum hits (default: all records; 10 with --all-docs)",
+    )
 
     k_put = knowledge_sub.add_parser(
         "put", parents=[common, session_flag], help="write a whole record revision",
@@ -392,10 +424,41 @@ def _build_parser() -> argparse.ArgumentParser:
         help="required: import acts as the user",
     )
 
+    k_promote = knowledge_sub.add_parser(
+        "promote", parents=[common, session_flag],
+        help="propose draft records from a handoff (D36); dry run by default",
+        allow_abbrev=False,
+    )
+    k_promote.add_argument(
+        "path", metavar="PATH", help="handoff file inside the project"
+    )
+    k_promote.add_argument(
+        "--apply", action="store_true",
+        help="write non-duplicate drafts as proposed (default: read-only dry run)",
+    )
+    k_promote.add_argument(
+        "--max", type=int, default=10, metavar="N",
+        help="maximum drafts per run (default: 10)",
+    )
+
     sub.add_parser(
         "conflicts", parents=[common],
         help="list disagreements between active records",
         allow_abbrev=False,
+    )
+
+    p_index = sub.add_parser(
+        "index", parents=[common],
+        help="build or refresh the derived full-text recall index (D34)",
+        allow_abbrev=False,
+    )
+    p_index.add_argument(
+        "--rebuild", action="store_true",
+        help="recreate index.db from scratch instead of updating by digest",
+    )
+    p_index.add_argument(
+        "--check", action="store_true",
+        help="report stale/missing/orphaned entries; read-only, writes nothing",
     )
 
     p_hooks = sub.add_parser(
@@ -511,6 +574,27 @@ def _build_parser() -> argparse.ArgumentParser:
         "--verification-file", default=None, metavar="FILE",
         help="JSON file (or -) with a verification object: status, "
              "tests_passed, tests_failed, tests_not_run (self-reported)",
+    )
+    p_finish.add_argument(
+        "--blocked", action="store_true",
+        help="mark this delegation report as blocked (records outcome:blocked)",
+    )
+
+    from .completion import PROGRESS_PHASES
+
+    p_progress = sub.add_parser(
+        "progress", parents=[common, session_flag],
+        help="report a milestone from a delegated session (does not end the task)",
+        allow_abbrev=False,
+    )
+    p_progress.add_argument("message", metavar="MESSAGE")
+    p_progress.add_argument(
+        "--phase", default=None, choices=PROGRESS_PHASES,
+        help="optional self-reported phase of the work",
+    )
+    p_progress.add_argument(
+        "--project", default=None, metavar="DIR",
+        help="project directory (default: the AgentSync root, else cwd)",
     )
 
     p_wait = sub.add_parser(
@@ -825,13 +909,53 @@ def _dispatch_knowledge(sync: AgentSync, args: argparse.Namespace) -> None:
                         f"{revision.timestamp} by {who}: {revision.statement}"
                     )
     elif command == "search":
-        records = sync.search_knowledge(args.query, include_inactive=args.all)
-        if args.json:
-            _print_json({"records": [r.to_json() for r in records]})
+        from . import knowledge_index
+
+        if args.all_docs:
+            # Ranked recall over records and indexed project Markdown (D34).
+            limit = args.limit if args.limit is not None else 10
+            result = knowledge_index.search_index(
+                sync, sync.root, args.query, limit=limit, kind=None
+            )
+            if args.json:
+                _print_json(result)
+            else:
+                print(f"{len(result['hits'])} hit(s) [{result['mode']}]")
+                for hit in result["hits"]:
+                    label = hit["status"] or "doc"
+                    print(
+                        f"{hit['source_kind']} {hit['source_ref']} ({label}): "
+                        f"{hit['title']}"
+                    )
+                    if hit["snippet"]:
+                        print(f"  {hit['snippet']}")
         else:
-            print(f"{len(records)} record(s)")
-            for record in records:
-                print(_knowledge_line(record))
+            # Record search keeps the existing output shape. When the index
+            # exists it supplies BM25-ranked active record ids; otherwise (or
+            # with --all, which the active-only index cannot serve) fall back
+            # to the live substring search.
+            records = None
+            if not args.all:
+                path = knowledge_index.index_path(sync)
+                if path.is_file() and knowledge_index.fts5_available():
+                    result = knowledge_index.search_index(
+                        sync, sync.root, args.query, limit=args.limit, kind="record"
+                    )
+                    if result["mode"] == "fts5":
+                        by_id = {r.id: r for r in sync.list_knowledge()}
+                        records = [
+                            by_id[hit["source_ref"]]
+                            for hit in result["hits"]
+                            if hit["source_ref"] in by_id
+                        ]
+            if records is None:
+                records = sync.search_knowledge(args.query, include_inactive=args.all)
+            if args.json:
+                _print_json({"records": [r.to_json() for r in records]})
+            else:
+                print(f"{len(records)} record(s)")
+                for record in records:
+                    print(_knowledge_line(record))
     elif command == "put":
         if args.as_user and args.session:
             raise UsageError("--as-user cannot be combined with --session")
@@ -885,6 +1009,86 @@ def _resolve_session(args: argparse.Namespace) -> str:
     if not sid:
         raise UsageError("no session: pass --session ID or set AGENT_SYNC_SESSION")
     return sid
+
+
+def _dispatch_progress(args: argparse.Namespace) -> int:
+    """progress MESSAGE [--phase P] [--session ID] [--project DIR] [--json]
+    (TASK-052): one low-priority self-reported milestone from a delegated
+    session. Never a completion report, so ``wait`` keeps waiting."""
+    from . import completion
+
+    start = Path(args.project).expanduser() if args.project else None
+    with AgentSync.open(start) as sync:
+        sid = args.session or os.environ.get("AGENT_SYNC_SESSION") or None
+        event = completion.progress(sync, args.message, sid, phase=args.phase)
+    if args.json:
+        _print_json(event.to_json())
+    else:
+        print(f"progress recorded as event {event.event_id}")
+    return 0
+
+
+def _dispatch_promote(args: argparse.Namespace) -> int:
+    """knowledge promote PATH [--apply] [--max N] [--json] (D36).
+
+    The dry run opens the database strictly read-only (never migrates, never
+    creates index.db); --apply opens it writable and creates only proposed
+    drafts. Acceptance stays the user's decision (D10).
+    """
+    from . import knowledge_promote
+    from .db import SCHEMA_VERSION
+
+    if args.max < 1:
+        raise UsageError("promote: --max must be a positive integer")
+    root = find_root()
+    path = Path(args.path)
+    if args.apply:
+        with AgentSync.open(root) as sync:
+            sid = args.session or os.environ.get("AGENT_SYNC_SESSION") or None
+            result = knowledge_promote.apply_promotions(
+                sync, sync.root, path, max_drafts=args.max, session_id=sid
+            )
+    else:
+        with AgentSync.open_readonly(root) as sync:
+            version = sync.schema_version()
+            if version != SCHEMA_VERSION:
+                raise AgentSyncError(
+                    f"database schema version {version} does not match the "
+                    f"supported version {SCHEMA_VERSION}; run a normal "
+                    "agent-sync command (e.g. 'agent-sync status') to migrate "
+                    "— the promote dry run never migrates"
+                )
+            result = knowledge_promote.propose_promotions(
+                sync, sync.root, path, max_drafts=args.max
+            )
+    if args.json:
+        _print_json(result)
+        return 0
+    mode = "apply" if args.apply else "dry run"
+    print(
+        f"{result['handoff']} ({mode}): {len(result['candidates'])} candidate(s), "
+        f"{result['duplicates']} duplicate(s), {result['actionable']} actionable, "
+        f"{result['truncated']} truncated"
+    )
+    if args.apply:
+        print(
+            f"wrote {result['written']} draft(s) as proposed; "
+            "acceptance is the user's decision (D10)"
+        )
+    for candidate in result["candidates"]:
+        if args.apply and not candidate["written"]:
+            print(f"  skipped {candidate['id']}: {candidate['skip_reason']}")
+            continue
+        prefix = "wrote " if args.apply else ""
+        print(
+            f"  {prefix}{candidate['id']} ({candidate['category']}): "
+            f"{candidate['statement']}"
+        )
+        if candidate["duplicate_of"] is not None:
+            print(f"    duplicate of: {candidate['duplicate_of']}")
+        for similar in candidate["similar"]:
+            print(f"    similar: {similar['id']} (score {similar['score']:.3f})")
+    return 0
 
 
 def _read_event_json(source: str) -> object:
@@ -1184,6 +1388,12 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "hub":
         return _dispatch_hub(args)
 
+    if args.command == "knowledge" and args.knowledge_command == "promote":
+        return _dispatch_promote(args)
+
+    if args.command == "progress":
+        return _dispatch_progress(args)
+
     with AgentSync.open() as sync:
         if args.command == "review":
             return _dispatch_review(sync, args)
@@ -1305,6 +1515,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                     if args.files else None
                 ),
                 verification=verification,
+                blocked=args.blocked,
             )
             if args.json:
                 _print_json(event.to_json())
@@ -1358,6 +1569,37 @@ def _dispatch(args: argparse.Namespace) -> int:
                     )
                     print(f"  {conflict.a.id}: {conflict.a.statement}")
                     print(f"  {conflict.b.id}: {conflict.b.statement}")
+        elif args.command == "index":
+            from . import knowledge_index
+
+            if args.check:
+                stats = knowledge_index.check_index(sync, sync.root)
+                if args.json:
+                    _print_json(stats)
+                elif not stats["exists"]:
+                    print("index.db does not exist; run: agent-sync index")
+                    print(f"expected entries: {stats['total_expected']}")
+                else:
+                    print(
+                        f"stale: {stats['stale']}  missing: {stats['missing']}  "
+                        f"orphaned: {stats['orphaned']}  "
+                        f"expected: {stats['total_expected']}"
+                    )
+                    print(f"fts5: {'yes' if stats['fts5'] else 'no (substring fallback)'}")
+            else:
+                stats = knowledge_index.index_project(
+                    sync, sync.root, rebuild=args.rebuild
+                )
+                if args.json:
+                    _print_json(stats)
+                else:
+                    print(
+                        f"indexed {stats['indexed']} new, {stats['updated']} updated, "
+                        f"{stats['unchanged']} unchanged, {stats['removed']} removed; "
+                        f"total {stats['total']}"
+                    )
+                    print(f"fts5: {'yes' if stats['fts5'] else 'no (substring fallback)'}")
+                    print(f"index: {knowledge_index.index_path(sync)}")
     return 0
 
 

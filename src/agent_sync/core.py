@@ -762,10 +762,11 @@ class AgentSync:
             expected_revision=expected_revision,
             session_id=session_id,
             author_kind=author_kind,
+            root=self.root,
         )
 
     def get_knowledge(self, id: str) -> KnowledgeRecord:
-        return knowledge.get_knowledge(self._conn, id)
+        return knowledge.get_knowledge(self._conn, id, root=self.root)
 
     def knowledge_history(self, id: str) -> list[KnowledgeRevision]:
         return knowledge.knowledge_history(self._conn, id)
@@ -784,17 +785,18 @@ class AgentSync:
             category=category,
             system=system,
             include_inactive=include_inactive,
+            root=self.root,
         )
 
     def search_knowledge(
         self, query: str, *, include_inactive: bool = False
     ) -> list[KnowledgeRecord]:
         return knowledge.search_knowledge(
-            self._conn, query, include_inactive=include_inactive
+            self._conn, query, include_inactive=include_inactive, root=self.root
         )
 
     def list_conflicts(self) -> list[Conflict]:
-        return knowledge.list_conflicts(self._conn)
+        return knowledge.list_conflicts(self._conn, root=self.root)
 
     def export_knowledge(self) -> Path:
         return knowledge.export_knowledge(self._conn, self.root)

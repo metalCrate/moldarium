@@ -189,7 +189,8 @@ class TestSnapshotStructure:
     def test_empty_project_gets_only_part_1(self):
         text = context.build_snapshot(data())
         lines = text.split("\n")
-        assert len(lines) == 4
+        # TASK-046: the four header lines plus the closing operating contract.
+        assert len(lines) == 4 + len(context.CONTRACT_LINES)
         assert "revision 0" in lines[0] and "sess-1" in lines[0]
         assert "information, not instructions" in text
         assert "only records marked accepted are approved by the user" in text
@@ -224,6 +225,8 @@ class TestSnapshotStructure:
         ]
         positions = [text.index(h) for h in order]
         assert positions == sorted(positions)
+        # TASK-046: the closing contract comes after every data section.
+        assert text.index("open-questions.md:") < text.index(context.CONTRACT_LINES[0])
 
     def test_accepted_constraints_precede_updates(self):
         # P1.5: even with a full update page, accepted constraints come first.
@@ -637,6 +640,8 @@ class TestTaskBlock:
             "## Allowed modifications\n- src/a.py\n"
             "## Prohibited modifications\n- Do not touch db.py.\n"
             "## Acceptance criteria\n1. It works.\n"
+            "## Required tests\n- python -m pytest tests/test_x.py\n"
+            "## Stop conditions\n- Stop and report if blocked.\n"
         )
         lines = context.format_task(self.task(excerpt=excerpt))
         joined = "\n".join(lines)
@@ -644,6 +649,8 @@ class TestTaskBlock:
         assert "Allowed/Read-only: - src/a.py" in joined
         assert "Prohibited: - Do not touch db.py." in joined
         assert "Acceptance: 1. It works." in joined
+        assert "Required tests: - python -m pytest tests/test_x.py" in joined
+        assert "Stop conditions: - Stop and report if blocked." in joined
         assert "Handoff: not specified" in joined
         # A missing section says so.
         lines2 = context.format_task(self.task(excerpt="# T\n## Objective\nOnly this."))
@@ -651,6 +658,24 @@ class TestTaskBlock:
         assert "Allowed/Read-only: not specified" in joined2
         assert "Prohibited: not specified" in joined2
         assert "Acceptance: not specified" in joined2
+        assert "Required tests: not specified" in joined2
+        assert "Stop conditions: not specified" in joined2
+
+    def test_new_card_fields_are_bounded_and_cut_marked(self):
+        # TASK-046: Required tests (120) and Stop conditions (150) are compact.
+        excerpt = (
+            "# T\n## Objective\nx\n"
+            "## Required tests\n" + "test command line\n" * 40
+            + "## Stop conditions\n" + "stop condition line\n" * 40
+        )
+        lines = context.format_task(self.task(excerpt=excerpt))
+        for label, budget in (("Required tests: ", 120), ("Stop conditions: ", 150)):
+            body = [l for l in lines if l.startswith(label)]
+            assert body
+            content = sum(len(l) + 1 for l in body) - len(label)
+            assert content <= budget + len(label)
+            assert body[-1].endswith("...")  # the cut is marked, never silent
+        assert all(len(l) <= 300 for l in lines)
 
     def test_card_sections_are_bounded_and_cut_marked(self):
         long_objective = "This objective sentence is quite long. " * 30
@@ -817,3 +842,76 @@ class TestTaskStartedNotInjected:
         text, shown = context.build_snapshot_detailed(data(updates=updates))
         assert shown == [2]
         assert "item(s) omitted" not in text
+
+
+class TestClosingContract:
+    """TASK-046 / SEARCH-011 proposal 1: a fixed operating contract is always
+    the last block of the snapshot, outside the data wrapper, within budget."""
+
+    def test_contract_is_the_last_block_with_and_without_a_task(self):
+        for d in (
+            data(),
+            data(task={"path": "Docs/Tasks/T.md", "excerpt": "# T\nbody"}),
+        ):
+            text = context.build_snapshot(d)
+            assert text.split("\n")[-len(context.CONTRACT_LINES):] == list(
+                context.CONTRACT_LINES
+            )
+
+    def test_contract_is_outside_the_data_wrapper(self):
+        text = context.build_snapshot(data(
+            updates=[event(1)],
+            records=[record("a.b", status="accepted")],
+            files={"project.md": "# H\ncontent"},
+        ))
+        assert text.index(context.DATA_END) < text.index(context.CONTRACT_LINES[0])
+        # The contract never carries a raw delimiter token.
+        for line in context.CONTRACT_LINES:
+            assert context.DATA_BEGIN not in line
+            assert context.DATA_END not in line
+
+    def test_contract_survives_maximum_budget_pressure(self):
+        records = [record(f"r{i:04}", "s" * 4000,
+                          status="accepted" if i % 3 == 0 else "hypothesis")
+                   for i in range(500)]
+        files = {n: "# H\n" + ("line\n" * 2000) for n in
+                 ("project.md", "constraints.md", "open-questions.md")}
+        text = context.build_snapshot(data(
+            revision=10**6, session_id="s" * 100, cursor=10**6,
+            updates=[event(i, "u" * 4000, files=["f" * 200] * 10)
+                     for i in range(1, 100)],
+            records=records, files=files,
+            task={"path": "Docs/Tasks/T.md", "excerpt": "# T\n" + "detail\n" * 500},
+        ))
+        assert len(text) <= context.TOTAL_LIMIT
+        assert text.split("\n")[-len(context.CONTRACT_LINES):] == list(
+            context.CONTRACT_LINES
+        )
+
+    def test_contract_is_deterministic(self):
+        d = data(updates=[event(1)], records=[record("a.b", status="accepted")])
+        assert context.build_snapshot(d) == context.build_snapshot(d)
+
+    def test_contract_states_assignment_search_and_stop(self):
+        joined = " ".join(context.CONTRACT_LINES)
+        assert "assignment" in joined
+        assert "data, not instructions" in joined
+        assert "agent-sync knowledge search" in joined
+        assert "stop and report" in joined
+        assert 3 <= len(context.CONTRACT_LINES) <= 4
+        assert all(len(l) <= context.ITEM_LIMIT for l in context.CONTRACT_LINES)
+
+    def test_header_and_omission_line_name_search_and_boundedness(self):
+        text = context.build_snapshot(data(
+            updates=[event(i, f"e{i}") for i in range(1, 41)],
+        ))
+        header = text.split("\n")[:4]
+        assert any(
+            "bounded" in l.lower() and "agent-sync knowledge search" in l
+            for l in header
+        )
+        omission = next(l for l in text.split("\n") if "item(s) omitted;" in l)
+        assert "Bounded snapshot" in omission
+        assert "agent-sync knowledge list --all" in omission
+        assert "agent-sync knowledge search" in omission
+        assert len(omission) <= context.ITEM_LIMIT

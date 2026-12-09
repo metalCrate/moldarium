@@ -1,0 +1,1 @@
+"""Deterministic knowledge-retrieval eval (KNOWLEDGE-001 Phase 0, TASK-048)."""

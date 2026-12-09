@@ -37,6 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from .completion import BLOCKED_REFERENCE
 from .core import AgentSync
 from .db import SCHEMA_VERSION, connect_readonly
 from .errors import DatabaseError, ValidationError
@@ -45,7 +46,7 @@ from .models import VERIFICATION_STATUSES
 from .usage import TOKEN_KEYS
 
 METRICS_SCHEMA_VERSION = 1
-OUTCOMES = ("reported", "ended", "timeout", "unknown")
+OUTCOMES = ("reported", "blocked", "ended", "timeout", "unknown")
 LOCK_STATES = ("running", "ended", "not_started", "unknown")
 SESSION_STATES = ("ended", "active", "missing")
 
@@ -630,7 +631,11 @@ def _compute(
 
         lock_state = lock_map.get(delegation)
         if reports:
-            outcome = "reported"
+            outcome = (
+                "blocked"
+                if BLOCKED_REFERENCE in _json_list(latest["references"])
+                else "reported"
+            )
         elif delegation in timeout_set:
             outcome = "timeout"
         elif lock_state == "ended":

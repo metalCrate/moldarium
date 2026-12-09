@@ -18,9 +18,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
-from . import __version__
+from . import __version__, locks
 from .errors import AgentSyncError
 from .paths import database_path
 
@@ -371,8 +372,9 @@ def uninstall(root: Path, *, client: str = "claude") -> Path:
 # ---------------------------------------------------------------------------
 
 SETUP_CACHE_NAME = "setup_cache.json"
+SETUP_CACHE_LOCK_NAME = "setup_cache.lock"
 SETUP_OPT_OUT_NAME = "setup_opt_out.json"
-_SETUP_CACHE_FORMAT = 1
+_SETUP_CACHE_FORMAT = 2
 
 
 def _auto_setup_enabled() -> bool:
@@ -490,22 +492,88 @@ def _setup_tracked_files(root: Path, opted_out: set[str]) -> dict[str, int | Non
     return tracked
 
 
-def _setup_cache_hit(cache_path: Path, tracked: dict[str, int | None]) -> bool:
+def _setup_cache_key(root: Path) -> str:
+    """The per-project key inside the shared ``setup_cache.json`` (D2).
+
+    Linked git worktrees of one repository share one database directory, so
+    they share this cache file. Each remembers its own tracked hook files
+    under its resolved root path, case-normalized on Windows like every other
+    path comparison, so two worktrees never overwrite each other's entry.
+    """
+    return os.path.normcase(str(Path(root).resolve()))
+
+
+def _read_setup_cache(cache_path: Path) -> dict:
+    """The current cache document, or an empty format-2 document.
+
+    A legacy un-keyed file (format 1), a malformed file or a missing file is
+    treated as an empty cache: a cache miss that is upgraded on the next
+    write. Other projects' well-formed entries are preserved.
+    """
+    try:
+        data = json.loads(cache_path.read_bytes().decode("utf-8-sig"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        data = None
+    projects = data.get("projects") if isinstance(data, dict) else None
+    if (
+        not isinstance(data, dict)
+        or data.get("format") != _SETUP_CACHE_FORMAT
+        or not isinstance(projects, dict)
+    ):
+        return {"format": _SETUP_CACHE_FORMAT, "projects": {}}
+    return {
+        "format": _SETUP_CACHE_FORMAT,
+        "projects": {
+            key: entry
+            for key, entry in projects.items()
+            if isinstance(key, str) and isinstance(entry, dict)
+        },
+    }
+
+
+def _setup_cache_hit(
+    cache_path: Path, key: str, tracked: dict[str, int | None]
+) -> bool:
     """True only when every tracked file still exists with the recorded
-    mtime, under the same Python path and package version."""
+    mtime, under the same Python path and package version, for this project
+    (worktree root). A legacy un-keyed file is a miss."""
     if any(mtime is None for mtime in tracked.values()):
         return False
     try:
         data = json.loads(cache_path.read_bytes().decode("utf-8-sig"))
     except (OSError, ValueError, UnicodeDecodeError):
         return False
+    projects = data.get("projects") if isinstance(data, dict) else None
+    entry = projects.get(key) if isinstance(projects, dict) else None
     return (
         isinstance(data, dict)
         and data.get("format") == _SETUP_CACHE_FORMAT
-        and data.get("version") == __version__
-        and data.get("python") == os.path.abspath(sys.executable)
-        and data.get("files") == tracked
+        and isinstance(entry, dict)
+        and entry.get("version") == __version__
+        and entry.get("python") == os.path.abspath(sys.executable)
+        and entry.get("files") == tracked
     )
+
+
+def _write_setup_cache(cache_path: Path, key: str, entry: dict) -> None:
+    """Merge one project's entry into the shared cache file, preserving the
+    other worktrees' entries; a legacy format-1 file is replaced.
+
+    A short lock beside the file serializes first-time setups from two
+    worktrees sharing one database directory. If the lock stays busy startup
+    still merges, so a lost update can only cost one recomputed startup.
+    """
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_path.with_name(SETUP_CACHE_LOCK_NAME)
+    with open(lock_path, "ab+") as lock:
+        deadline = time.monotonic() + 5
+        while not locks.try_lock(lock):
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        document = _read_setup_cache(cache_path)
+        document["projects"][key] = entry
+        _atomic_write(cache_path, document)
 
 
 def _setup_warn(result: dict, message: object) -> None:
@@ -546,7 +614,10 @@ def ensure_startup_setup(root: Path) -> dict:
         cache_path = _setup_cache_path(root)
         result["cache"] = str(cache_path)
         opted_out = _setup_opt_outs(root)
-        if _setup_cache_hit(cache_path, _setup_tracked_files(root, opted_out)):
+        key = _setup_cache_key(root)
+        if _setup_cache_hit(
+            cache_path, key, _setup_tracked_files(root, opted_out)
+        ):
             result["status"] = "cache_hit"
             return result
         return _run_startup_setup(root, cache_path, result, opted_out)
@@ -628,10 +699,10 @@ def _run_startup_setup(
         result["status"] = "failed"
         return result
     try:
-        _atomic_write(
+        _write_setup_cache(
             cache_path,
+            _setup_cache_key(root),
             {
-                "format": _SETUP_CACHE_FORMAT,
                 "version": __version__,
                 "python": command,
                 "files": _setup_tracked_files(root, opted_out),

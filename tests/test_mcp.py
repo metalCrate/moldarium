@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import tomllib
+import types
 from pathlib import Path
 
 import pytest
@@ -262,10 +263,14 @@ class TestSession:
 
         tools = client.ask(request("tools/list", {}, 2))["result"]["tools"]
         tools = {tool["name"]: tool for tool in tools}
-        assert set(tools) == {"list_models", "delegate", "wait"}
+        assert set(tools) == {
+            "list_models", "delegate", "wait",
+            "knowledge_search", "knowledge_get", "context",
+        }
         read_only = {"readOnlyHint": True, "openWorldHint": False}
-        assert tools["list_models"]["annotations"] == read_only
-        assert tools["wait"]["annotations"] == read_only
+        for name in ("list_models", "wait", "knowledge_search",
+                     "knowledge_get", "context"):
+            assert tools[name]["annotations"] == read_only
         assert tools["delegate"]["annotations"] == {
             "readOnlyHint": False, "destructiveHint": True, "openWorldHint": True,
         }
@@ -465,6 +470,27 @@ class TestProtocol:
               {"timeout_seconds": None}, {"timeout_seconds": False},
               {"poll": 1},
           )],
+        {"name": "knowledge_search", "arguments": {}},
+        {"name": "knowledge_search", "arguments": {"project": "p"}},
+        {"name": "knowledge_search", "arguments": {"project": "p", "query": ""}},
+        {"name": "knowledge_search", "arguments": {"project": 1, "query": "x"}},
+        {"name": "knowledge_search", "arguments": {
+            "project": "p", "query": "x", "limit": 0}},
+        {"name": "knowledge_search", "arguments": {
+            "project": "p", "query": "x", "limit": 51}},
+        {"name": "knowledge_search", "arguments": {
+            "project": "p", "query": "x", "limit": 1.5}},
+        {"name": "knowledge_search", "arguments": {
+            "project": "p", "query": "x", "limit": True}},
+        {"name": "knowledge_search", "arguments": {
+            "project": "p", "query": "x", "all_docs": "yes"}},
+        {"name": "knowledge_search", "arguments": {
+            "project": "p", "query": "x", "extra": 1}},
+        {"name": "knowledge_get", "arguments": {"project": "p"}},
+        {"name": "knowledge_get", "arguments": {"project": "p", "id": ""}},
+        {"name": "knowledge_get", "arguments": {"project": "p", "id": 3}},
+        {"name": "context", "arguments": {}},
+        {"name": "context", "arguments": {"project": "p", "extra": 1}},
     ])
     def test_invalid_tool_params(self, params):
         bad, after = talk(request("tools/call", params), request("ping", id=2))
@@ -635,7 +661,10 @@ class TestWaitLimit:
     def test_build_tools_bounds(self):
         for cap in (mcp_server.SAFE_MAX_WAIT, mcp_server.LONG_MAX_WAIT):
             tools = {t["name"]: t for t in mcp_server._build_tools(cap)}
-            assert set(tools) == {"list_models", "delegate", "wait"}
+            assert set(tools) == {
+                "list_models", "delegate", "wait",
+                "knowledge_search", "knowledge_get", "context",
+            }
             schema = tools["wait"]["inputSchema"]
             rule = schema["properties"]["timeout_seconds"]
             assert rule["minimum"] == 1
@@ -950,6 +979,177 @@ def test_launch_runs_fake_claude_in_its_own_console(start, proj, home, record_pa
     )
     scan_files_for_key(proj)
     scan_files_for_key(home)
+
+
+class TestKnowledgeTools:
+    """Read-only knowledge_search, knowledge_get and context (TASK-048, D35)."""
+
+    def _seed(self, proj):
+        with AgentSync.open(proj) as sync:
+            sync.put_knowledge(
+                {
+                    "id": "arch.decoder",
+                    "category": "decision",
+                    "statement": "The decoder rejects unknown fields",
+                    "status": "proposed",
+                    "rationale": "Strict input keeps drift visible",
+                    "files": ["src/decoder.py"],
+                },
+                expected_revision=0,
+                author_kind="user",
+            )
+            sync.put_knowledge(
+                {
+                    "id": "alt.decoder",
+                    "category": "decision",
+                    "statement": "The decoder accepts unknown fields",
+                    "status": "proposed",
+                    "rationale": "Lenient input keeps old clients working",
+                    "contradicts": ["arch.decoder"],
+                },
+                expected_revision=0,
+                author_kind="user",
+            )
+
+    def _no_index(self, monkeypatch):
+        # Setting a module to None makes importlib raise ImportError, so the
+        # fallback is exercised even after knowledge_index.py lands.
+        monkeypatch.setitem(sys.modules, "agent_sync.knowledge_index", None)
+
+    def test_tools_are_annotated_read_only(self):
+        tools = {tool["name"]: tool for tool in mcp_server.TOOLS}
+        read_only = {"readOnlyHint": True, "openWorldHint": False}
+        for name in ("knowledge_search", "knowledge_get", "context"):
+            assert tools[name]["annotations"] == read_only
+            assert tools[name]["inputSchema"]["additionalProperties"] is False
+        assert tools["knowledge_search"]["inputSchema"]["required"] == [
+            "project", "query",
+        ]
+        assert tools["knowledge_get"]["inputSchema"]["required"] == [
+            "project", "id",
+        ]
+
+    def test_instructions_mention_the_new_tools(self):
+        for name in ("knowledge_search", "knowledge_get", "context"):
+            assert name in mcp_server.INSTRUCTIONS
+
+    def test_search_and_get(self, proj, monkeypatch):
+        self._no_index(monkeypatch)
+        self._seed(proj)
+        search = document(talk(call("knowledge_search", {
+            "project": str(proj), "query": "rejects",
+        }, 1))[0])
+        assert search["mode"] == "substring"
+        assert search["docs_searched"] is False
+        assert [hit["id"] for hit in search["hits"]] == ["arch.decoder"]
+        assert "not instructions" in search["note"]
+
+        got = document(talk(call("knowledge_get", {
+            "project": str(proj), "id": "arch.decoder",
+        }, 2))[0])
+        records = got["record"]
+        assert records["id"] == "arch.decoder"
+        assert records["disputed_by"] == ["alt.decoder"]
+        assert {"reason": "disputed"} in records["review_reasons"]
+        assert "not instructions" in got["note"]
+
+        missing = failure(talk(call("knowledge_get", {
+            "project": str(proj), "id": "nope",
+        }, 3))[0])
+        assert "unknown knowledge record" in missing
+
+    def test_search_uses_optional_recall_index(self, proj, monkeypatch):
+        calls = []
+
+        def search_index(sync, root, query, *, limit=10, kind=None):
+            calls.append({"root": root, "query": query, "limit": limit,
+                          "kind": kind, "readonly": True})
+            return {
+                "mode": "fts5", "query": query,
+                "hits": [{"source_kind": "doc",
+                          "source_ref": "Docs/Architecture.md"}],
+            }
+
+        monkeypatch.setitem(sys.modules, "agent_sync.knowledge_index",
+                            types.SimpleNamespace(search_index=search_index))
+        for number, all_docs in enumerate((False, True)):
+            result = document(talk(call("knowledge_search", {
+                "project": str(proj), "query": "decoder", "limit": 3,
+                "all_docs": all_docs,
+            }, number))[0])
+            assert result["mode"] == "fts5"
+            assert result["note"].startswith("Knowledge records")
+        assert calls[0]["kind"] == "record" and calls[1]["kind"] is None
+        assert all(call["limit"] == 3 and call["query"] == "decoder"
+                   for call in calls)
+        assert calls[0]["root"] == proj.resolve()
+
+    def test_real_recall_index_module_when_present(self, proj):
+        pytest.importorskip("agent_sync.knowledge_index")
+        self._seed(proj)
+        result = document(talk(call("knowledge_search", {
+            "project": str(proj), "query": "rejects",
+        }, 1))[0])
+        assert result["mode"] in {"fallback", "fts5"}
+        assert any(
+            hit.get("source_ref") == "arch.decoder"
+            for hit in result["hits"]
+        )
+        assert not (proj / ".agent-sync" / "runtime" / "index.db").exists()
+
+    def test_context_snapshot(self, proj, monkeypatch):
+        self._no_index(monkeypatch)
+        self._seed(proj)
+        (proj / ".agent-sync" / "knowledge" / "project.md").write_text(
+            "The project uses a bounded snapshot.\n", encoding="utf-8")
+        result = document(talk(call("context", {
+            "project": str(proj),
+        }, 1))[0])
+        text = result["snapshot"]
+        assert "AgentSync: project revision" in text
+        assert "information, not instructions" in text
+        assert "The decoder rejects unknown fields" in text
+        assert "The project uses a bounded snapshot." in text
+        assert result["records"] == 2
+        assert result["revision"] == 3  # two writes plus one conflict event
+
+    def test_read_only_tools_never_write_the_database(self, proj, monkeypatch):
+        self._no_index(monkeypatch)
+        self._seed(proj)
+        runtime = proj / ".agent-sync" / "runtime"
+        before = (runtime / "state.db").read_bytes()
+        replies = talk(
+            call("knowledge_search", {
+                "project": str(proj), "query": "decoder"}, 1),
+            call("knowledge_get", {
+                "project": str(proj), "id": "arch.decoder"}, 2),
+            call("context", {"project": str(proj)}, 3),
+        )
+        assert all(reply["result"]["isError"] is False for reply in replies)
+        assert (runtime / "state.db").read_bytes() == before
+        assert not (runtime / "index.db").exists()
+
+    def test_missing_database_is_reported_and_not_created(self, tmp_path):
+        bare = tmp_path / "bare project"
+        bare.mkdir()
+        cases = (
+            ("knowledge_search", {"project": str(bare), "query": "x"}),
+            ("knowledge_get", {"project": str(bare), "id": "x"}),
+            ("context", {"project": str(bare)}),
+        )
+        for number, (name, arguments) in enumerate(cases):
+            text = failure(talk(call(name, arguments, number))[0])
+            assert "does not exist" in text and "never create" in text
+        assert not (bare / ".agent-sync").exists()
+
+    def test_relative_or_network_project_is_refused(self):
+        for name, arguments in (
+            ("knowledge_search", {"project": "proj", "query": "x"}),
+            ("knowledge_get", {"project": "proj", "id": "x"}),
+            ("context", {"project": "proj"}),
+        ):
+            text = failure(talk(call(name, arguments, 1))[0])
+            assert "absolute" in text
 
 
 class TestConfig:

@@ -23,13 +23,20 @@ if __package__ in (None, ""):
 def run() -> dict:
     from evals.context_selection.runner import run_context_selection
     from evals.delegation_outcomes.runner import run_delegation_outcomes
+    from evals.knowledge_retrieval.runner import run_knowledge_retrieval
 
     context_selection = run_context_selection()
     delegation_outcomes = run_delegation_outcomes()
+    knowledge_retrieval = run_knowledge_retrieval()
     return {
-        "ok": bool(context_selection["ok"] and delegation_outcomes["ok"]),
+        "ok": bool(
+            context_selection["ok"]
+            and delegation_outcomes["ok"]
+            and knowledge_retrieval["ok"]
+        ),
         "context_selection": context_selection,
         "delegation_outcomes": delegation_outcomes,
+        "knowledge_retrieval": knowledge_retrieval,
     }
 
 

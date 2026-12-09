@@ -468,14 +468,56 @@
       });
   }
 
+  // TASK-053: "<Title> · <id>" when the launch recorded a deterministic task
+  // title, plain "<id>" otherwise. The id stays visible so wait/review still
+  // work. Every string is textContent, never markup.
+  function delegationHead(delegation) {
+    var id = delegation.id || "?";
+    if (delegation.title) {
+      var head = String(delegation.title) + " · " + id;
+      return h("span", { class: "row-id row-id--titled", text: head, title: head });
+    }
+    return h("span", { class: "row-id", text: id });
+  }
+
+  // TASK-053: compact live-progress and self-reported milestone lines for a
+  // running (lock-held) delegation. Deterministic transcript stats come from
+  // live_progress; the milestone is the agent's own claim, labelled as such.
+  function liveProgressLines(delegation) {
+    if (String(delegation.state || "") !== "started_lock_held") return [];
+    var lines = [];
+    var lp = delegation.live_progress;
+    if (lp && typeof lp === "object") {
+      var bits = [];
+      if (lp.phase) bits.push(String(lp.phase));
+      if (lp.turns != null) bits.push(lp.turns + (lp.turns === 1 ? " turn" : " turns"));
+      if (lp.edited_files_count != null) {
+        bits.push(lp.edited_files_count + (lp.edited_files_count === 1 ? " edit" : " edits"));
+      }
+      if (lp.last_tool) {
+        bits.push("last: " + lp.last_tool + (lp.last_detail ? " " + lp.last_detail : ""));
+      }
+      if (lp.clipped_tail) bits.push("tail only");
+      if (bits.length) lines.push(h("span", { class: "row-live", text: bits.join(" · ") }));
+    }
+    var ms = delegation.milestone;
+    if (ms && typeof ms === "object" && ms.summary) {
+      var label = "milestone (self-reported): " + ms.summary;
+      if (ms.phase) label += " [" + ms.phase + "]";
+      lines.push(h("span", { class: "row-live row-live--milestone", text: label }));
+    }
+    return lines;
+  }
+
   function delegationRow(delegation, projectKey) {
     var state = String(delegation.state || "");
     var stateLabel = DELEGATION_STATE_LABELS[state] || state || "unknown";
     var tones = { not_started: "muted", started_lock_held: "warn", ended: "ok", unknown: "muted" };
     var summary = h("summary", {},
-      h("span", { class: "row-id", text: delegation.id || "?" }),
+      delegationHead(delegation),
       badge(tones[state] || "muted", stateLabel),
-      h("span", { class: "row-title", text: delegation.task || "task unknown", title: delegation.task || "" }));
+      h("span", { class: "row-title", text: delegation.task || "task unknown", title: delegation.task || "" }),
+      liveProgressLines(delegation));
     var row = h("details", { class: "row" }, summary);
     var body = h("div", { class: "row-body" });
     var detailsPanel = h("div", { class: "tab-panel" });

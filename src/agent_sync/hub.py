@@ -42,7 +42,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import live, locks, review, usage
+from . import completion, live, locks, review, usage
 from .core import AgentSync
 from .db import SCHEMA_VERSION, connect_readonly
 from .errors import (
@@ -389,7 +389,12 @@ def _handoff_reference(report: dict) -> str | None:
 def _delegation_rows(
     states: dict[str, str], reports_by_id: dict[str, list[dict]]
 ) -> list[dict]:
-    """One row per delegation id (lock state or report), ordered by id."""
+    """One row per delegation id (lock state or report), ordered by id.
+
+    ``outcome`` is ``blocked`` when the latest report carries the
+    self-reported ``outcome:blocked`` marker (TASK-051), ``completed`` for
+    any other report, and None before a report.
+    """
     out = []
     for did in sorted(set(states) | set(reports_by_id)):
         reports = reports_by_id.get(did, [])
@@ -397,7 +402,7 @@ def _delegation_rows(
         task = None
         if report is not None:
             for ref in report["references"]:
-                if not ref.startswith(("delegation:", "handoff:")):
+                if not ref.startswith(("delegation:", "handoff:", "outcome:")):
                     task = ref
                     break
         out.append({
@@ -406,6 +411,10 @@ def _delegation_rows(
             "task": task,
             "report": report,
             "report_count": len(reports),
+            "outcome": (
+                completion.report_outcome(report["references"])
+                if report is not None else None
+            ),
         })
     return out
 
@@ -544,7 +553,8 @@ def _backfill_reports(
                 continue
             fixed = _delegation_rows({row["id"]: row["state"]}, {row["id"]: found})[0]
             row.update(task=fixed["task"], report=fixed["report"],
-                       report_count=fixed["report_count"])
+                       report_count=fixed["report_count"],
+                       outcome=fixed["outcome"])
             event_id = (fixed["report"] or {}).get("event_id")
             if isinstance(event_id, int):
                 record = _latest_review_for(sync, event_id)
@@ -961,6 +971,12 @@ def _web_project_snapshot(
     is a sound cache key. Session rows are always re-read: register/end/
     acknowledge/track_edit change them without any event. Lock probes and the
     staleness cutoff are always fresh for the same reason.
+
+    TASK-053: each web delegation row also carries ``title`` (from the
+    ``title:`` reference on ``task_started``), ``milestone`` (the newest
+    self-reported ``kind:progress`` message) and ``live_progress``
+    (deterministic transcript stats for a running delegation, else None).
+    Milestone lookups are bounded per displayed row, like report backfill.
     """
     entry = _empty_project(root, db_path, "ok", "")
     entry["roots"] = [str(r) for r in roots]
@@ -1040,9 +1056,15 @@ def _web_project_snapshot(
         _backfill_reports(root, db_path, entry["delegations"], reviews_by_id)
     now = datetime.now(timezone.utc)
     for delegation in entry["delegations"]:
-        delegation["timing"] = _delegation_timing(
-            delegation, starts_by_id.get(delegation["id"]), now
-        )
+        start = starts_by_id.get(delegation["id"])
+        delegation["timing"] = _delegation_timing(delegation, start, now)
+        # TASK-053 web-row extras. The terminal snapshot keeps its exact
+        # legacy shape; these keys exist only on the browser contract.
+        delegation["title"] = (start or {}).get("title")
+        delegation["milestone"] = None
+        delegation["live_progress"] = _delegation_live_progress(delegation, start)
+    if entry["db_status"] == "ok":
+        _attach_milestones(root, db_path, entry["delegations"])
     _attach_reviews(entry["delegations"], reviews_by_id)
     return entry
 
@@ -1062,13 +1084,15 @@ def _usage_reader() -> usage.UsageReader:
 
 def _task_starts(events: list[Event]) -> dict[str, dict]:
     """Delegation ID -> the newest ``task_started`` (TASK-042), with the
-    self-reported source label. ``events`` are newest first."""
+    self-reported source label and deterministic task title (TASK-052/053).
+    ``events`` are newest first."""
     out: dict[str, dict] = {}
     for event in events:
         data = _sanitize_event(event.to_json())
         did = None
         source = None
         session = None
+        title = None
         for ref in data["references"]:
             if did is None and ref.startswith("delegation:"):
                 did = ref[len("delegation:"):]
@@ -1078,11 +1102,14 @@ def _task_starts(events: list[Event]) -> dict[str, dict]:
                 candidate = ref[len("claude-session:"):]
                 if _CLAUDE_SESSION_RE.fullmatch(candidate):
                     session = candidate
+            elif title is None and ref.startswith("title:"):
+                title = _line(ref[len("title:"):], 80) or None
         if did and _DELEGATION_ID_RE.fullmatch(did) and did not in out:
             out[did] = {
                 "started_at": data["timestamp"],
                 "source": source,
                 "claude_session": session,
+                "title": title,
             }
     return out
 
@@ -1143,6 +1170,75 @@ def _delegation_timing(row: dict, start: dict | None, now: datetime) -> dict | N
             start.get("claude_session") or ((report or {}).get("author") or {}).get("session_id")
         ),
     }
+
+
+def _delegation_milestone(sync: AgentSync, delegation_id: str) -> dict | None:
+    """The newest self-reported milestone for one delegation (TASK-053):
+    the latest ``message_sent`` event referencing ``delegation:<id>`` with
+    ``kind:progress`` in its references (TASK-052's ``agent-sync progress``).
+    One bounded reference lookup; a milestone is a claim, not proof. None
+    when no such event exists."""
+    events = sync.events_referencing(
+        f"delegation:{delegation_id}",
+        event_type="message_sent",
+        limit=WEB_SECTION_LIMIT,
+    )
+    for event in events:  # newest first
+        data = _sanitize_event(event.to_json())
+        refs = data["references"]
+        if "kind:progress" not in refs:
+            continue
+        phase = None
+        for ref in refs:
+            if ref.startswith("phase:"):
+                phase = _line(ref[len("phase:"):], 40) or None
+                break
+        return {
+            "summary": _line(data["summary"], 500),
+            "phase": phase,
+            "timestamp": data["timestamp"],
+            "event_id": data.get("event_id"),
+        }
+    return None
+
+
+def _attach_milestones(root: Path, db_path: Path, rows: list[dict]) -> None:
+    """Per-delegation milestone lookup for the displayed web rows (bounded
+    by the section limit, one page-sized reference read each). Best effort:
+    any error leaves the remaining milestones as None."""
+    if not rows:
+        return
+    sync = None
+    try:
+        sync = _open_readonly_at(root, db_path)
+        for row in rows:
+            row["milestone"] = _delegation_milestone(sync, row["id"])
+    except (DatabaseError, sqlite3.Error, OSError, ValueError, TypeError, KeyError):
+        return
+    finally:
+        if sync is not None:
+            sync.close()
+
+
+def _delegation_live_progress(row: dict, start: dict | None) -> dict | None:
+    """Deterministic transcript progress for a running delegation (TASK-053).
+
+    Only an unreported delegation whose lock is held counts as running; the
+    transcript is the launch-time Claude session (D33), resolved read-only
+    through the shared usage reader. None when the run is not live, there is
+    no session link or no transcript — progress is never fabricated."""
+    if row.get("report") is not None or row.get("state") != "started_lock_held":
+        return None
+    session = (start or {}).get("claude_session")
+    if not session:
+        return None
+    try:
+        path = _usage_reader().locate(session)
+    except (OSError, ValueError, TypeError):
+        return None
+    if path is None:
+        return None
+    return live.read_live_progress(path)
 
 
 def delegation_messages(project: dict, delegation_id: str, *, limit: int = live.MAX_MESSAGES) -> dict:
@@ -1450,6 +1546,11 @@ def render_text(document: dict) -> str:
                         f"{report['event_id']}, by {_author_label(report['author'])}): "
                         f"{_line(report['summary'], 200)}"
                     )
+                    if delegation.get("outcome") == "blocked":
+                        lines.append(
+                            "      outcome: blocked (the run could not "
+                            "complete its task)"
+                        )
                     handoff = _handoff_reference(report)
                     if handoff:
                         lines.append(f"      handoff: {_line(handoff, 300)}")

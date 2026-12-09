@@ -112,6 +112,83 @@ def test_migrations_are_idempotent(project_root):
         conn.close()
 
 
+def test_m5_creates_knowledge_anchors(tmp_path):
+    """TASK-049 (D37): M5 adds knowledge_anchors; SCHEMA_VERSION is 5."""
+    assert db.SCHEMA_VERSION == 5
+    conn = db.open_database(tmp_path / "state.db")
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        info = conn.execute("PRAGMA table_info(knowledge_anchors)").fetchall()
+        assert [(r[1], r[2], r[3]) for r in info] == [
+            ("knowledge_id", "TEXT", 1),
+            ("revision", "INTEGER", 1),
+            ("path", "TEXT", 1),
+            ("digest", "TEXT", 1),
+            ("recorded_at_event", "INTEGER", 1),
+        ]
+        assert [r[1] for r in info if r[5]] == [
+            "knowledge_id", "revision", "path"
+        ]  # composite primary key, in order
+        indexes = {
+            r[1] for r in conn.execute("PRAGMA index_list(knowledge_anchors)")
+        }
+        assert "knowledge_anchors_id_rev" in indexes
+    finally:
+        conn.close()
+
+
+def test_m4_database_with_data_upgrades_to_m5(tmp_path, monkeypatch):
+    path = tmp_path / "state.db"
+    monkeypatch.setattr(db, "SCHEMA_VERSION", 4)
+    monkeypatch.setattr(db, "MIGRATIONS", db.MIGRATIONS[:4])
+    conn = db.open_database(path)
+    conn.execute(
+        "INSERT INTO sessions (session_id, agent, cursor, started_at) "
+        "VALUES ('old-session', 'old-agent', 0, '2026-01-01T00:00:00Z')"
+    )
+    conn.close()
+
+    monkeypatch.undo()
+    conn = db.open_database(path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        row = conn.execute(
+            "SELECT agent FROM sessions WHERE session_id = 'old-session'"
+        ).fetchone()
+        assert row[0] == "old-agent"  # existing data survives
+        assert conn.execute(
+            "SELECT COUNT(*) FROM knowledge_anchors"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_failing_m5_leaves_version_4_untouched(tmp_path, monkeypatch):
+    path = tmp_path / "state.db"
+    monkeypatch.setattr(db, "SCHEMA_VERSION", 4)
+    monkeypatch.setattr(db, "MIGRATIONS", db.MIGRATIONS[:4])
+    db.open_database(path).close()
+
+    monkeypatch.undo()
+    bad_m5 = list(db.MIGRATIONS[4]) + [
+        "INSERT INTO table_that_does_not_exist VALUES (1)"
+    ]
+    monkeypatch.setattr(db, "MIGRATIONS", db.MIGRATIONS[:4] + [bad_m5])
+    with pytest.raises(DatabaseError, match="migration to schema version 5 failed"):
+        db.open_database(path)
+
+    conn = sqlite3.connect(str(path))
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        names = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master").fetchall()
+        }
+        assert "knowledge_anchors" not in names  # fully rolled back
+    finally:
+        conn.close()
+
+
 def test_write_transaction_rolls_back_on_error(sync):
     with pytest.raises(RuntimeError):
         with db.transaction(sync._conn):

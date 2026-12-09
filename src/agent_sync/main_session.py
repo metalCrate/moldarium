@@ -83,12 +83,42 @@ def _has_conversation(provider: dict, session_id: str) -> bool:
     return False
 
 
+def _actual_model(config: dict, model: str) -> str:
+    """The real model behind a stored or requested selector.
+
+    Older builds saved a route ID (for example ``flash-t1``) as the session
+    model. Resuming such a record must launch the route's actual model, not
+    pass the route ID to Claude as a model name.
+    """
+    route = config["routes"].get(model)
+    return route["model"] if route is not None else model
+
+
+def _resolve_model(
+    config: dict, selector: str, effort: str | None
+) -> tuple[str, str | None]:
+    """Resolve ``--model`` the way ``delegate`` does (TASK-051).
+
+    A route ID becomes its provider's actual model and, when no explicit
+    ``--effort`` is given, the route's default effort. An unavailable or
+    unimplemented (non-Claude runner) route is rejected cleanly. A raw,
+    unambiguous model name is kept as is, so existing invocations and saved
+    session records keep working.
+    """
+    if selector not in config["routes"]:
+        delegate._provider_of(config, selector)  # unknown model: clear error
+        return selector, effort
+    route_id, route = delegate._resolve_route(config, selector)
+    delegate._require_route_available(config, route_id, route)
+    return route["model"], effort if effort is not None else route["effort"]
+
+
 def find_last(config: dict, sessions: list[dict], model: str | None) -> dict | None:
     """The newest session that can be resumed; with *model*, on its provider,
     because each provider's conversations are in its own profile."""
     owner = config["model_provider"]
     for entry in sessions:
-        name = owner.get(entry["model"])
+        name = owner.get(_actual_model(config, entry["model"]))
         if name is None or (model and owner[model] != name):
             continue
         if _has_conversation(config["providers"][name], entry["id"]):
@@ -154,7 +184,7 @@ def start(
     delegate._refuse_nested()
     config = delegate.load_providers()
     if model:
-        delegate._provider_of(config, model)
+        model, effort = _resolve_model(config, model, effort)
     project = delegate.resolve_project(project_arg)
     claude = delegate.find_claude(project, Path.cwd())
     if not _has_terminal():
@@ -190,6 +220,8 @@ def start(
     if resume:
         # Options given on the command line win over the remembered ones.
         entry = {**last, **{k: v for k, v in entry.items() if v and k != "id"}}
+        # A record saved by an older build may name a route; resume its model.
+        entry["model"] = _actual_model(config, entry["model"])
         print(f"Resuming: {_describe(entry)}", flush=True)
     model = entry["model"]
     name, provider = delegate._provider_of(config, model)

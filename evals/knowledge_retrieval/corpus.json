@@ -1,0 +1,146 @@
+{
+  "schema_version": 1,
+  "description": "Twenty fixed questions for the KNOWLEDGE-001 Phase 0 retrieval baseline. Each answer lives in a current project document; the baseline ranks the fixed document set by plain case-insensitive substring counts and scores 'correct document in the top 3'.",
+  "questions": [
+    {
+      "id": "root-discovery",
+      "question": "How does AgentSync find a project root?",
+      "query": "walk up directory config.json .git",
+      "answer_doc": "Docs/Architecture.md",
+      "must_contain": ["walk up", "config.json"]
+    },
+    {
+      "id": "database-location",
+      "question": "Where is the project database stored, and what can override it?",
+      "query": "database location state.db AGENT_SYNC_DB worktree",
+      "answer_doc": "Docs/Architecture.md",
+      "must_contain": ["state.db", "AGENT_SYNC_DB"]
+    },
+    {
+      "id": "user-only-acceptance",
+      "question": "Who may accept a knowledge record?",
+      "query": "only user accepted knowledge record",
+      "answer_doc": "Docs/Architecture.md",
+      "must_contain": ["Only the user can make a knowledge record"]
+    },
+    {
+      "id": "whole-record-writes",
+      "question": "How does a knowledge write handle the current revision?",
+      "query": "knowledge write whole record current revision stale rejected",
+      "answer_doc": "Docs/Architecture.md",
+      "must_contain": ["replaces the whole record", "stale write is rejected"]
+    },
+    {
+      "id": "review-flags",
+      "question": "How are knowledge review flags derived?",
+      "query": "review flags disputed invalidates changed files",
+      "answer_doc": "Docs/Architecture.md",
+      "must_contain": ["Review flags are derived", "invalidates"]
+    },
+    {
+      "id": "injected-data",
+      "question": "How is injected context framed?",
+      "query": "injected text data information not instructions accepted records",
+      "answer_doc": "Docs/Architecture.md",
+      "must_contain": ["Injected text is data", "information, not instructions"]
+    },
+    {
+      "id": "recall-index",
+      "question": "What is the derived knowledge recall index?",
+      "query": "index.db FTS5 BM25 digest rebuild",
+      "answer_doc": "Docs/Architecture.md",
+      "must_contain": ["index.db", "FTS5"]
+    },
+    {
+      "id": "mcp-readonly-tools",
+      "question": "Which read-only knowledge tools may the MCP server expose?",
+      "query": "read-only MCP knowledge_search knowledge_get context",
+      "answer_doc": "Docs/Architecture.md",
+      "must_contain": ["knowledge_search", "knowledge_get", "context"]
+    },
+    {
+      "id": "assigned-work",
+      "question": "What rules govern assigned work and allowed files?",
+      "query": "task allowed files architecture authoritative handoff",
+      "answer_doc": "AGENTS.md",
+      "must_contain": ["is authoritative", "allowed files"]
+    },
+    {
+      "id": "python-runtime",
+      "question": "What Python runtime requirement applies?",
+      "query": "standard library only at runtime Python 3.11",
+      "answer_doc": "AGENTS.md",
+      "must_contain": ["Python 3.11+, standard library only at runtime"]
+    },
+    {
+      "id": "codex-skill-install",
+      "question": "Which command installs the Codex delegation skill?",
+      "query": "skill install --agent codex .agents/skills",
+      "answer_doc": "README.md",
+      "must_contain": ["agent-sync skill install --agent codex"]
+    },
+    {
+      "id": "long-wait-config",
+      "question": "What timeout pair does the long-wait MCP configuration use?",
+      "query": "long-wait 59-minute server wait 60-minute Codex tool timeout",
+      "answer_doc": "README.md",
+      "must_contain": ["59-minute server wait", "60-minute Codex tool timeout"]
+    },
+    {
+      "id": "hub-token",
+      "question": "How does the hub protect its data API?",
+      "query": "hub access token fragment header loopback",
+      "answer_doc": "README.md",
+      "must_contain": ["access token in its fragment", "header"]
+    },
+    {
+      "id": "session-limit",
+      "question": "How many qwencloud sessions may run at once?",
+      "query": "max_sessions qwencloud 3 sessions wait slot",
+      "answer_doc": "README.md",
+      "must_contain": ["At most 3", "max_sessions"]
+    },
+    {
+      "id": "template-sections",
+      "question": "Which sections must a task file contain?",
+      "query": "Objective Relevant files Architectural constraints Allowed modifications Prohibited Acceptance criteria Required tests Stop conditions",
+      "answer_doc": "Docs/Tasks/TEMPLATE.md",
+      "must_contain": ["## Objective", "## Required tests", "## Stop conditions"]
+    },
+    {
+      "id": "handoff-declaration",
+      "question": "How does a task declare its handoff?",
+      "query": "Expected handoff project-relative path top-level line",
+      "answer_doc": "Docs/Tasks/TEMPLATE.md",
+      "must_contain": ["Expected handoff:", "project-relative"]
+    },
+    {
+      "id": "knowledge-empty-store",
+      "question": "What is the main problem the knowledge plan diagnoses?",
+      "query": "knowledge store empty records never gets in found reliably",
+      "answer_doc": "Docs/Plans/KNOWLEDGE-001-knowledge-database.md",
+      "must_contain": ["The knowledge store is", "get knowledge in, find it"]
+    },
+    {
+      "id": "memoryagentbench",
+      "question": "Which benchmark reportedly showed BM25 beating memory systems?",
+      "query": "MemoryAgentBench BM25 Mem0 Cognee MemGPT GraphRAG",
+      "answer_doc": "Docs/Plans/KNOWLEDGE-001-knowledge-database.md",
+      "must_contain": ["MemoryAgentBench", "BM25 beat Mem0"]
+    },
+    {
+      "id": "agy-headless",
+      "question": "What prompt does the planned headless agy runner reuse?",
+      "query": "headless agy runner build_prompt reusable prompt",
+      "answer_doc": "Docs/Plans/PLAN-004-agy-headless.md",
+      "must_contain": ["headless", "build_prompt"]
+    },
+    {
+      "id": "agy-blanket-allow",
+      "question": "Which audit found the blanket allow in the agy PreToolUse hook?",
+      "query": "agy PreToolUse run_command blanket allow --as-user",
+      "answer_doc": "Docs/Handoffs/AUDIT-002-agent-prompts.md",
+      "must_contain": ["blanket", "run_command"]
+    }
+  ]
+}

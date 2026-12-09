@@ -514,6 +514,12 @@ def cache_of(root):
     return database_path(root).parent / "setup_cache.json"
 
 
+def cache_entry_of(root):
+    """This project's entry in the shared, worktree-keyed cache (TASK-051)."""
+    data = json.loads(cache_of(root).read_text(encoding="utf-8"))
+    return data["projects"][installer._setup_cache_key(root)]
+
+
 @pytest.fixture
 def fake_home(tmp_path, monkeypatch):
     """A fake home with spaces; auto-setup is explicitly enabled so the
@@ -578,12 +584,14 @@ class TestStartupSetup:
         cache = cache_of(root)
         assert cache.is_file()
         data = json.loads(cache.read_text(encoding="utf-8"))
-        assert data["version"] == installer.__version__
-        assert data["python"] == os.path.abspath(sys.executable)
-        assert set(data["files"]) == {
+        assert data["format"] == installer._SETUP_CACHE_FORMAT
+        entry = cache_entry_of(root)
+        assert entry["version"] == installer.__version__
+        assert entry["python"] == os.path.abspath(sys.executable)
+        assert set(entry["files"]) == {
             str(installer.settings_path(root)), str(installer.agy_hooks_path(root))
         }
-        assert all(isinstance(v, int) for v in data["files"].values())
+        assert all(isinstance(v, int) for v in entry["files"].values())
 
     def test_cache_hit_is_fast_and_inert(self, setup_proj, monkeypatch):
         assert installer.ensure_startup_setup(setup_proj)["status"] == "setup"
@@ -625,8 +633,7 @@ class TestStartupSetup:
         assert result["status"] == "setup"
         assert path.read_bytes() == raw  # idempotent merge writes nothing
         assert str(path) not in result["changed"]
-        data = json.loads(cache_of(setup_proj).read_text(encoding="utf-8"))
-        assert data["files"][str(path)] == 1_000_000_000
+        assert cache_entry_of(setup_proj)["files"][str(path)] == 1_000_000_000
 
     def test_changed_python_replaces_entries(self, setup_proj, monkeypatch, tmp_path):
         installer.ensure_startup_setup(setup_proj)
@@ -642,14 +649,15 @@ class TestStartupSetup:
             (setup_proj / ".agents" / "hooks.json").read_text(encoding="utf-8")
         )
         assert command in agy["agent-sync"]["SessionStart"][0]["command"]
-        data = json.loads(cache_of(setup_proj).read_text(encoding="utf-8"))
-        assert data["python"] == command
+        assert cache_entry_of(setup_proj)["python"] == command
 
     def test_version_change_invalidates_cache(self, setup_proj):
         installer.ensure_startup_setup(setup_proj)
         cache = cache_of(setup_proj)
         data = json.loads(cache.read_text(encoding="utf-8"))
-        data["version"] = "0.0.0-other"
+        data["projects"][installer._setup_cache_key(setup_proj)]["version"] = (
+            "0.0.0-other"
+        )
         cache.write_text(json.dumps(data), encoding="utf-8")
         assert installer.ensure_startup_setup(setup_proj)["status"] == "setup"
 
@@ -664,22 +672,19 @@ class TestStartupSetup:
         assert entry["args"] == ["-P", "-m", "agent_sync", "mcp"]
         assert "env" not in entry
         assert str(path) in result["changed"]
-        data = json.loads(cache_of(setup_proj).read_text(encoding="utf-8"))
-        assert str(path) in data["files"]
+        assert str(path) in cache_entry_of(setup_proj)["files"]
         assert installer.ensure_startup_setup(setup_proj)["status"] == "cache_hit"
         # Removing ~/.gemini drops the config from the tracked set.
         shutil.rmtree(fake_home / ".gemini")
         result = installer.ensure_startup_setup(setup_proj)
         assert result["status"] == "setup"
-        data = json.loads(cache_of(setup_proj).read_text(encoding="utf-8"))
-        assert str(path) not in data["files"]
+        assert str(path) not in cache_entry_of(setup_proj)["files"]
 
     def test_no_gemini_dir_means_no_gemini_write(self, setup_proj, fake_home):
         result = installer.ensure_startup_setup(setup_proj)
         assert result["status"] == "setup"
         assert not (fake_home / ".gemini").exists()
-        data = json.loads(cache_of(setup_proj).read_text(encoding="utf-8"))
-        assert len(data["files"]) == 2
+        assert len(cache_entry_of(setup_proj)["files"]) == 2
 
     def test_unimportable_mcp_helper_degrades_gracefully(
         self, setup_proj, fake_home, monkeypatch
@@ -820,6 +825,72 @@ class TestStartupSetup:
         assert result["cache"] == str(database_path(wt).parent / "setup_cache.json")
         assert Path(result["cache"]).is_file()
         assert (wt / ".agents" / "hooks.json").is_file()
+        # TASK-051: a second worktree sharing the cache must not overwrite
+        # the first worktree's entry; both stay warm cache hits.
+        wt2 = tmp_path / "second work tree"
+        subprocess.run(
+            ["git", "worktree", "add", "-q", str(wt2), "-b", "wt2"],
+            cwd=main, check=True, capture_output=True,
+        )
+        with AgentSync.init(wt2):
+            pass
+        assert installer.ensure_startup_setup(wt2)["status"] == "setup"
+        data = json.loads(Path(result["cache"]).read_text(encoding="utf-8"))
+        assert set(data["projects"]) == {
+            installer._setup_cache_key(wt), installer._setup_cache_key(wt2)
+        }
+        assert installer.ensure_startup_setup(wt)["status"] == "cache_hit"
+        assert installer.ensure_startup_setup(wt2)["status"] == "cache_hit"
+
+    def test_two_roots_sharing_one_cache_keep_both_entries(
+        self, tmp_path, fake_home, monkeypatch
+    ):
+        # The same layout as two linked worktrees, without needing git: both
+        # roots resolve to one database (AGENT_SYNC_DB), hence one cache file.
+        monkeypatch.setenv("AGENT_SYNC_DB", str(tmp_path / "shared" / "state.db"))
+        monkeypatch.setattr(installer, "check_importable", lambda: True)
+        roots = []
+        for name in ("worktree a", "worktree b"):
+            root = tmp_path / name
+            with AgentSync.init(root):
+                pass
+            roots.append(root)
+            assert installer.ensure_startup_setup(root)["status"] == "setup"
+        cache = database_path(roots[0]).parent / "setup_cache.json"
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        assert data["format"] == installer._SETUP_CACHE_FORMAT
+        assert set(data["projects"]) == {
+            installer._setup_cache_key(root) for root in roots
+        }
+        for root in roots:
+            assert set(cache_entry_of(root)["files"]) == {
+                str(installer.settings_path(root)),
+                str(installer.agy_hooks_path(root)),
+            }
+        # Neither entry was clobbered: both are warm.
+        for root in roots:
+            assert installer.ensure_startup_setup(root)["status"] == "cache_hit"
+
+    def test_legacy_unkeyed_cache_is_a_miss_and_is_upgraded(self, setup_proj):
+        old = {
+            "format": 1, "version": installer.__version__,
+            "python": os.path.abspath(sys.executable), "files": {},
+        }
+        cache = cache_of(setup_proj)
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(old), encoding="utf-8")
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "setup"
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        assert data["format"] == installer._SETUP_CACHE_FORMAT
+        assert set(data["projects"]) == {installer._setup_cache_key(setup_proj)}
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "cache_hit"
+
+    def test_malformed_cache_is_a_miss_and_is_replaced(self, setup_proj):
+        cache = cache_of(setup_proj)
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text("{not json", encoding="utf-8")
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "setup"
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "cache_hit"
 
     def test_long_wait_survives_startup_miss(self, setup_proj, fake_home):
         from agent_sync import mcp_server

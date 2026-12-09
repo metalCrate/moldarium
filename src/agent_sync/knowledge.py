@@ -13,10 +13,13 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import tempfile
 from pathlib import Path
 
+from . import scanner
 from .db import transaction
+from .detection import load_scan_config
 from .errors import AgentSyncError, StaleWriteError, ValidationError
 from .models import (
     INACTIVE_KNOWLEDGE_STATUSES,
@@ -90,6 +93,16 @@ def _insert_revision(
     )
 
 
+def _anchor_scan_config(root: Path) -> scanner.ScanConfig:
+    """The project's scan rules for anchor digests (same ``max_hash_bytes``
+    threshold detection claims use). A missing or invalid config falls back
+    to the defaults: anchoring must never fail a write or a read (D14)."""
+    try:
+        return load_scan_config(root)
+    except (AgentSyncError, ValidationError, OSError):
+        return scanner.ScanConfig()
+
+
 def _current_row(conn, knowledge_id: str):
     return conn.execute(
         "SELECT * FROM knowledge_revisions WHERE knowledge_id = ? "
@@ -123,9 +136,13 @@ def _latest_statement_revision(conn, knowledge_id: str):
 
 
 class _Derived:
-    """Dispute and review state (D17, D18) of all records, read in one pass."""
+    """Dispute and review state (D17, D18, D37) of all records, read in one
+    pass. Strictly read-only: with ``root`` set, anchored files are re-hashed
+    to derive ``anchor_changed``, but nothing is ever written — safe on
+    ``AgentSync.open_readonly`` and on pre-M5 databases without the
+    ``knowledge_anchors`` table."""
 
-    def __init__(self, conn, currents: dict) -> None:
+    def __init__(self, conn, currents: dict, root: Path | None = None) -> None:
         self._disputed_by: dict[str, list[str]] = {}
         for other_id, other in currents.items():  # ordered by id
             if other["status"] not in INACTIVE_KNOWLEDGE_STATUSES:
@@ -147,6 +164,37 @@ class _Derived:
             for path in json.loads(event["changed_files"]):
                 self._changed[os.path.normcase(path)] = event["event_id"]
 
+        # D37: anchors of the CURRENT revisions, loaded in one query. A
+        # missing table (pre-M5 database opened read-only) means no anchors.
+        self._anchor_changed: dict[str, list[str]] = {}
+        if root is not None and currents:
+            try:
+                anchor_rows = conn.execute(
+                    "SELECT a.knowledge_id, a.path, a.digest "
+                    "FROM knowledge_anchors a "
+                    "JOIN (SELECT knowledge_id, MAX(revision) AS max_revision "
+                    "      FROM knowledge_revisions GROUP BY knowledge_id) latest "
+                    "ON a.knowledge_id = latest.knowledge_id "
+                    "AND a.revision = latest.max_revision"
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc):
+                    raise
+                anchor_rows = []
+            if anchor_rows:
+                config = _anchor_scan_config(root)
+                for arow in anchor_rows:
+                    try:
+                        state = scanner.file_state(root, arow["path"], config)
+                    except OSError:
+                        continue  # unreadable: keep the last state (D14)
+                    if state is None or state.digest != arow["digest"]:
+                        # None: the anchored file was deleted (or is no
+                        # longer a regular file) — that is a change too.
+                        self._anchor_changed.setdefault(
+                            arow["knowledge_id"], []
+                        ).append(arow["path"])
+
     def record(self, row) -> KnowledgeRecord:
         knowledge_id = row["knowledge_id"]
         disputed_by = self._disputed_by.get(knowledge_id, [])
@@ -165,13 +213,18 @@ class _Derived:
         ):
             if event_id > row["event_id"]:
                 reasons.append({"reason": reason, "event_id": event_id})
+        changed_paths = self._anchor_changed.get(knowledge_id)
+        if changed_paths:
+            reasons.append(
+                {"reason": "anchor_changed", "paths": sorted(changed_paths)}
+            )
         return KnowledgeRecord.from_revision(
             KnowledgeRevision.from_row(row), disputed_by, reasons
         )
 
 
-def _record(conn, row) -> KnowledgeRecord:
-    return _Derived(conn, _current_rows(conn)).record(row)
+def _record(conn, row, root: Path | None = None) -> KnowledgeRecord:
+    return _Derived(conn, _current_rows(conn), root).record(row)
 
 
 def _event_type(normalized: dict) -> str:
@@ -246,6 +299,7 @@ def put_knowledge(
     expected_revision: int,
     session_id: str | None = None,
     author_kind: str = "unknown",
+    root: Path | None = None,
 ) -> KnowledgeResult:
     """Write a whole record as a new revision (D16), with its events.
 
@@ -254,7 +308,11 @@ def put_knowledge(
     - 1, same content and author session) returns the current revision with
     ``created=False`` and no new events. Identical content at the CURRENT
     revision is a confirmation: it writes a new revision, clearing D18
-    event flags.
+    event flags and re-anchoring cited files to their current digests (D37).
+
+    With ``root`` set, each readable cited file's scanner digest is stored
+    in ``knowledge_anchors`` for the new revision; missing or unreadable
+    files are skipped and never fail the write (D14).
     """
     if author_kind not in ("unknown", "user"):
         raise ValidationError(
@@ -304,7 +362,7 @@ def put_knowledge(
                 and current["author_kind"] == author.kind
                 and current["author_session_id"] == author.session_id
             ):
-                return KnowledgeResult(_record(conn, current), False, [])
+                return KnowledgeResult(_record(conn, current, root), False, [])
             raise StaleWriteError(knowledge_id, expected_revision, current_revision)
         if expected_revision != current_revision:
             raise StaleWriteError(knowledge_id, expected_revision, current_revision)
@@ -350,6 +408,28 @@ def put_knowledge(
             event_row["event_id"],
             content,
         )
+        if root is not None and normalized["files"]:
+            # D37: anchor the content the record was written against, in the
+            # same transaction as the revision and its event.
+            config = _anchor_scan_config(root)
+            for rel_path in normalized["files"]:
+                try:
+                    state = scanner.file_state(root, rel_path, config)
+                except OSError:
+                    continue  # unreadable: no anchor, never fail the write
+                if state is None:
+                    continue  # missing or not a regular file: nothing to anchor
+                conn.execute(
+                    "INSERT INTO knowledge_anchors (knowledge_id, revision, "
+                    "path, digest, recorded_at_event) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        knowledge_id,
+                        new_revision,
+                        rel_path,
+                        state.digest,
+                        event_row["event_id"],
+                    ),
+                )
         events = [Event.from_row(event_row)]
 
         previous = json.loads(current["contradicts"]) if current is not None else []
@@ -373,18 +453,20 @@ def put_knowledge(
             events.append(Event.from_row(conflict_row))
 
         result = KnowledgeResult(
-            _record(conn, _current_row(conn, knowledge_id)), True, events
+            _record(conn, _current_row(conn, knowledge_id), root), True, events
         )
     return result
 
 
-def get_knowledge(conn, knowledge_id: str) -> KnowledgeRecord:
+def get_knowledge(
+    conn, knowledge_id: str, *, root: Path | None = None
+) -> KnowledgeRecord:
     if not isinstance(knowledge_id, str) or not knowledge_id.strip():
         raise ValidationError("id", "must be a non-blank string")
     row = _current_row(conn, knowledge_id)
     if row is None:
         raise ValidationError("id", f"unknown knowledge record {knowledge_id!r}")
-    return _record(conn, row)
+    return _record(conn, row, root)
 
 
 def knowledge_history(conn, knowledge_id: str) -> list[KnowledgeRevision]:
@@ -406,6 +488,7 @@ def list_knowledge(
     category: str | None = None,
     system: str | None = None,
     include_inactive: bool = False,
+    root: Path | None = None,
 ) -> list[KnowledgeRecord]:
     if status is not None and status not in KNOWLEDGE_STATUSES:
         raise ValidationError(
@@ -418,7 +501,7 @@ def list_knowledge(
     if system is not None and not isinstance(system, str):
         raise ValidationError("system", "must be a string")
     currents = _current_rows(conn)
-    derived = _Derived(conn, currents)
+    derived = _Derived(conn, currents, root)
     out = []
     for row in currents.values():  # ordered by id
         if not include_inactive and row["status"] in INACTIVE_KNOWLEDGE_STATUSES:
@@ -434,14 +517,14 @@ def list_knowledge(
 
 
 def search_knowledge(
-    conn, query: str, *, include_inactive: bool = False
+    conn, query: str, *, include_inactive: bool = False, root: Path | None = None
 ) -> list[KnowledgeRecord]:
     """Case-insensitive AND search over id, statement, system and rationale."""
     if not isinstance(query, str) or not query.strip():
         raise ValidationError("query", "must be a non-blank string")
     terms = query.casefold().split()
     currents = _current_rows(conn)
-    derived = _Derived(conn, currents)
+    derived = _Derived(conn, currents, root)
     out = []
     for row in currents.values():  # ordered by id
         if not include_inactive and row["status"] in INACTIVE_KNOWLEDGE_STATUSES:
@@ -457,7 +540,7 @@ def search_knowledge(
     return out
 
 
-def list_conflicts(conn) -> list[Conflict]:
+def list_conflicts(conn, *, root: Path | None = None) -> list[Conflict]:
     """Pairs of active records where one contradicts the other; each pair once."""
     currents = _current_rows(conn)
     active = {
@@ -470,7 +553,7 @@ def list_conflicts(conn) -> list[Conflict]:
         for target in json.loads(row["contradicts"]):
             if target != kid and target in active:
                 pairs.add(tuple(sorted((kid, target))))
-    derived = _Derived(conn, currents)
+    derived = _Derived(conn, currents, root)
     return [
         Conflict(derived.record(currents[a]), derived.record(currents[b]))
         for a, b in sorted(pairs)

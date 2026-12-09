@@ -1326,7 +1326,8 @@ class TestAntigravityAndRouteHooks:
             assert sess.provider == "google"
             assert sess.model == "gemini-4-neon"
 
-        # 2. PreToolUse (--as-user -> force_ask; normal -> allow)
+        # 2. PreToolUse (live-verified on Antigravity: {} denies the tool call;
+        # {"decision": "allow"} means this hook does not block; --as-user -> force_ask)
         allow_out = hooks.handle(
             json.dumps({
                 **common,
@@ -1395,6 +1396,110 @@ class TestAntigravityAndRouteHooks:
         )
         assert stop_out["decision"] == "continue"
         assert "unpublished" in stop_out["reason"]
+
+
+class TestAgyPreToolUsePolicy:
+    """Live-verified Antigravity PreToolUse contract: Antigravity treats {} as
+    DENY, so non---as-user calls and errors must return {"decision": "allow"}
+    (fail-open per D20), while --as-user returns force_ask."""
+
+    def pre(self, root, cmd=None, name="run_command", key="CommandLine"):
+        from agent_sync import hooks
+
+        tc = {"name": name}
+        if cmd is not None:
+            tc["args"] = {key: cmd}
+        return hooks.handle(json.dumps({
+            "conversationId": "allowlist-sess",
+            "workspacePaths": [str(root)],
+            "cwd": str(root),
+            "modelName": "gemini-4-neon",
+            "hookEventName": "PreToolUse",
+            "toolCall": tc,
+        }).encode())
+
+    @pytest.mark.parametrize("cmd", [
+        'agent-sync finish "done"',
+        "pytest",
+        "agent-sync knowledge list",
+    ])
+    def test_ordinary_commands_return_allow(self, project_root, cmd):
+        assert self.pre(project_root, cmd) == {"decision": "allow"}
+
+    def test_other_tools_return_allow(self, project_root):
+        assert self.pre(project_root, name="write_file") == {"decision": "allow"}
+        assert self.pre(project_root) == {"decision": "allow"}
+
+    def test_as_user_still_forces_ask(self, project_root):
+        out = self.pre(project_root, 'agent-sync finish "done" --as-user')
+        assert out["decision"] == "force_ask"
+
+    def test_error_fails_open_with_allow(self, project_root, monkeypatch):
+        from agent_sync import hooks
+
+        def boom(norm):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(hooks, "_find_project", boom)
+        assert self.pre(project_root, "agent-sync publish --as-user") == {"decision": "allow"}
+
+
+class TestPromptOperatingReminder:
+    """TASK-046 / SEARCH-011 proposal 1: a one-line closing operating reminder
+    ends every non-empty per-prompt block, within the 10,000-char budget."""
+
+    def start(self, root, sid="reader"):
+        from agent_sync import hooks
+
+        hooks.handle(json.dumps(ev("SessionStart", sid, root, source="startup")).encode())
+
+    def prompt_text(self, root, sid="reader"):
+        from agent_sync import hooks
+
+        out = hooks.handle(json.dumps(ev("UserPromptSubmit", sid, root, prompt="p")).encode())
+        assert out is not None
+        return out["hookSpecificOutput"]["additionalContext"]
+
+    def test_reminder_is_the_last_line(self, project_root):
+        from agent_sync import hooks
+
+        self.start(project_root)
+        publish_many(project_root, 1)
+        text = self.prompt_text(project_root)
+        assert text.splitlines()[-1] == hooks._PROMPT_REMINDER
+        assert len(text) <= 10000
+
+    def test_reminder_present_for_edits_only_block(self, project_root):
+        from agent_sync import hooks
+
+        self.start(project_root)
+        write(project_root, "edited.txt", "new")
+        hooks.handle(json.dumps(ev(
+            "PostToolUse", "reader", project_root, tool_name="Write",
+            tool_input={"file_path": str(project_root / "edited.txt")},
+        )).encode())
+        text = self.prompt_text(project_root)
+        assert "unpublished file edit" in text
+        assert text.splitlines()[-1] == hooks._PROMPT_REMINDER
+
+    def test_quiet_prompt_still_injects_nothing(self, project_root):
+        from agent_sync import hooks
+
+        self.start(project_root)
+        out = hooks.handle(json.dumps(
+            ev("UserPromptSubmit", "reader", project_root, prompt="p")
+        ).encode())
+        assert out is None
+
+    def test_reminder_survives_budget_pressure(self, project_root):
+        from agent_sync import hooks
+
+        publish_many(project_root, 60, summary="s" * 400)
+        self.start(project_root)
+        text = self.prompt_text(project_root)
+        assert len(text) <= 10000
+        assert "item(s) omitted;" in text
+        assert text.splitlines()[-1] == hooks._PROMPT_REMINDER
 
 
 # ---------------------------------------------------------------------------

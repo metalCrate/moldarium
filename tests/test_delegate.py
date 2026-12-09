@@ -1083,6 +1083,9 @@ class TestDelegateHereCLI:
         prompt = (
             delegate.PROMPT_TEMPLATE.format(task="Docs/Tasks/TASK-TEST.md")
             + delegate.INTERACTIVE_SCOPE_CLAUSE
+            # TASK-046: the qwen4-max route (qwen-t2) is tier 2, so the
+            # launch prompt carries the T1-T2 stepwise clause.
+            + delegate.tier_clause(2)
             + delegate.FINISH_PROMPT
         )
         argv = list(rec["argv"])
@@ -2786,11 +2789,206 @@ class TestModeAwarePrompt:
         delegate.UNATTENDED_SCOPE_CLAUSE,
         delegate.UNATTENDED_SCOPE_CLAUSE_NO_FINISH,
     ])
-    def test_single_line_and_at_most_six_clauses(self, mode):
+    def test_single_line_and_bounded_clause_count(self, mode):
+        # TASK-046 raised the cap from 6 to 8: the static core gained the
+        # guide pointer and the trust-boundary sentence (AUDIT-002 ranks 5
+        # and 10), on top of the five original clauses and one mode clause.
+        # The prompt stays single-line and the core stays bounded.
         text = delegate.PROMPT_TEMPLATE + mode
         assert "\n" not in text
         clauses = [s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s]
-        assert len(clauses) <= 6
+        assert len(clauses) <= 8
+
+    def test_strict_prompt_does_not_unconditionally_demand_tests(self):
+        # TASK-046 / AUDIT-002 rank 7: strict (dontAsk) denies tests, so the
+        # test clause is conditional and the strict suffix says so explicitly.
+        prompt = delegate.build_prompt(
+            "Docs/Tasks/T.md", unattended=True, delegation=AUTO_CLOSE_ID,
+            strict=True,
+        )
+        assert "when the task requires them and your mode permits it" in prompt
+        assert delegate.STRICT_CLAUSE in prompt
+        assert "and run the required tests; report" not in prompt
+        # Clause boundaries keep their separating space.
+        assert "approval. Your mode is strict" in prompt
+        assert "\n" not in prompt
+        assert not re.search(r"\bask\b", prompt, re.I)
+
+    def test_optional_parameters_keep_the_old_prompt_shape(self):
+        # Backward compatibility: omitting tier/delegation_mode/strict adds
+        # nothing beyond the pre-TASK-046 structure.
+        for unattended in (False, True):
+            prompt = delegate.build_prompt(
+                "Docs/Tasks/T.md", unattended=unattended,
+                delegation=AUTO_CLOSE_ID,
+            )
+            assert delegate.tier_clause(2) not in prompt
+            assert delegate.STRICT_CLAUSE not in prompt
+            for clause in delegate.MODE_CLAUSES.values():
+                assert clause not in prompt
+
+
+class TestTierClause:
+    def test_low_tiers_get_stepwise_verification(self):
+        for tier in (1, 2):
+            clause = delegate.tier_clause(tier)
+            assert "small steps" in clause
+            assert "one-line plan" in clause
+            assert "when your mode permits" in clause
+            assert "\n" not in clause
+
+    def test_high_tiers_get_consistency_and_edge_cases(self):
+        for tier in (3, 4):
+            clause = delegate.tier_clause(tier)
+            assert "cross-file consistency" in clause
+            assert "edge cases" in clause
+            assert "\n" not in clause
+
+    def test_unknown_tier_adds_nothing(self):
+        for tier in (None, 0, 5, -1, "2", True):
+            assert delegate.tier_clause(tier) == ""
+
+    def test_build_prompt_appends_the_tier_clause(self):
+        for tier in (1, 2, 3, 4):
+            prompt = delegate.build_prompt(
+                "Docs/Tasks/T.md", delegation=AUTO_CLOSE_ID, tier=tier
+            )
+            assert prompt == (
+                delegate.PROMPT_TEMPLATE.format(task="Docs/Tasks/T.md")
+                + delegate.INTERACTIVE_SCOPE_CLAUSE
+                + delegate.tier_clause(tier)
+                + delegate.FINISH_PROMPT
+            )
+            assert "\n" not in prompt
+
+    def test_static_core_identical_across_tiers(self):
+        prompts = [
+            delegate.build_prompt("Docs/Tasks/T.md", tier=t) for t in (1, 2, 3, 4)
+        ]
+        core = delegate.PROMPT_TEMPLATE.format(task="Docs/Tasks/T.md")
+        assert all(p.startswith(core) for p in prompts)
+
+
+class TestDelegationModeClauses:
+    def test_review_research_explore_add_one_sentence(self):
+        base = delegate.build_prompt("Docs/Tasks/T.md")
+        for mode, marker in (
+            ("review", "claim, not proof"),
+            ("research", "dated URL"),
+            ("explore", "make no edits"),
+        ):
+            prompt = delegate.build_prompt("Docs/Tasks/T.md", delegation_mode=mode)
+            assert marker in prompt
+            assert prompt == base + delegate.MODE_CLAUSES[mode]
+            assert "\n" not in prompt
+
+    def test_implement_and_unknown_add_nothing(self):
+        base = delegate.build_prompt("Docs/Tasks/T.md")
+        for mode in ("implement", None, "", "persona"):
+            assert delegate.build_prompt(
+                "Docs/Tasks/T.md", delegation_mode=mode
+            ) == base
+
+
+class TestDelegationModeParsing:
+    def mode(self, proj, text):
+        write_task(proj, text)
+        return delegate.task_delegation_mode(proj, "Docs/Tasks/TASK-TEST.md")
+
+    def test_declared_mode(self, proj):
+        for mode in delegate.DELEGATION_MODES:
+            assert self.mode(proj, f"# t\nDelegation mode: {mode}\n") == mode
+
+    def test_default_is_implement(self, proj):
+        assert self.mode(proj, "# t\nno declaration\n") == "implement"
+
+    def test_bom_is_stripped(self, proj):
+        path = write_task(proj, "# t\nDelegation mode: research\n")
+        path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+        assert delegate.task_delegation_mode(proj, "Docs/Tasks/TASK-TEST.md") == "research"
+
+    def test_fenced_declaration_is_ignored(self, proj):
+        assert self.mode(
+            proj, "# t\n```\nDelegation mode: explore\n```\n"
+        ) == "implement"
+
+    def test_indented_declaration_is_ignored(self, proj):
+        assert self.mode(proj, "# t\n  Delegation mode: explore\n") == "implement"
+
+    def test_first_declaration_wins(self, proj):
+        assert self.mode(
+            proj, "# t\nDelegation mode: research\nDelegation mode: explore\n"
+        ) == "research"
+
+    def test_review_of_infers_review(self, proj):
+        assert self.mode(proj, "# t\nReview of: 0123456789ab\n") == "review"
+
+    def test_declared_mode_overrides_review_inference(self, proj):
+        assert self.mode(
+            proj, "# t\nDelegation mode: implement\nReview of: 0123456789ab\n"
+        ) == "implement"
+
+    def test_unknown_value_is_ignored_and_warns(self, proj):
+        text = (
+            "# t\nDelegation mode: persona\n"
+            "\n## Allowed modifications\n\nx\n"
+            "\n## Acceptance criteria\n\n1. x\n"
+        )
+        assert self.mode(proj, text) == "implement"
+        warnings = delegate.task_schema_warnings(proj, "Docs/Tasks/TASK-TEST.md")
+        assert any("Delegation mode" in w and "persona" in w for w in warnings)
+        assert all(w.startswith("Warning:") for w in warnings)
+
+    def test_unknown_value_falls_back_to_review_inference(self, proj):
+        assert self.mode(
+            proj, "# t\nDelegation mode: persona\nReview of: 0123456789ab\n"
+        ) == "review"
+
+    def test_unreadable_task_defaults_to_implement(self, proj):
+        # A directory cannot be read as a task file; parsing must not raise.
+        assert delegate.task_delegation_mode(proj, "Docs") == "implement"
+
+    def test_mode_from_text_is_pure(self):
+        assert delegate.mode_from_text("Delegation mode: explore\n") == "explore"
+        assert delegate.mode_from_text("") == "implement"
+
+
+class TestModeAndTierReachTheLaunch:
+    """TASK-046: run() passes plan.tier and run_here parses the task's
+    delegation mode, so both suffixes reach the real launch prompt."""
+
+    def prompt_of(self, record_path):
+        argv = read_record(record_path)["argv"]
+        return next(
+            a for a in argv
+            if isinstance(a, str)
+            and a.startswith("You are an external development agent.")
+        )
+
+    def test_cli_prompt_carries_tier_and_mode(self, dcli, proj, home, record_path):
+        write_task(proj, "# t\nDelegation mode: review\n")
+        proc = dcli(
+            "delegate", "--task", "Docs/Tasks/TASK-TEST.md",
+            "--model", "qwen4-max", "--here", "--interactive", cwd=proj,
+        )
+        assert proc.returncode == 0, err_text(proc)
+        prompt = self.prompt_of(record_path)
+        assert delegate.tier_clause(2) in prompt  # qwen4-max routes at tier 2
+        assert delegate.MODE_CLAUSES["review"] in prompt
+
+    def test_strict_cli_prompt_is_mode_aware(self, dcli, proj, home, record_path):
+        write_trust(home, proj)
+        write_task(proj, COMPLIANT_TASK)
+        proc = dcli(
+            "delegate", "--task", "Docs/Tasks/TASK-TEST.md", "--here",
+            "--unattended", "--strict", "--delegation", AUTO_CLOSE_ID,
+            cwd=proj, env_extra={delegate.WINDOW_ENV: "1"}, input=b"",
+        )
+        assert proc.returncode == 0, err_text(proc)
+        prompt = self.prompt_of(record_path)
+        assert delegate.STRICT_CLAUSE in prompt
+        assert "when the task requires them and your mode permits it" in prompt
+        assert delegate.tier_clause(1) in prompt  # the default route is T1
 
 
 class TestHandoffCLI:
@@ -3229,9 +3427,11 @@ class TestSourcePropagation:
         seen = []
         real = completion.publish_started
 
-        def spy(root, delegation, task_rel, source=None, claude_session=None):
+        def spy(root, delegation, task_rel, source=None, claude_session=None,
+                title=None):
             seen.append(held[-1])
-            return real(root, delegation, task_rel, source, claude_session)
+            return real(root, delegation, task_rel, source, claude_session,
+                        title=title)
 
         monkeypatch.setattr(completion, "publish_started", spy)
         code = delegate.run_here(
@@ -3251,10 +3451,45 @@ class TestSourcePropagation:
         ]
         # TASK-045: the launch-time Claude session is recorded and is the very
         # ID passed to claude, so the hub can link a running delegation.
-        assert len(event.references) == 4
         recorded = event.references[3].removeprefix("claude-session:")
         passed = fake_claude[0].args
         assert passed[passed.index("--session-id") + 1] == recorded
+        # TASK-052: the deterministic title of the task file ("# task") is
+        # the last reference.
+        assert len(event.references) == 5
+        assert event.references[4] == "title:task"
+
+    def test_task_started_carries_declared_title(self, home, proj, monkeypatch, fake_claude):
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", False)
+        (proj / "Docs" / "Tasks" / "TASK-TEST.md").write_text(
+            "Title: Declared ‮ title\n# TASK-TEST Heading\n", encoding="utf-8"
+        )
+        code = delegate.run_here(
+            "Docs/Tasks/TASK-TEST.md", "qwen4-max", self.provider(), FAKE_KEY,
+            Path("/bin/claude"), proj, False, SOURCE_ID, None,
+        )
+        assert code == 0
+        with AgentSync.open(proj) as sync:
+            events = sync.events_of_type("task_started")
+        assert len(events) == 1
+        assert events[0].references[-1] == "title:Declared title"
+
+    def test_title_failure_drops_only_the_title(self, home, proj, monkeypatch, fake_claude):
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", False)
+
+        def boom(path):
+            raise OSError("task file locked")
+
+        monkeypatch.setattr(delegate, "extract_task_title", boom)
+        code = delegate.run_here(
+            "Docs/Tasks/TASK-TEST.md", "qwen4-max", self.provider(), FAKE_KEY,
+            Path("/bin/claude"), proj, False, SOURCE_ID, None,
+        )
+        assert code == 0
+        with AgentSync.open(proj) as sync:
+            events = sync.events_of_type("task_started")
+        assert len(events) == 1
+        assert not any(r.startswith("title:") for r in events[0].references)
 
     def test_untracked_delegation_publishes_nothing(self, home, proj, monkeypatch, fake_claude):
         monkeypatch.setattr(delegate, "_IS_WINDOWS", False)
@@ -3316,3 +3551,133 @@ class TestSourceCLI:
     def test_list_with_source_is_usage_error(self, dcli, proj):
         proc = dcli("delegate", "--list", "--source", "x", cwd=proj)
         assert proc.returncode == 2
+
+
+# ---------------------------------------------------------------------------
+# TASK-052: deterministic task title and progress pre-approval
+# ---------------------------------------------------------------------------
+
+
+class TestExtractTaskTitle:
+    """Criterion 1: Title: or first H1, BOM-safe, fence-aware, cleaned to one
+    line of at most 80 characters, stem fallback, provider key values refused."""
+
+    def write(self, tmp_path, text, name="TASK-052.md", bom=False):
+        path = tmp_path / name
+        data = text.encode("utf-8")
+        if bom:
+            data = b"\xef\xbb\xbf" + data
+        path.write_bytes(data)
+        return path
+
+    def test_title_declaration_wins_over_h1(self, tmp_path):
+        path = self.write(tmp_path, "# Heading title\n\nTitle: Declared title\n")
+        assert delegate.extract_task_title(path) == "Declared title"
+
+    def test_first_title_declaration_wins(self, tmp_path):
+        path = self.write(tmp_path, "Title: First\nTitle: Second\n")
+        assert delegate.extract_task_title(path) == "First"
+
+    @pytest.mark.parametrize("prefix", ["TASK", "SEARCH", "AUDIT", "PLAN", "FIX"])
+    def test_h1_strips_id_prefix(self, tmp_path, prefix):
+        path = self.write(tmp_path, f"# {prefix}-052 The real title\n")
+        assert delegate.extract_task_title(path) == "The real title"
+
+    def test_h1_without_prefix_kept(self, tmp_path):
+        path = self.write(tmp_path, "# Plain heading\n")
+        assert delegate.extract_task_title(path) == "Plain heading"
+
+    def test_bare_id_heading_keeps_whole_text(self, tmp_path):
+        path = self.write(tmp_path, "# TASK-052\n")
+        assert delegate.extract_task_title(path) == "TASK-052"
+
+    def test_first_h1_wins(self, tmp_path):
+        path = self.write(tmp_path, "# First\n\n# Second\n")
+        assert delegate.extract_task_title(path) == "First"
+
+    def test_bom_and_crlf(self, tmp_path):
+        path = self.write(
+            tmp_path, "# TASK-052 BOM title\r\n\r\nBody\r\n", bom=True
+        )
+        assert delegate.extract_task_title(path) == "BOM title"
+
+    def test_fenced_lines_ignored(self, tmp_path):
+        text = (
+            "```\nTitle: Fenced\n# Fenced heading\n```\n"
+            "~~~\n# Also fenced\n~~~\n"
+            "# Real heading\n"
+        )
+        path = self.write(tmp_path, text)
+        assert delegate.extract_task_title(path) == "Real heading"
+
+    def test_indented_declaration_is_not_top_level(self, tmp_path):
+        path = self.write(tmp_path, "  Title: Indented\n")
+        assert delegate.extract_task_title(path) == "TASK-052"  # stem
+
+    def test_second_level_heading_is_not_h1(self, tmp_path):
+        path = self.write(tmp_path, "## Sub heading\n")
+        assert delegate.extract_task_title(path) == "TASK-052"  # stem
+
+    def test_stem_fallback_without_heading(self, tmp_path):
+        path = self.write(tmp_path, "Only prose, no heading.\n", name="My Task.md")
+        assert delegate.extract_task_title(path) == "My Task"
+
+    def test_missing_file_falls_back_to_stem(self, tmp_path):
+        assert delegate.extract_task_title(tmp_path / "absent.md") == "absent"
+
+    def test_non_utf8_file_falls_back_to_stem(self, tmp_path):
+        path = tmp_path / "bad.md"
+        path.write_bytes(b"# \xff\xfe invalid utf-8")
+        assert delegate.extract_task_title(path) == "bad"
+
+    def test_control_and_bidi_characters_cleaned(self, tmp_path):
+        path = self.write(tmp_path, "# A\x00B‮C   D\n")
+        assert delegate.extract_task_title(path) == "A BC D"
+
+    def test_limited_to_80_characters_single_line(self, tmp_path):
+        path = self.write(tmp_path, "# " + "x" * 200 + "\n")
+        title = delegate.extract_task_title(path)
+        assert title == "x" * 80
+        assert "\n" not in title
+
+    def test_blank_after_cleaning_returns_none(self, tmp_path):
+        # Bidi-only heading: \S matches, but cleaning removes everything.
+        path = self.write(tmp_path, "# ‮\n")
+        assert delegate.extract_task_title(path) is None
+
+    def test_key_value_refused_without_printing(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("QWENCLOUD_API_KEY", FAKE_KEY)
+        monkeypatch.setattr(
+            delegate, "load_providers",
+            lambda: {"providers": {"p": {"key_env": "QWENCLOUD_API_KEY"}}},
+        )
+        path = self.write(tmp_path, f"# Title with {FAKE_KEY} inside\n")
+        assert delegate.extract_task_title(path) is None
+
+    def test_key_revealed_by_cleaning_is_refused(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("QWENCLOUD_API_KEY", "a b")
+        monkeypatch.setattr(
+            delegate, "load_providers",
+            lambda: {"providers": {"p": {"key_env": "QWENCLOUD_API_KEY"}}},
+        )
+        path = self.write(tmp_path, "# a\x00b\n")
+        assert delegate.extract_task_title(path) is None
+
+    def test_broken_provider_config_degrades_to_title(self, monkeypatch, tmp_path):
+        def boom():
+            raise RuntimeError("broken config")
+
+        monkeypatch.setattr(delegate, "load_providers", boom)
+        path = self.write(tmp_path, "# Still a title\n")
+        assert delegate.extract_task_title(path) == "Still a title"
+
+
+class TestProgressPreApproval:
+    """Criterion 2: FINISH_TOOLS pre-approves progress alongside finish."""
+
+    def test_finish_tools_include_progress(self):
+        for rule in (
+            "Bash(agent-sync finish *)", "PowerShell(agent-sync finish *)",
+            "Bash(agent-sync progress *)", "PowerShell(agent-sync progress *)",
+        ):
+            assert rule in delegate.FINISH_TOOLS.split(",")
