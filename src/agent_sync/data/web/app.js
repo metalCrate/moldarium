@@ -964,6 +964,20 @@
     });
     window.addEventListener("hashchange", refreshForTokenChange);
 
+    // The skip link must not rewrite the URL fragment: it carries the access
+    // token (#t=...), and a reload after "#main" would lose it (401 on /api).
+    var skip = document.querySelector(".skip-link");
+    if (skip) {
+      skip.addEventListener("click", function (event) {
+        event.preventDefault();
+        var main = document.getElementById("main");
+        if (main) {
+          main.setAttribute("tabindex", "-1");
+          main.focus();
+        }
+      });
+    }
+
     renderTabs();
     renderConnection();
     renderHistory();

@@ -17,6 +17,12 @@ Routes (fixed; no filesystem lookup from browser input):
 - ``GET /api/overview``-> ``{"projects": [...]}`` (bounded hub rows)
 - ``GET /api/history?project=&kind=tasks|sessions|events&q=&cursor=&limit=``
                          -> ``{"items": [...], "next_cursor": ...}``
+- ``GET /api/prompts``  -> ``{"items": [...]}`` pending agent prompts (D32)
+- ``POST /api/prompts/answer`` body ``{"id", "behavior": allow|deny|console,
+  "message"?, "answers"?}`` -> ``{"ok": true}``; the only write the hub
+  makes (D32): one small answer file for a pending request, never the
+  project database. Requires the token header, a same-origin ``Origin``
+  and ``Content-Type: application/json`` (so a cross-site form cannot post).
 
 API errors are ``{"error": "message"}`` with 400 (malformed input), 401
 (missing/invalid hub token), 403 (Host/Origin), 404 (unknown
@@ -46,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from urllib.parse import parse_qs, urlsplit
 
-from . import hub
+from . import hub, prompts
 from .core import PAGE_LIMIT_MAX
 from .errors import AgentSyncError, DatabaseError, ValidationError
 
@@ -64,7 +70,10 @@ ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/prompts.css": ("prompts.css", "text/css; charset=utf-8"),
+    "/prompts.js": ("prompts.js", "text/javascript; charset=utf-8"),
 }
+MAX_BODY_BYTES = 32768  # an answer is small; refuse anything larger
 DEFAULT_PAGE_LIMIT = 25
 MAX_URI_CHARS = 4096
 MAX_QUERY_FIELDS = 16
@@ -240,6 +249,8 @@ class _HubHandler(BaseHTTPRequestHandler):
             self._api_overview()
         elif path == "/api/history":
             self._api_history(parts.query)
+        elif path == "/api/prompts":
+            self._api_prompts()
         else:
             self._send_error_json(404, "not found")
 
@@ -328,10 +339,73 @@ class _HubHandler(BaseHTTPRequestHandler):
             # bounds event cursors to the SQLite INTEGER range.
             self._send_error_json(400, "malformed request")
 
+    def _prompt_roots(self) -> list:
+        from pathlib import Path
+
+        seen: list = []
+        for project in hub.project_index(
+            self.server.roots, cache=self.server.cache
+        ):
+            for root in project.get("roots") or [project["root"]]:
+                path = Path(root)
+                if path not in seen:
+                    seen.append(path)
+        return seen
+
+    def _api_prompts(self) -> None:
+        try:
+            items = prompts.list_pending(self._prompt_roots())
+        except (AgentSyncError, sqlite3.Error, OSError, ValueError) as exc:
+            self._send_error_json(500, str(exc))
+            return
+        self._send_json(200, {"items": items})
+
+    def do_POST(self) -> None:
+        if not self._guard():
+            return
+        path = urlsplit(self.path).path if len(self.path) <= MAX_URI_CHARS else ""
+        if path != "/api/prompts/answer":
+            self._reject_method(guarded=True)
+            return
+        if not self._token_ok():
+            self._send_error_json(401, "missing or invalid hub token")
+            return
+        # A browser always sends Origin on POST; require it so that only the
+        # bundled page (same origin, checked by _guard) can write.
+        if self.headers.get("Origin") is None:
+            self._send_error_json(403, "Origin required")
+            return
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            self._send_error_json(415, "Content-Type must be application/json")
+            return
+        length_text = self.headers.get("Content-Length") or ""
+        if not length_text.isdigit() or int(length_text) > MAX_BODY_BYTES:
+            self._send_error_json(400, "missing or oversized body")
+            return
+        try:
+            body = json.loads(self.rfile.read(int(length_text)).decode("utf-8"))
+            if not isinstance(body, dict):
+                raise ValueError("body must be an object")
+            found = prompts.answer(self._prompt_roots(), body.get("id"), body)
+        except prompts.AnswerError as exc:
+            self._send_error_json(400, str(exc))
+            return
+        except (ValueError, UnicodeDecodeError):
+            self._send_error_json(400, "malformed JSON body")
+            return
+        except (AgentSyncError, sqlite3.Error, OSError) as exc:
+            self._send_error_json(500, str(exc))
+            return
+        if not found:
+            self._send_error_json(404, "no such pending prompt (already answered?)")
+            return
+        self._send_json(200, {"ok": True})
+
     # -- everything else is refused ------------------------------------------
 
-    def _reject_method(self) -> None:
-        if not self._guard():
+    def _reject_method(self, guarded: bool = False) -> None:
+        if not guarded and not self._guard():
             return
         self.send_response(405)
         self.send_header("Allow", "GET")
@@ -343,7 +417,6 @@ class _HubHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    do_POST = _reject_method
     do_PUT = _reject_method
     do_DELETE = _reject_method
     do_PATCH = _reject_method
@@ -379,6 +452,8 @@ class HubServer(ThreadingHTTPServer):
         # Fresh per-server secret (TASK-011D): never reused across runs,
         # never sent in a request URL, never logged, never in a response.
         self.token = secrets.token_urlsafe(32)
+        # Before the bind: a failed bind calls server_close().
+        self.heartbeat = prompts.Heartbeat()
         super().__init__(("127.0.0.1", port), _HubHandler)
 
     def overview(self) -> dict:
@@ -386,6 +461,7 @@ class HubServer(ThreadingHTTPServer):
             return hub.web_overview(self.roots, cache=self.cache)
 
     def server_close(self) -> None:
+        self.heartbeat.stop()
         super().server_close()
         with self._overview_lock:
             cache, self.cache = self.cache, None
@@ -422,6 +498,7 @@ def serve(roots, *, port: int = 0, open_browser: bool = True) -> int:
             webbrowser.open(url)
         except (OSError, webbrowser.Error):
             pass  # a missing browser never kills the server
+    server.heartbeat.start()  # delegated agents may now ask this hub (D32)
     try:
         server.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:

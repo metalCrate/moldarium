@@ -6,7 +6,9 @@
   <meta name="color-scheme" content="light">
   <title>AgentSync Hub</title>
   <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/prompts.css">
   <script src="/app.js" defer></script>
+  <script src="/prompts.js" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -25,6 +27,14 @@
   </header>
 
   <main id="main">
+    <section class="prompts" id="prompts-panel" aria-labelledby="prompts-heading" hidden>
+      <div class="section-head">
+        <h2 id="prompts-heading">Needs you</h2>
+        <p class="section-note" id="prompts-note"></p>
+      </div>
+      <div id="prompts-list"></div>
+    </section>
+
     <section class="project-bar" aria-labelledby="project-bar-heading">
       <h2 id="project-bar-heading" class="visually-hidden">Project selection</h2>
       <label class="project-label" for="project-select">Project</label>
@@ -83,7 +93,7 @@
 
   <footer class="foot">
     <p>
-      Read-only: nothing here changes data. “Active” means no end was recorded, not
+      Read-only except for answering agent prompts (Allow/Deny/answers) in “Needs you”: nothing else here changes data. “Active” means no end was recorded, not
       proven running. Reports and verification are agent claims (self-reported);
       reviews are separate records. Lock-held delegations may be queued.
     </p>

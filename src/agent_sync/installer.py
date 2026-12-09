@@ -31,6 +31,7 @@ EVENTS = (
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
+    "PermissionRequest",
     "PostToolUse",
     "Stop",
     "SessionEnd",
@@ -39,7 +40,8 @@ MATCHERS = {
     "PreToolUse": "Bash|PowerShell",
     "PostToolUse": "Write|Edit|NotebookEdit",
 }
-TIMEOUTS = {"SessionStart": 60, "UserPromptSubmit": 30}
+# PermissionRequest may wait for the web hub (prompts.MAX_WAIT is below this).
+TIMEOUTS = {"SessionStart": 60, "UserPromptSubmit": 30, "PermissionRequest": 600}
 DEFAULT_TIMEOUT = 10
 
 
@@ -196,16 +198,24 @@ def _merge(settings: dict, command: str) -> dict:
 
 
 def _remove_ours(settings: dict) -> dict:
-    """Remove AgentSync's entries and the containers they leave empty."""
+    """Remove AgentSync's entries and the containers *we* leave empty.
+
+    A container that was already empty before our removal (a user-owned
+    ``"Stop": []`` or ``"hooks": {}``) is preserved: only event lists we
+    emptied by dropping our own groups, and a ``hooks`` object that became
+    empty because we deleted such an event, are removed.
+    """
     cleaned = json.loads(json.dumps(settings))
     hooks = cleaned.get("hooks")
     if not isinstance(hooks, dict):
         return cleaned
+    removed_any = False
     for event in list(hooks):
         groups = hooks[event]
         if not isinstance(groups, list):
             continue
         kept_groups = []
+        removed_here = False
         for group in groups:
             if not isinstance(group, dict):
                 kept_groups.append(group)
@@ -214,24 +224,55 @@ def _remove_ours(settings: dict) -> dict:
             if isinstance(hook_list, list):
                 kept = [h for h in hook_list if not _is_ours(h)]
                 if len(kept) != len(hook_list):
+                    removed_here = True
                     if not kept:
                         continue  # we emptied the group: drop it
                     group = {**group, "hooks": kept}
             kept_groups.append(group)
         if kept_groups:
             hooks[event] = kept_groups
-        else:
-            del hooks[event]
-    if not hooks:
+        elif removed_here:
+            del hooks[event]  # we emptied a previously non-empty event
+        if removed_here:
+            removed_any = True
+        # else: a pre-existing empty list is user-owned; leave it in place
+    if not hooks and removed_any:
         del cleaned["hooks"]
     return cleaned
+
+
+def _record_opt_out(path: Path, name: str, disabled: bool) -> None:
+    """``set_setup_opt_out`` with a locked/read-only file surfaced as a clear
+    domain error instead of an ``OSError`` traceback. A malformed opt-out file
+    already raises ``AgentSyncError`` from ``_read_opt_out``."""
+    try:
+        set_setup_opt_out(path, name, disabled)
+    except OSError as exc:
+        raise AgentSyncError(
+            f"cannot update {path}; fix or delete it: {exc}"
+        ) from exc
+
+
+def _rollback_opt_out(path: Path, name: str, disabled: bool) -> None:
+    """Best-effort restore of the previous opt-out after the second step of an
+    install/uninstall failed, so the hook file and the recorded choice never
+    diverge. Never masks the original error."""
+    try:
+        set_setup_opt_out(path, name, disabled)
+    except (AgentSyncError, OSError):
+        pass
 
 
 def install(root: Path, *, client: str = "claude") -> dict:
     """Merge the hooks into the project's hook config for *client* (``claude``
     -> ``.claude/settings.local.json``, ``agy`` -> ``.agents/hooks.json``),
     then run one detection so the first session does not pay for the initial
-    scan. Returns ``{"settings", "detection", "detection_error"}``."""
+    scan. Returns ``{"settings", "detection", "detection_error"}``.
+
+    The opt-out is cleared *before* the hook file is written: a failure to
+    record it leaves the hooks untouched and surfaces an error. If the write
+    then fails, the opt-out is restored so startup auto-setup does not silently
+    install hooks the explicit install reported as failed."""
     if client not in HOOK_CLIENTS:
         raise AgentSyncError(
             f"unknown hooks client {client!r}; expected one of: "
@@ -252,9 +293,15 @@ def install(root: Path, *, client: str = "claude") -> dict:
         if client == "agy"
         else _merge(settings, command)
     )
-    if merged != settings or not path.exists():
-        _atomic_write(path, merged)
-    set_setup_opt_out(_hooks_opt_out_path(root), client, False)
+    opt_out = _hooks_opt_out_path(root)
+    was_opted_out = client in _read_opt_out(opt_out)
+    _record_opt_out(opt_out, client, False)
+    try:
+        if merged != settings or not path.exists():
+            _atomic_write(path, merged)
+    except (OSError, ValueError) as exc:
+        _rollback_opt_out(opt_out, client, was_opted_out)
+        raise AgentSyncError(f"cannot update {path}: {exc}") from exc
 
     detection = None
     detection_error = None
@@ -276,7 +323,13 @@ def install(root: Path, *, client: str = "claude") -> dict:
 
 def uninstall(root: Path, *, client: str = "claude") -> Path:
     """Remove only AgentSync's entries (a missing file is fine) and remember
-    the choice, so that startup auto-setup does not add them again."""
+    the choice, so that startup auto-setup does not add them again.
+
+    The opt-out is recorded *before* the hook file is touched: if recording it
+    fails (read-only/locked or malformed ``setup_opt_out.json``) the hooks are
+    left unchanged and the error surfaces, so a later startup setup does not
+    re-add hooks that were never removed. If the hook write then fails, the
+    opt-out is restored so the file and the recorded choice do not diverge."""
     if client not in HOOK_CLIENTS:
         raise AgentSyncError(
             f"unknown hooks client {client!r}; expected one of: "
@@ -284,25 +337,32 @@ def uninstall(root: Path, *, client: str = "claude") -> Path:
         )
     resolved = Path(root).resolve()
     path = agy_hooks_path(resolved) if client == "agy" else settings_path(resolved)
-    if not path.exists():
-        set_setup_opt_out(_hooks_opt_out_path(resolved), client, True)
-        return path
-    settings = _read_settings(path)
-    cleaned = (
-        _remove_ours_agy(settings)
-        if client == "agy"
-        else _remove_ours(settings)
-    )
-    if cleaned != settings:
-        if client == "agy" and not cleaned:
-            path.unlink()
-            try:
-                path.parent.rmdir()
-            except OSError:
-                pass
-        else:
-            _atomic_write(path, cleaned)
-    set_setup_opt_out(_hooks_opt_out_path(resolved), client, True)
+    opt_out = _hooks_opt_out_path(resolved)
+    was_opted_out = client in _read_opt_out(opt_out)
+    _record_opt_out(opt_out, client, True)
+    try:
+        if path.exists():
+            settings = _read_settings(path)
+            cleaned = (
+                _remove_ours_agy(settings)
+                if client == "agy"
+                else _remove_ours(settings)
+            )
+            if cleaned != settings:
+                if client == "agy" and not cleaned:
+                    path.unlink()
+                    try:
+                        path.parent.rmdir()
+                    except OSError:
+                        pass
+                else:
+                    _atomic_write(path, cleaned)
+    except AgentSyncError:
+        _rollback_opt_out(opt_out, client, was_opted_out)
+        raise
+    except OSError as exc:
+        _rollback_opt_out(opt_out, client, was_opted_out)
+        raise AgentSyncError(f"cannot update {path}: {exc}") from exc
     return path
 
 

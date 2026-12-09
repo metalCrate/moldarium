@@ -686,6 +686,20 @@ def _handle_agy(data: dict, event: str) -> dict:
         return {"decision": "allow"} if event == "PreToolUse" else {}
 
 
+def _permission_request(data: dict) -> dict | None:
+    """Let the web hub answer a delegated agent's prompt (TASK-044, D30).
+    Only for delegated sessions while a hub is serving; otherwise nothing,
+    and Claude Code shows its normal console dialog."""
+    if not os.environ.get("AGENT_SYNC_DELEGATION"):
+        return None
+    root = _find_project(data)
+    if root is None:
+        return None
+    from . import prompts
+
+    return prompts.hook_decision(data, root)
+
+
 def handle(raw: bytes) -> dict | None:
     """Parse one hook event and return its output document, or None."""
     try:
@@ -702,6 +716,7 @@ def handle(raw: bytes) -> dict | None:
     handlers = {
         "PreToolUse": _pre_tool_use,
         "PostToolUse": _post_tool_use,
+        "PermissionRequest": _permission_request,
         "SessionStart": _session_start,
         "UserPromptSubmit": _user_prompt_submit,
         "Stop": _stop,

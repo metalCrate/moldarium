@@ -1,0 +1,22 @@
+/* Agent prompts panel (TASK-044). Reuses the app.css tokens. */
+.prompts { margin: 0 0 1.25rem; }
+.prompts[hidden] { display: none; }
+.prompt { border-left: 4px solid var(--warn-ink); margin: 0 0 .75rem; padding: 0; }
+.prompt--busy { opacity: .6; pointer-events: none; }
+.prompt-summary { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; padding: .7rem 1rem; cursor: pointer; }
+.prompt-tool { font-family: var(--mono); font-weight: 600; }
+.prompt-who { color: var(--muted); }
+.prompt-body { padding: 0 1rem 1rem; }
+.prompt-meta { color: var(--muted); font-size: .85rem; margin: 0 0 .5rem; overflow-wrap: anywhere; }
+.prompt-input { font-family: var(--mono); font-size: .85rem; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: .6rem .75rem; margin: 0 0 .75rem; max-height: 22rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.prompt-q { border: 1px solid var(--line); border-radius: 6px; margin: 0 0 .75rem; padding: .5rem .75rem; }
+.prompt-q legend { font-weight: 600; padding: 0 .3rem; }
+.prompt-opt { display: flex; gap: .5rem; align-items: flex-start; padding: .3rem 0; }
+.prompt-opt-text { display: flex; flex-direction: column; }
+.prompt-opt-desc { color: var(--muted); font-size: .85rem; }
+.prompt-other-input, .prompt-reason { flex: 1 1 14rem; min-width: 10rem; padding: .35rem .5rem; border: 1px solid var(--line); border-radius: 4px; font: inherit; }
+.prompt-actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+.prompt-actions button { padding: .45rem .9rem; border-radius: 6px; border: 1px solid var(--line); background: var(--card); font: inherit; cursor: pointer; }
+.prompt-allow { background: var(--ok-bg) !important; color: var(--ok-ink); border-color: var(--ok-ink) !important; }
+.prompt-deny { background: var(--bad-bg) !important; color: var(--bad-ink); border-color: var(--bad-ink) !important; }
+.prompt-error { color: var(--bad-ink); margin: .5rem 0 0; min-height: 1em; }
