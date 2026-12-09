@@ -340,6 +340,35 @@
     return h("li", {}, row);
   }
 
+  function formatElapsed(seconds) {
+    if (seconds < 60) return seconds + "s";
+    if (seconds < 3600) return Math.floor(seconds / 60) + "m " + (seconds % 60) + "s";
+    return Math.floor(seconds / 3600) + "h " + Math.floor((seconds % 3600) / 60) + "m";
+  }
+
+  // TASK-044 follow-up: start, source, elapsed time and approximate tokens.
+  // No start record means no line at all; tokens are shown only when a
+  // transcript was read, never as zero.
+  function timingBlock(timing) {
+    var tokens;
+    if (timing.usage) {
+      var u = timing.usage;
+      var total = (u.input_tokens || 0) + (u.output_tokens || 0) + (u.cache_read_input_tokens || 0);
+      tokens = total.toLocaleString() + " (in " + (u.input_tokens || 0).toLocaleString()
+        + ", out " + (u.output_tokens || 0).toLocaleString() + ", cached "
+        + (u.cache_read_input_tokens || 0).toLocaleString() + ")"
+        + (u.partial ? " · partial" : "") + " · approximate";
+    } else {
+      tokens = timing.running ? "available after the run reports" : "no transcript found";
+    }
+    return h("dl", { class: "timing" },
+      h("dt", { text: "Source" }), h("dd", { text: timing.source || "not recorded" }),
+      h("dt", { text: "Started" }), h("dd", {}, timeEl(timing.started_at)),
+      h("dt", { text: timing.running ? "Elapsed so far" : "Elapsed" }),
+      h("dd", { text: formatElapsed(timing.elapsed_seconds) }),
+      h("dt", { text: "Tokens" }), h("dd", { text: tokens }));
+  }
+
   function delegationRow(delegation, projectKey) {
     var state = String(delegation.state || "");
     var stateLabel = DELEGATION_STATE_LABELS[state] || state || "unknown";
@@ -350,6 +379,7 @@
       h("span", { class: "row-title", text: delegation.task || "task unknown", title: delegation.task || "" }));
     var row = h("details", { class: "row" }, summary);
     var body = h("div", { class: "row-body" });
+    if (delegation.timing) body.append(timingBlock(delegation.timing));
     if (delegation.report) {
       body.append(reportEvidence(delegation.report, delegation.review));
       if (delegation.report_count > 1) {

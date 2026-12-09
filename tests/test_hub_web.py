@@ -1668,3 +1668,70 @@ def test_cursor_codec_roundtrip():
         hub_web._decode_cursor("sessions", hub_web._encode_cursor("sessions", 5))
     with pytest.raises(ValidationError):
         hub_web._decode_cursor("events", "")
+
+
+class _FakeEvent:
+    def __init__(self, timestamp, references, author=None):
+        self._data = {
+            "timestamp": timestamp,
+            "references": references,
+            "author": author or {},
+            "summary": "s",
+        }
+
+    def to_json(self):
+        return dict(self._data)
+
+
+def test_task_starts_keeps_newest_start_and_source():
+    events = [
+        _FakeEvent("2026-12-09T10:05:00Z", ["x", "delegation:aaaaaaaaaaaa", "source:flash-t1"]),
+        _FakeEvent("2026-12-09T09:00:00Z", ["delegation:aaaaaaaaaaaa"]),
+        _FakeEvent("2026-12-09T09:30:00Z", ["delegation:bad"]),
+    ]
+    starts = hub._task_starts(events)
+    assert starts == {
+        "aaaaaaaaaaaa": {"started_at": "2026-12-09T10:05:00Z", "source": "flash-t1"}
+    }
+
+
+def test_delegation_timing_running_and_ended():
+    start = {"started_at": "2026-12-09T10:00:00Z", "source": None}
+    now = hub._parse_timestamp("2026-12-09T10:02:30Z")
+    running = hub._delegation_timing({"report": None}, start, now)
+    assert running["running"] is True
+    assert running["elapsed_seconds"] == 150
+    assert running["usage"] is None
+    assert running["ended_at"] is None
+
+    report = {"timestamp": "2026-12-09T10:01:00Z", "author": {}}
+    ended = hub._delegation_timing({"report": report}, start, now)
+    assert ended["running"] is False
+    assert ended["elapsed_seconds"] == 60
+    assert ended["ended_at"] == "2026-12-09T10:01:00Z"
+
+
+def test_delegation_timing_without_start_is_none():
+    now = hub._parse_timestamp("2026-12-09T10:02:30Z")
+    assert hub._delegation_timing({"report": None}, None, now) is None
+
+
+def test_delegation_usage_none_without_link_and_totals_with_transcript(monkeypatch):
+    assert hub._delegation_usage(None) is None
+    assert hub._delegation_usage({"author": {}}) is None
+
+    class Reader:
+        def read(self, session_id, provider=None):
+            assert session_id == "sess-1"
+            return {
+                "input_tokens": 10, "output_tokens": 4,
+                "cache_read_input_tokens": 2, "cache_creation_input_tokens": 0,
+                "messages": 3, "partial": False,
+            }
+
+    monkeypatch.setattr(hub, "_usage_reader", lambda: Reader())
+    report = {"author": {"session_id": "sess-1", "provider": "anthropic"}}
+    usage_out = hub._delegation_usage(report)
+    assert usage_out["input_tokens"] == 10
+    assert usage_out["messages"] == 3
+    assert usage_out["partial"] is False

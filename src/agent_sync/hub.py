@@ -36,12 +36,13 @@ import os
 import re
 import sqlite3
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import locks, review
+from . import locks, review, usage
 from .core import AgentSync
 from .db import SCHEMA_VERSION, connect_readonly
 from .errors import (
@@ -965,6 +966,7 @@ def _web_project_snapshot(
     entry["error"] = None
     reports_by_id: dict[str, list[dict]] = {}
     reviews_by_id: dict[str, review.ReviewRecord] = {}
+    starts_by_id: dict[str, dict] = {}
     if not db_path.is_file():
         entry["db_status"] = "missing"
         entry["error"] = _MISSING_DB_ERROR
@@ -984,6 +986,9 @@ def _web_project_snapshot(
                         # a full-history fetch (PLAN-003 W2).
                         "reports": sync.events_page(
                             event_type="task_completed", limit=WEB_SECTION_LIMIT
+                        ),
+                        "starts": sync.events_page(
+                            event_type="task_started", limit=WEB_SECTION_LIMIT
                         ),
                         "reviews": sync.events_page(
                             event_type=review.REVIEW_EVENT_TYPE,
@@ -1008,6 +1013,7 @@ def _web_project_snapshot(
                 reports_by_id = _reports_by_delegation(
                     list(reversed(rows["reports"]))
                 )
+                starts_by_id = _task_starts(rows.get("starts", []))
                 # Newest review per delegation wins (rows are newest first).
                 for event in rows["reviews"]:
                     record = review._review_from_event(event)
@@ -1031,8 +1037,95 @@ def _web_project_snapshot(
     entry["delegations"] = _web_delegations(db_path, reports_by_id, lock_cache)
     if entry["db_status"] == "ok":
         _backfill_reports(root, db_path, entry["delegations"], reviews_by_id)
+    now = datetime.now(timezone.utc)
+    for delegation in entry["delegations"]:
+        delegation["timing"] = _delegation_timing(
+            delegation, starts_by_id.get(delegation["id"]), now
+        )
     _attach_reviews(entry["delegations"], reviews_by_id)
     return entry
+
+
+_USAGE_LOCK = threading.Lock()
+_USAGE_READER: usage.UsageReader | None = None
+
+
+def _usage_reader() -> usage.UsageReader:
+    """One bounded, read-only transcript reader shared by the hub (D31)."""
+    global _USAGE_READER
+    with _USAGE_LOCK:
+        if _USAGE_READER is None:
+            _USAGE_READER = usage.UsageReader()
+        return _USAGE_READER
+
+
+def _task_starts(events: list[Event]) -> dict[str, dict]:
+    """Delegation ID -> the newest ``task_started`` (TASK-042), with the
+    self-reported source label. ``events`` are newest first."""
+    out: dict[str, dict] = {}
+    for event in events:
+        data = _sanitize_event(event.to_json())
+        did = None
+        source = None
+        for ref in data["references"]:
+            if did is None and ref.startswith("delegation:"):
+                did = ref[len("delegation:"):]
+            elif source is None and ref.startswith("source:"):
+                source = _line(ref[len("source:"):], 80) or None
+        if did and _DELEGATION_ID_RE.fullmatch(did) and did not in out:
+            out[did] = {"started_at": data["timestamp"], "source": source}
+    return out
+
+
+def _parse_timestamp(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _delegation_usage(report: dict | None) -> dict | None:
+    """Approximate token totals for the Claude session that filed *report*,
+    read from its local transcript. None (not zero) when there is no session
+    link or no transcript; a running delegation has no report, so no link."""
+    author = (report or {}).get("author") or {}
+    session_id = author.get("session_id")
+    if not session_id:
+        return None
+    try:
+        result = _usage_reader().read(session_id, provider=author.get("provider"))
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if result is None:
+        return None
+    out = {key: result[key] for key in usage.TOKEN_KEYS}
+    out["messages"] = result["messages"]
+    out["partial"] = bool(result.get("partial", False))
+    return out
+
+
+def _delegation_timing(row: dict, start: dict | None, now: datetime) -> dict | None:
+    """Start, source, elapsed time and approximate usage for one delegation.
+    Elapsed time runs to the report, or to *now* while the run is unreported.
+    Without a recorded start there is nothing honest to show: None."""
+    started = _parse_timestamp((start or {}).get("started_at"))
+    if started is None:
+        return None
+    report = row.get("report")
+    ended_at = (report or {}).get("timestamp")
+    ended = _parse_timestamp(ended_at) if ended_at else None
+    end = ended if ended is not None else now
+    return {
+        "started_at": start["started_at"],
+        "source": start.get("source"),
+        "ended_at": ended_at if ended is not None else None,
+        "elapsed_seconds": max(0, int((end - started).total_seconds())),
+        "running": report is None,
+        "usage": _delegation_usage(report),
+    }
 
 
 def web_overview(
