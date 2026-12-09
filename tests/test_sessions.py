@@ -132,6 +132,76 @@ def test_main_session_may_delegate(launched, project_root):
     assert "AGENT_SYNC_DELEGATED" not in env
 
 
+def test_route_ids_resolve_to_model_provider_and_default_effort(
+    launched, project_root, home
+):
+    root = str(project_root)
+    assert main_session.start("flash-t1", root) == 7
+    flash_id = main_session.load(project_root)[0]["id"]
+    assert main_session.start("qwen-t2", root) == 7
+    qwen_id = main_session.load(project_root)[0]["id"]
+    flash, qwen = launched
+    for (args, env), model, effort, session_id in (
+        (flash, "deepseek-v4.1-flash-1017", "max", flash_id),
+        (qwen, "qwen4-max", "high", qwen_id),
+    ):
+        assert args == [
+            "claude.exe", "--model", model, "--session-id", session_id,
+            "--effort", effort, *delegate.web_search_args({}),
+        ]
+        assert env["ANTHROPIC_MODEL"] == model
+        assert env["ANTHROPIC_AUTH_TOKEN"] == "fake"
+    records = main_session.load(project_root)
+    assert [record["model"] for record in records] == [
+        "qwen4-max", "deepseek-v4.1-flash-1017",
+    ]
+    assert [record["effort"] for record in records] == ["high", "max"]
+
+
+def test_route_default_effort_yields_to_an_explicit_effort(launched, project_root):
+    assert main_session.start("qwen-t2", str(project_root), effort="medium") == 7
+    (args, _), = launched
+    assert args[args.index("--effort") + 1] == "medium"
+
+
+def test_unavailable_routes_are_rejected(launched, project_root):
+    with pytest.raises(DelegationError, match="unavailable"):
+        main_session.start("glm-review", str(project_root))
+    with pytest.raises(DelegationError, match="unavailable"):
+        main_session.start("sol-t2", str(project_root))  # codex runner, disabled
+    assert launched == [] and main_session.load(project_root) == []
+
+
+def test_route_with_an_unimplemented_runner_is_rejected(
+    launched, project_root, monkeypatch
+):
+    config = delegate.load_providers()
+    config["routes"]["fake-t1"] = {
+        **config["routes"]["flash-t1"], "runner": "codex", "available": True,
+    }
+    monkeypatch.setattr(delegate, "load_providers", lambda: config)
+    with pytest.raises(DelegationError, match="requires runner 'codex'"):
+        main_session.start("fake-t1", str(project_root))
+    assert launched == [] and main_session.load(project_root) == []
+
+
+def test_saved_route_id_record_resumes_the_actual_model(
+    launched, home, project_root
+):
+    session_id = "11111111-1111-1111-1111-111111111111"
+    main_session.remember(project_root, {
+        "id": session_id, "model": "flash-t1",
+        "permission_mode": None, "effort": None,
+    })
+    talk(home, session_id)  # on the route's provider profile
+    assert main_session.start(None, str(project_root), resume=True) == 7
+    (args, _), = launched
+    assert args == [
+        "claude.exe", "--model", "deepseek-v4.1-flash-1017", "--resume",
+        session_id, *delegate.web_search_args({}),
+    ]
+
+
 def test_web_search_disabled_for_native_and_opt_out(monkeypatch):
     assert delegate.web_search_args({"native": True}) == []
     monkeypatch.setenv("AGENT_SYNC_DISABLE_WEB_SEARCH", "1")

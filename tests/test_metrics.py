@@ -56,6 +56,7 @@ def test_empty_database(sync):
     assert report["delegations"]["discovered"] == 0
     assert report["delegations"]["outcomes"] == {
         "reported": 0,
+        "blocked": 0,
         "ended": 0,
         "timeout": 0,
         "unknown": 0,
@@ -140,6 +141,7 @@ def test_mixed_outcomes_and_honest_states(sync):
     assert delegations["reports"] == 2
     assert delegations["outcomes"] == {
         "reported": 2,
+        "blocked": 0,
         "ended": 1,
         "timeout": 1,
         "unknown": 1,
@@ -189,6 +191,45 @@ def test_mixed_outcomes_and_honest_states(sync):
 
     # Deterministic for the same database and arguments.
     assert metrics.compute_metrics(sync, **arguments) == report
+
+
+def test_blocked_report_is_a_distinct_outcome(sync):
+    session = sync.register_session("claude", provider="native", model="opus")
+    publish(
+        sync,
+        "task_completed",
+        references=[
+            "Docs/Tasks/T.md", "delegation:aaaaaaaaaaaa", "outcome:blocked",
+        ],
+        session_id=session.session_id,
+    )
+    publish(
+        sync,
+        "task_completed",
+        references=["Docs/Tasks/T.md", "delegation:bbbbbbbbbbbb"],
+        session_id=session.session_id,
+    )
+    report = metrics.compute_metrics(sync)
+    outcomes = report["delegations"]["outcomes"]
+    assert outcomes["blocked"] == 1 and outcomes["reported"] == 1
+    items = {item["delegation"]: item for item in report["delegations"]["items"]}
+    assert items["aaaaaaaaaaaa"]["outcome"] == "blocked"
+    # No fabricated verification: models has no blocked status.
+    assert items["aaaaaaaaaaaa"]["verification_status"] is None
+    assert items["bbbbbbbbbbbb"]["outcome"] == "reported"
+    # The latest report decides: a normal retry clears the blocked outcome.
+    publish(
+        sync,
+        "task_completed",
+        references=["Docs/Tasks/T.md", "delegation:aaaaaaaaaaaa"],
+        session_id=session.session_id,
+    )
+    items = {
+        item["delegation"]: item
+        for item in metrics.compute_metrics(sync)["delegations"]["items"]
+    }
+    assert items["aaaaaaaaaaaa"]["outcome"] == "reported"
+    assert items["aaaaaaaaaaaa"]["report_count"] == 2
 
 
 def test_instance_readonly_and_path_agree(sync, project_root):
@@ -302,6 +343,7 @@ def test_offline_eval_suite_passes():
     assert any("negative-control" in case_id for case_id in case_ids)
     assert delegation["metrics"]["delegations"]["outcomes"] == {
         "reported": 4,
+        "blocked": 0,
         "ended": 1,
         "timeout": 1,
         "unknown": 1,

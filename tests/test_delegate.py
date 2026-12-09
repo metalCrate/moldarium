@@ -1083,6 +1083,9 @@ class TestDelegateHereCLI:
         prompt = (
             delegate.PROMPT_TEMPLATE.format(task="Docs/Tasks/TASK-TEST.md")
             + delegate.INTERACTIVE_SCOPE_CLAUSE
+            # TASK-046: the qwen4-max route (qwen-t2) is tier 2, so the
+            # launch prompt carries the T1-T2 stepwise clause.
+            + delegate.tier_clause(2)
             + delegate.FINISH_PROMPT
         )
         argv = list(rec["argv"])
@@ -2786,11 +2789,206 @@ class TestModeAwarePrompt:
         delegate.UNATTENDED_SCOPE_CLAUSE,
         delegate.UNATTENDED_SCOPE_CLAUSE_NO_FINISH,
     ])
-    def test_single_line_and_at_most_six_clauses(self, mode):
+    def test_single_line_and_bounded_clause_count(self, mode):
+        # TASK-046 raised the cap from 6 to 8: the static core gained the
+        # guide pointer and the trust-boundary sentence (AUDIT-002 ranks 5
+        # and 10), on top of the five original clauses and one mode clause.
+        # The prompt stays single-line and the core stays bounded.
         text = delegate.PROMPT_TEMPLATE + mode
         assert "\n" not in text
         clauses = [s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s]
-        assert len(clauses) <= 6
+        assert len(clauses) <= 8
+
+    def test_strict_prompt_does_not_unconditionally_demand_tests(self):
+        # TASK-046 / AUDIT-002 rank 7: strict (dontAsk) denies tests, so the
+        # test clause is conditional and the strict suffix says so explicitly.
+        prompt = delegate.build_prompt(
+            "Docs/Tasks/T.md", unattended=True, delegation=AUTO_CLOSE_ID,
+            strict=True,
+        )
+        assert "when the task requires them and your mode permits it" in prompt
+        assert delegate.STRICT_CLAUSE in prompt
+        assert "and run the required tests; report" not in prompt
+        # Clause boundaries keep their separating space.
+        assert "approval. Your mode is strict" in prompt
+        assert "\n" not in prompt
+        assert not re.search(r"\bask\b", prompt, re.I)
+
+    def test_optional_parameters_keep_the_old_prompt_shape(self):
+        # Backward compatibility: omitting tier/delegation_mode/strict adds
+        # nothing beyond the pre-TASK-046 structure.
+        for unattended in (False, True):
+            prompt = delegate.build_prompt(
+                "Docs/Tasks/T.md", unattended=unattended,
+                delegation=AUTO_CLOSE_ID,
+            )
+            assert delegate.tier_clause(2) not in prompt
+            assert delegate.STRICT_CLAUSE not in prompt
+            for clause in delegate.MODE_CLAUSES.values():
+                assert clause not in prompt
+
+
+class TestTierClause:
+    def test_low_tiers_get_stepwise_verification(self):
+        for tier in (1, 2):
+            clause = delegate.tier_clause(tier)
+            assert "small steps" in clause
+            assert "one-line plan" in clause
+            assert "when your mode permits" in clause
+            assert "\n" not in clause
+
+    def test_high_tiers_get_consistency_and_edge_cases(self):
+        for tier in (3, 4):
+            clause = delegate.tier_clause(tier)
+            assert "cross-file consistency" in clause
+            assert "edge cases" in clause
+            assert "\n" not in clause
+
+    def test_unknown_tier_adds_nothing(self):
+        for tier in (None, 0, 5, -1, "2", True):
+            assert delegate.tier_clause(tier) == ""
+
+    def test_build_prompt_appends_the_tier_clause(self):
+        for tier in (1, 2, 3, 4):
+            prompt = delegate.build_prompt(
+                "Docs/Tasks/T.md", delegation=AUTO_CLOSE_ID, tier=tier
+            )
+            assert prompt == (
+                delegate.PROMPT_TEMPLATE.format(task="Docs/Tasks/T.md")
+                + delegate.INTERACTIVE_SCOPE_CLAUSE
+                + delegate.tier_clause(tier)
+                + delegate.FINISH_PROMPT
+            )
+            assert "\n" not in prompt
+
+    def test_static_core_identical_across_tiers(self):
+        prompts = [
+            delegate.build_prompt("Docs/Tasks/T.md", tier=t) for t in (1, 2, 3, 4)
+        ]
+        core = delegate.PROMPT_TEMPLATE.format(task="Docs/Tasks/T.md")
+        assert all(p.startswith(core) for p in prompts)
+
+
+class TestDelegationModeClauses:
+    def test_review_research_explore_add_one_sentence(self):
+        base = delegate.build_prompt("Docs/Tasks/T.md")
+        for mode, marker in (
+            ("review", "claim, not proof"),
+            ("research", "dated URL"),
+            ("explore", "make no edits"),
+        ):
+            prompt = delegate.build_prompt("Docs/Tasks/T.md", delegation_mode=mode)
+            assert marker in prompt
+            assert prompt == base + delegate.MODE_CLAUSES[mode]
+            assert "\n" not in prompt
+
+    def test_implement_and_unknown_add_nothing(self):
+        base = delegate.build_prompt("Docs/Tasks/T.md")
+        for mode in ("implement", None, "", "persona"):
+            assert delegate.build_prompt(
+                "Docs/Tasks/T.md", delegation_mode=mode
+            ) == base
+
+
+class TestDelegationModeParsing:
+    def mode(self, proj, text):
+        write_task(proj, text)
+        return delegate.task_delegation_mode(proj, "Docs/Tasks/TASK-TEST.md")
+
+    def test_declared_mode(self, proj):
+        for mode in delegate.DELEGATION_MODES:
+            assert self.mode(proj, f"# t\nDelegation mode: {mode}\n") == mode
+
+    def test_default_is_implement(self, proj):
+        assert self.mode(proj, "# t\nno declaration\n") == "implement"
+
+    def test_bom_is_stripped(self, proj):
+        path = write_task(proj, "# t\nDelegation mode: research\n")
+        path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+        assert delegate.task_delegation_mode(proj, "Docs/Tasks/TASK-TEST.md") == "research"
+
+    def test_fenced_declaration_is_ignored(self, proj):
+        assert self.mode(
+            proj, "# t\n```\nDelegation mode: explore\n```\n"
+        ) == "implement"
+
+    def test_indented_declaration_is_ignored(self, proj):
+        assert self.mode(proj, "# t\n  Delegation mode: explore\n") == "implement"
+
+    def test_first_declaration_wins(self, proj):
+        assert self.mode(
+            proj, "# t\nDelegation mode: research\nDelegation mode: explore\n"
+        ) == "research"
+
+    def test_review_of_infers_review(self, proj):
+        assert self.mode(proj, "# t\nReview of: 0123456789ab\n") == "review"
+
+    def test_declared_mode_overrides_review_inference(self, proj):
+        assert self.mode(
+            proj, "# t\nDelegation mode: implement\nReview of: 0123456789ab\n"
+        ) == "implement"
+
+    def test_unknown_value_is_ignored_and_warns(self, proj):
+        text = (
+            "# t\nDelegation mode: persona\n"
+            "\n## Allowed modifications\n\nx\n"
+            "\n## Acceptance criteria\n\n1. x\n"
+        )
+        assert self.mode(proj, text) == "implement"
+        warnings = delegate.task_schema_warnings(proj, "Docs/Tasks/TASK-TEST.md")
+        assert any("Delegation mode" in w and "persona" in w for w in warnings)
+        assert all(w.startswith("Warning:") for w in warnings)
+
+    def test_unknown_value_falls_back_to_review_inference(self, proj):
+        assert self.mode(
+            proj, "# t\nDelegation mode: persona\nReview of: 0123456789ab\n"
+        ) == "review"
+
+    def test_unreadable_task_defaults_to_implement(self, proj):
+        # A directory cannot be read as a task file; parsing must not raise.
+        assert delegate.task_delegation_mode(proj, "Docs") == "implement"
+
+    def test_mode_from_text_is_pure(self):
+        assert delegate.mode_from_text("Delegation mode: explore\n") == "explore"
+        assert delegate.mode_from_text("") == "implement"
+
+
+class TestModeAndTierReachTheLaunch:
+    """TASK-046: run() passes plan.tier and run_here parses the task's
+    delegation mode, so both suffixes reach the real launch prompt."""
+
+    def prompt_of(self, record_path):
+        argv = read_record(record_path)["argv"]
+        return next(
+            a for a in argv
+            if isinstance(a, str)
+            and a.startswith("You are an external development agent.")
+        )
+
+    def test_cli_prompt_carries_tier_and_mode(self, dcli, proj, home, record_path):
+        write_task(proj, "# t\nDelegation mode: review\n")
+        proc = dcli(
+            "delegate", "--task", "Docs/Tasks/TASK-TEST.md",
+            "--model", "qwen4-max", "--here", "--interactive", cwd=proj,
+        )
+        assert proc.returncode == 0, err_text(proc)
+        prompt = self.prompt_of(record_path)
+        assert delegate.tier_clause(2) in prompt  # qwen4-max routes at tier 2
+        assert delegate.MODE_CLAUSES["review"] in prompt
+
+    def test_strict_cli_prompt_is_mode_aware(self, dcli, proj, home, record_path):
+        write_trust(home, proj)
+        write_task(proj, COMPLIANT_TASK)
+        proc = dcli(
+            "delegate", "--task", "Docs/Tasks/TASK-TEST.md", "--here",
+            "--unattended", "--strict", "--delegation", AUTO_CLOSE_ID,
+            cwd=proj, env_extra={delegate.WINDOW_ENV: "1"}, input=b"",
+        )
+        assert proc.returncode == 0, err_text(proc)
+        prompt = self.prompt_of(record_path)
+        assert delegate.STRICT_CLAUSE in prompt
+        assert "when the task requires them and your mode permits it" in prompt
+        assert delegate.tier_clause(1) in prompt  # the default route is T1
 
 
 class TestHandoffCLI:

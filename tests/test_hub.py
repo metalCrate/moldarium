@@ -403,6 +403,30 @@ def test_multiple_reports_latest_shown(sync, project_root):
     assert "latest shown" in hub.render_text(hub.snapshot([project_root]))
 
 
+def test_blocked_report_outcome_is_distinct(sync, project_root, monkeypatch):
+    did = completion.new_id()
+    monkeypatch.setenv(completion.ID_ENV, did)
+    monkeypatch.setenv(completion.TASK_ENV, "Docs/Tasks/T 1.md")
+    with completion.running(project_root, did):
+        completion.finish(sync, "blocked: no decision yet", None, blocked=True)
+    delegation = hub.snapshot([project_root])["projects"][0]["delegations"][0]
+    assert delegation["outcome"] == "blocked"
+    # The marker is never mistaken for the task path.
+    assert delegation["task"] == "Docs/Tasks/T 1.md"
+    assert delegation["report"]["references"] == [
+        "Docs/Tasks/T 1.md", f"delegation:{did}", "outcome:blocked",
+    ]
+    assert delegation["report"]["verification"] is None
+    text = hub.render_text(hub.snapshot([project_root]))
+    assert "outcome: blocked" in text and "could not" in text
+    # The latest report decides: a normal retry is completed, not blocked.
+    completion.finish(sync, "done", None)
+    delegation = hub.snapshot([project_root])["projects"][0]["delegations"][0]
+    assert delegation["outcome"] == "completed"
+    assert delegation["report_count"] == 2
+    assert "outcome: blocked" not in hub.render_text(hub.snapshot([project_root]))
+
+
 def test_web_lock_discovery_eviction_past_capacity(tmp_path, monkeypatch):
     """L6: past the cache cap, released history is evicted first (oldest
     insertion first) while observed live locks are retained, and the cache
@@ -492,7 +516,10 @@ def test_report_handoff_in_text_json_shape_unchanged(sync, project_root, monkeyp
     document = hub.snapshot([project_root])
     delegation = document["projects"][0]["delegations"][0]
     # Existing JSON contract: same keys; the handoff travels in references.
-    assert set(delegation) == {"id", "state", "task", "report", "report_count"}
+    assert set(delegation) == {
+        "id", "state", "task", "report", "report_count", "outcome",
+    }
+    assert delegation["outcome"] == "completed"
     assert delegation["task"] == "Docs/Tasks/T 1.md"
     assert delegation["report"]["references"] == [
         "Docs/Tasks/T 1.md", "handoff:Docs/Handoffs/H 1.md", f"delegation:{did}"

@@ -11,7 +11,7 @@ from typing import Iterator
 
 from .errors import DatabaseError
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # Ordered migrations. MIGRATIONS[i] upgrades user_version from i to i+1.
 # Each migration is a list of individual statements (triggers keep their
@@ -157,7 +157,26 @@ _M4: list[str] = [
     "CREATE INDEX edits_session ON edits(session_id)",
 ]
 
-MIGRATIONS: list[list[str]] = [_M1, _M2, _M3, _M4]
+# M5 (TASK-049): content-hash evidence anchors (D37). One row per cited file
+# that was readable when the revision was written; ``path`` keeps the D11
+# project-relative "/" form. ``recorded_at_event`` is the revision's event.
+# Anchors are written only by put_knowledge and verified on read; reads never
+# write them, so a pre-M5 database opened read-only simply has no anchors.
+_M5: list[str] = [
+    """
+    CREATE TABLE knowledge_anchors (
+        knowledge_id      TEXT NOT NULL,
+        revision          INTEGER NOT NULL,
+        path              TEXT NOT NULL,
+        digest            TEXT NOT NULL,
+        recorded_at_event INTEGER NOT NULL,
+        PRIMARY KEY (knowledge_id, revision, path)
+    )
+    """,
+    "CREATE INDEX knowledge_anchors_id_rev ON knowledge_anchors(knowledge_id, revision)",
+]
+
+MIGRATIONS: list[list[str]] = [_M1, _M2, _M3, _M4, _M5]
 
 
 def connect(db_path: Path) -> sqlite3.Connection:

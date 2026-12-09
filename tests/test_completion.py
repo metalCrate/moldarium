@@ -39,6 +39,24 @@ def test_report_ends_the_wait(sync, delegated):
     assert wait(sync, since=event.event_id) == ("ended", None)
 
 
+def test_blocked_report_keeps_the_wait_and_is_tagged(sync, delegated):
+    with completion.running(sync.root, ID):
+        event = completion.finish(
+            sync, "blocked: needs a decision", None, blocked=True
+        )
+        # Still task_completed, so wait wakes; the marker is the outcome.
+        assert event.type == "task_completed"
+        assert event.references == ["Docs/Tasks/T 1.md", f"delegation:{ID}",
+                                    "outcome:blocked"]
+        # models has no blocked verification status: nothing is fabricated.
+        assert event.verification is None
+        assert completion.report_outcome(event.references) == "blocked"
+        assert wait(sync) == ("finished", event)
+    normal = completion.finish(sync, "done", None)
+    assert "outcome:blocked" not in normal.references
+    assert completion.report_outcome(normal.references) == "completed"
+
+
 def test_other_delegations_are_ignored(sync, delegated, monkeypatch):
     monkeypatch.setenv(completion.ID_ENV, "ffffffffffff")
     completion.finish(sync, "other", None)
@@ -241,6 +259,22 @@ def test_complete_evidence(sync, delegated, project_root):
     assert event.verification.tests_passed == 3
     assert event.verification.tests_failed == 0
     assert event.verification.tests_not_run == ["slow suite"]
+
+
+def test_blocked_report_preserves_explicit_verification(
+    sync, delegated, project_root
+):
+    write_task(project_root, f"Expected handoff: {HANDOFF}\n")
+    write_handoff(project_root)
+    event = completion.finish(
+        sync, "blocked", None, blocked=True,
+        verification={"status": "unverified"},
+    )
+    assert event.references == [
+        TASK, f"handoff:{HANDOFF}", f"delegation:{ID}", "outcome:blocked",
+    ]
+    assert event.verification.status == "unverified"
+    assert completion.report_outcome(event.references) == "blocked"
 
 
 def test_evidence_without_handoff_declaration(sync, delegated, project_root):

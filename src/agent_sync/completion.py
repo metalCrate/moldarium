@@ -37,6 +37,17 @@ _ID_RE = re.compile(r"[0-9a-f]{12}")
 # The path must start with a non-whitespace character: "Expected handoff: "
 # (trailing whitespace only) is an empty declaration, i.e. no declaration.
 _HANDOFF_DECL_RE = re.compile(r"^Expected handoff:[ \t]*(\S.*?)[ \t]*$")
+# TASK-051: a blocked report stays ``task_completed`` so ``wait`` wakes
+# normally, and carries this self-reported marker. ``models`` has no blocked
+# verification status, so the reference -- not the verification object -- is
+# what the hub and metrics read as the outcome.
+BLOCKED_REFERENCE = "outcome:blocked"
+
+
+def report_outcome(references: list[str]) -> str:
+    """The report's outcome: ``"blocked"`` when the marker is present, else
+    ``"completed"``. A blocked report is still a report, never proof."""
+    return "blocked" if BLOCKED_REFERENCE in references else "completed"
 
 
 def new_id() -> str:
@@ -200,6 +211,7 @@ def finish(
     handoff: str | None = None,
     files: list[str] | None = None,
     verification: dict | None = None,
+    blocked: bool = False,
 ) -> Event:
     """Publish the result of the delegated task this process belongs to.
 
@@ -209,6 +221,13 @@ def finish(
     ``delegation:<id>``. Without either, the legacy event is unchanged.
     ``files`` (project-relative paths, as publish --file supplies) and
     ``verification`` reuse the event model's fields; both stay self-reported.
+
+    ``blocked=True`` adds the self-reported ``outcome:blocked`` reference
+    (TASK-051): the event type stays ``task_completed`` so ``wait`` wakes
+    cleanly, while the hub and metrics label the outcome ``blocked``. The
+    event model has no blocked verification status, so a blocked report
+    without explicit evidence carries no verification object; an explicit
+    ``verification`` is preserved unchanged.
     """
     delegation, task = os.environ.get(ID_ENV), os.environ.get(TASK_ENV)
     if not delegation or not task:
@@ -218,6 +237,8 @@ def finish(
     if declared is not None:
         references.append(f"handoff:{_resolve_handoff(sync.root, declared)}")
     references.append(f"delegation:{check_id(delegation)}")
+    if blocked:
+        references.append(BLOCKED_REFERENCE)
     event: dict = {
         "type": "task_completed",
         "summary": summary,

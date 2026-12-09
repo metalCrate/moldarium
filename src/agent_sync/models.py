@@ -473,7 +473,12 @@ KNOWLEDGE_STATUSES = (
 )
 # D17: active means not superseded or invalidated.
 INACTIVE_KNOWLEDGE_STATUSES = frozenset({"superseded", "invalidated"})
-KNOWLEDGE_REVIEW_REASONS = ("disputed", "invalidated_by_event", "files_changed")
+KNOWLEDGE_REVIEW_REASONS = (
+    "disputed",
+    "invalidated_by_event",
+    "files_changed",
+    "anchor_changed",
+)
 
 _KNOWLEDGE_INPUT_FIELDS = frozenset(
     {

@@ -42,7 +42,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import live, locks, review, usage
+from . import completion, live, locks, review, usage
 from .core import AgentSync
 from .db import SCHEMA_VERSION, connect_readonly
 from .errors import (
@@ -389,7 +389,12 @@ def _handoff_reference(report: dict) -> str | None:
 def _delegation_rows(
     states: dict[str, str], reports_by_id: dict[str, list[dict]]
 ) -> list[dict]:
-    """One row per delegation id (lock state or report), ordered by id."""
+    """One row per delegation id (lock state or report), ordered by id.
+
+    ``outcome`` is ``blocked`` when the latest report carries the
+    self-reported ``outcome:blocked`` marker (TASK-051), ``completed`` for
+    any other report, and None before a report.
+    """
     out = []
     for did in sorted(set(states) | set(reports_by_id)):
         reports = reports_by_id.get(did, [])
@@ -397,7 +402,7 @@ def _delegation_rows(
         task = None
         if report is not None:
             for ref in report["references"]:
-                if not ref.startswith(("delegation:", "handoff:")):
+                if not ref.startswith(("delegation:", "handoff:", "outcome:")):
                     task = ref
                     break
         out.append({
@@ -406,6 +411,10 @@ def _delegation_rows(
             "task": task,
             "report": report,
             "report_count": len(reports),
+            "outcome": (
+                completion.report_outcome(report["references"])
+                if report is not None else None
+            ),
         })
     return out
 
@@ -544,7 +553,8 @@ def _backfill_reports(
                 continue
             fixed = _delegation_rows({row["id"]: row["state"]}, {row["id"]: found})[0]
             row.update(task=fixed["task"], report=fixed["report"],
-                       report_count=fixed["report_count"])
+                       report_count=fixed["report_count"],
+                       outcome=fixed["outcome"])
             event_id = (fixed["report"] or {}).get("event_id")
             if isinstance(event_id, int):
                 record = _latest_review_for(sync, event_id)
@@ -1450,6 +1460,11 @@ def render_text(document: dict) -> str:
                         f"{report['event_id']}, by {_author_label(report['author'])}): "
                         f"{_line(report['summary'], 200)}"
                     )
+                    if delegation.get("outcome") == "blocked":
+                        lines.append(
+                            "      outcome: blocked (the run could not "
+                            "complete its task)"
+                        )
                     handoff = _handoff_reference(report)
                     if handoff:
                         lines.append(f"      handoff: {_line(handoff, 300)}")
