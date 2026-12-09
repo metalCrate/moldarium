@@ -358,3 +358,19 @@ def test_unstorable_input_is_a_one_line_error(cli, tmp_path):
         assert proc.returncode == 1
         assert err_text(proc).startswith("error: ")
         assert len(err_text(proc).splitlines()) == 1
+
+
+class TestDelegateSourceHelp:
+    """TASK-042 criterion 7: the help and guide text call --source self-reported."""
+
+    def test_guide_calls_source_self_reported(self, cli):
+        proc = cli("guide")
+        assert proc.returncode == 0
+        text = proc.stdout.decode("utf-8")
+        assert "--source" in text and "self-reported" in text
+
+    def test_delegate_help_lists_source(self, cli):
+        proc = cli("delegate", "--help")
+        assert proc.returncode == 0
+        text = proc.stdout.decode("utf-8")
+        assert "--source" in text and "self-reported" in text

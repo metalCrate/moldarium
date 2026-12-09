@@ -376,3 +376,177 @@ def test_route_tier_and_rolling_windows_aggregation(sync):
         "token" in key.lower() or "cost" in key.lower()
         for key in all_keys(anchored)
     )
+
+
+# --- TASK-043: opt-in approximate token usage from local transcripts ---------
+
+SID_A = "12345678-1234-1234-1234-123456789abc"
+SID_B = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+SID_C = "11111111-2222-3333-4444-555555555555"
+
+_ROUTES = {
+    "claude-main": {"provider": "claude", "model": "opus", "tier": 3},
+    "flash-t1": {
+        "provider": "qwencloud",
+        "model": "deepseek-v4.1-flash-1017",
+        "tier": 1,
+    },
+}
+
+
+def _result(inp, out, cr, cc, model, messages, partial=False):
+    totals = {
+        "input_tokens": inp,
+        "output_tokens": out,
+        "cache_read_input_tokens": cr,
+        "cache_creation_input_tokens": cc,
+    }
+    return {
+        **totals,
+        "messages": messages,
+        "partial": partial,
+        "by_model": {model: {**totals, "messages": messages}},
+    }
+
+
+def _fake_reader(mapping):
+    def read(session_id, provider=None):
+        return mapping.get(session_id)
+
+    return read
+
+
+def _seed_usage_sessions(sync):
+    a = sync.register_session(
+        "claude", provider="claude", model="opus", session_id=SID_A
+    )
+    b = sync.register_session(
+        "flash-t1", provider="qwencloud",
+        model="deepseek-v4.1-flash-1017", session_id=SID_B
+    )
+    sync.register_session(
+        "codex", provider="openai", model="gpt-x", session_id=SID_C
+    )
+    publish(sync, "task_completed", references=["delegation:aaaaaaaaaaaa"],
+            session_id=a.session_id)
+    publish(sync, "task_completed", references=["delegation:bbbbbbbbbbbb"],
+            session_id=b.session_id)
+    return a, b
+
+
+def test_usage_reader_opt_in_groupings(sync):
+    _seed_usage_sessions(sync)
+    reader = _fake_reader({
+        SID_A: _result(10, 20, 5, 3, "opus", 2),
+        SID_B: _result(1, 2, 0, 0, "deepseek-v4.1-flash-1017", 1),
+        SID_C: None,
+    })
+    report = metrics.compute_metrics(sync, routes=_ROUTES, usage_reader=reader)
+    usage = report["usage"]
+    assert usage["approximate"] is True
+    assert usage["source"] == "local Claude Code transcripts"
+    assert usage["sessions_with_transcript"] == 2
+    assert usage["sessions_without_transcript"] == 1
+    assert usage["partial_sessions"] == 0
+    assert usage["totals"] == {
+        "input_tokens": 11, "output_tokens": 22,
+        "cache_read_input_tokens": 5, "cache_creation_input_tokens": 3,
+        "messages": 3,
+    }
+    assert set(usage["by_session"]) == {SID_A, SID_B}
+    assert usage["by_session"][SID_A]["partial"] is False
+    assert usage["by_delegation"]["aaaaaaaaaaaa"]["input_tokens"] == 10
+    assert usage["by_delegation"]["bbbbbbbbbbbb"]["input_tokens"] == 1
+    assert usage["by_route"]["claude-main"]["output_tokens"] == 20
+    assert usage["by_route"]["flash-t1"]["output_tokens"] == 2
+    assert usage["by_model"]["opus"]["messages"] == 2
+    assert usage["by_model"]["deepseek-v4.1-flash-1017"]["messages"] == 1
+    limitations = " ".join(report["limitations"]).lower()
+    assert "approximate" in limitations
+    assert "token" in limitations and "cost" in limitations
+    # Deterministic for the same database, reader and arguments.
+    assert metrics.compute_metrics(
+        sync, routes=_ROUTES, usage_reader=reader
+    ) == report
+
+
+def test_usage_reader_partial_and_missing_counts(sync):
+    _seed_usage_sessions(sync)
+    reader = _fake_reader({
+        SID_A: _result(4, 4, 0, 0, "opus", 1, partial=True),
+        SID_B: None,
+        SID_C: None,
+    })
+    usage = metrics.compute_metrics(
+        sync, routes=_ROUTES, usage_reader=reader
+    )["usage"]
+    assert usage["sessions_with_transcript"] == 1
+    assert usage["sessions_without_transcript"] == 2
+    assert usage["partial_sessions"] == 1
+    assert usage["by_session"][SID_A]["partial"] is True
+    # Sessions with no transcript are absent, never zero-filled.
+    assert SID_B not in usage["by_session"]
+    assert "bbbbbbbbbbbb" not in usage["by_delegation"]
+    assert usage["totals"]["input_tokens"] == 4
+
+
+def test_without_reader_output_unchanged(sync):
+    _seed_usage_sessions(sync)
+    report = metrics.compute_metrics(sync, routes=_ROUTES)
+    assert "usage" not in report
+    assert report["limitations"] == list(metrics.LIMITATIONS)
+    assert not any(
+        "token" in key.lower() or "cost" in key.lower()
+        for key in all_keys(report)
+    )
+
+
+def test_usage_reader_rejects_non_callable(sync):
+    with pytest.raises(TypeError):
+        metrics.compute_metrics(sync, usage_reader=123)
+
+
+def test_usage_reader_real_transcripts(sync, tmp_path):
+    import json
+
+    from agent_sync.usage import UsageReader
+
+    _seed_usage_sessions(sync)
+    home = tmp_path / "home"
+
+    def write(sid, profile, inp, out):
+        directory = home / profile / "projects" / "proj"
+        directory.mkdir(parents=True, exist_ok=True)
+        line = {
+            "type": "assistant",
+            "timestamp": "2026-12-08T10:00:00Z",
+            "message": {
+                "id": "m1", "model": "opus",
+                "usage": {
+                    "input_tokens": inp, "output_tokens": out,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0,
+                },
+            },
+        }
+        (directory / f"{sid}.jsonl").write_text(
+            json.dumps(line) + "\n", encoding="utf-8"
+        )
+
+    write(SID_A, ".claude", 10, 20)
+    write(SID_B, ".claude-qwen", 1, 2)
+    providers = {
+        "qwencloud": {"profile": "~/.claude-qwen"},
+        "claude": {"native": True},
+        "openai": {"native": True},
+    }
+    reader = UsageReader(home=home, providers=providers)
+    usage = metrics.compute_metrics(
+        sync, routes=_ROUTES, usage_reader=reader
+    )["usage"]
+    assert usage["sessions_with_transcript"] == 2
+    assert usage["sessions_without_transcript"] == 1  # the Codex session
+    assert usage["totals"]["input_tokens"] == 11
+    assert usage["totals"]["output_tokens"] == 22
+    assert usage["by_session"][SID_A]["input_tokens"] == 10
+    assert usage["by_session"][SID_B]["input_tokens"] == 1

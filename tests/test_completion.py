@@ -490,3 +490,44 @@ def test_find_report_refuses_a_newer_database(sync, project_root):
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 99
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# TASK-042: the task_started event (criteria 3 and 6)
+# ---------------------------------------------------------------------------
+
+
+def test_publish_started_event_shape(sync, project_root):
+    event = completion.publish_started(project_root, ID, "Docs/Tasks/T.md", "claude-opus")
+    assert event.type == "task_started"
+    assert event.priority == "low"
+    assert event.author.kind == "unknown" and event.author.session_id is None
+    assert event.references == [
+        "Docs/Tasks/T.md", f"delegation:{ID}", "source:claude-opus",
+    ]
+
+
+def test_publish_started_without_source(sync, project_root):
+    event = completion.publish_started(project_root, ID, "T.md")
+    assert event.references == ["T.md", f"delegation:{ID}"]
+
+
+def test_publish_started_does_not_affect_wait_or_report(sync, delegated, project_root):
+    completion.publish_started(project_root, ID, TASK)
+    # A start is not a report: wait still times out and no report is found.
+    assert wait(sync, timeout=0.2) == ("timeout", None)
+    assert completion.report_event(sync, ID) is None
+    event = completion.finish(sync, "done", None)
+    assert wait(sync) == ("finished", event)
+    assert completion.report_event(sync, ID) == event
+
+
+def test_publish_started_missing_database_raises(tmp_path):
+    with pytest.raises(DatabaseError):
+        completion.publish_started(tmp_path / "absent", ID, "T.md")
+    assert not (tmp_path / "absent" / ".agent-sync" / "runtime" / "state.db").exists()
+
+
+def test_publish_started_invalid_id(sync, project_root):
+    with pytest.raises(ValidationError):
+        completion.publish_started(project_root, "../../x", "T.md")

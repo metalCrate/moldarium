@@ -10,7 +10,11 @@ calls. It reports only what the data records:
   supplies an observed lock state or a recorded wait timeout;
 * a missing, malformed or negative timestamp yields ``unknown`` rather than an
   estimate, so no duration is fabricated;
-* token and cost data are not stored by AgentSync and are never claimed.
+* token and cost data are not stored by AgentSync. By default no token figure
+  is claimed. When the caller opts in with ``usage_reader``, approximate token
+  totals are summed from local Claude Code transcripts (read-only, bounded,
+  never estimated); cost is still never reported, and a session with no
+  transcript reports none, not zero.
 
 The output is a plain JSON-able dict and is deterministic for a fixed database
 and fixed caller-supplied arguments: it contains no "generated at" clock value
@@ -38,6 +42,7 @@ from .db import SCHEMA_VERSION, connect_readonly
 from .errors import DatabaseError, ValidationError
 from .locks import try_lock
 from .models import VERIFICATION_STATUSES
+from .usage import TOKEN_KEYS
 
 METRICS_SCHEMA_VERSION = 1
 OUTCOMES = ("reported", "ended", "timeout", "unknown")
@@ -58,6 +63,108 @@ LIMITATIONS = (
     "Verification counts are self-reported by events, not independently "
     "checked.",
 )
+
+
+def _limitations(with_usage: bool) -> list[str]:
+    """Accurate limitation strings for the no-reader and reader cases.
+
+    Without a reader the default ``LIMITATIONS`` are returned verbatim, so the
+    existing output and the no-token-keys test stay unchanged. With a reader
+    the token statement is replaced by one that describes the approximate,
+    transcript-sourced totals, and the honest gaps are spelled out.
+    """
+    if not with_usage:
+        return list(LIMITATIONS)
+    items = list(LIMITATIONS)
+    items[0] = (
+        "Token totals are approximate and read from local Claude Code "
+        "transcripts; AgentSync stores no token or cost data and reports no "
+        "cost."
+    )
+    items.append(
+        "Sessions without a local transcript (for example Codex or "
+        "Antigravity) report no token usage, not zero."
+    )
+    items.append(
+        "Transcript reads are bounded; a partial result is marked as such and "
+        "never estimated."
+    )
+    return items
+
+
+def _usage_add(target: dict, label: str, result: Mapping[str, Any]) -> None:
+    bucket = target.get(label)
+    if bucket is None:
+        bucket = {**{key: 0 for key in TOKEN_KEYS}, "messages": 0}
+        target[label] = bucket
+    for key in TOKEN_KEYS:
+        bucket[key] += result[key]
+    bucket["messages"] += result["messages"]
+
+
+def _usage_section(
+    session_rows: list[dict],
+    session_routes: Mapping[str, tuple[str, str]],
+    items: list[dict],
+    reader: Any,
+) -> dict:
+    """Approximate token totals per session, delegation, route and model.
+
+    Only sessions whose reader returns a result contribute; a session with no
+    transcript is counted in ``sessions_without_transcript`` and omitted from
+    every total (none, not zero). All mappings are sorted for determinism.
+    """
+    by_session: dict[str, dict] = {}
+    by_delegation: dict[str, dict] = {}
+    by_route: dict[str, dict] = {}
+    by_model: dict[str, dict] = {}
+    totals = {key: 0 for key in TOKEN_KEYS}
+    total_messages = 0
+    with_transcript = 0
+    without_transcript = 0
+    partial_sessions = 0
+    usage_by_sid: dict[str, dict] = {}
+
+    for row in session_rows:
+        sid = row["session_id"]
+        result = reader(sid, provider=row["provider"])
+        if result is None:
+            without_transcript += 1
+            continue
+        with_transcript += 1
+        if result.get("partial"):
+            partial_sessions += 1
+        usage_by_sid[sid] = result
+        by_session[sid] = {
+            **{key: result[key] for key in TOKEN_KEYS},
+            "messages": result["messages"],
+            "partial": bool(result.get("partial", False)),
+        }
+        for key in TOKEN_KEYS:
+            totals[key] += result[key]
+        total_messages += result["messages"]
+        rid = session_routes.get(sid, ("unclassified", "unclassified"))[0]
+        _usage_add(by_route, rid, result)
+        for model, model_result in (result.get("by_model") or {}).items():
+            _usage_add(by_model, model, model_result)
+
+    for item in items:
+        result = usage_by_sid.get(item["session_id"])
+        if result is not None:
+            _usage_add(by_delegation, item["delegation"], result)
+
+    return {
+        "approximate": True,
+        "source": "local Claude Code transcripts",
+        "sessions_with_transcript": with_transcript,
+        "sessions_without_transcript": without_transcript,
+        "partial_sessions": partial_sessions,
+        "totals": {**totals, "messages": total_messages},
+        "by_session": {k: by_session[k] for k in sorted(by_session)},
+        "by_delegation": {k: by_delegation[k] for k in sorted(by_delegation)},
+        "by_route": {k: by_route[k] for k in sorted(by_route)},
+        "by_model": {k: by_model[k] for k in sorted(by_model)},
+    }
 
 
 def _delegation_id_set(name: str, values: Iterable[str] | None) -> set[str]:
@@ -286,6 +393,7 @@ def compute_metrics(
     timeouts: Iterable[str] | None = None,
     routes: Mapping[str, Mapping[str, Any]] | None = None,
     now: str | None = None,
+    usage_reader: Any = None,
 ) -> dict:
     """Compute deterministic, read-only delegation metrics.
 
@@ -300,9 +408,18 @@ def compute_metrics(
     ``delegate.load_providers()['routes']``), and ``now`` (UTC ISO-8601 string)
     anchors deterministic 5-hour and 7-day rolling task windows.
 
+    ``usage_reader`` is an opt-in callable ``reader(session_id, provider=None)``
+    returning approximate token totals (see :class:`agent_sync.usage.UsageReader`)
+    or ``None``. When supplied, the report gains a ``usage`` section with totals
+    per session, delegation, route and model, labelled approximate and read
+    from local transcripts, plus the number of sessions with no transcript.
+    When omitted, the output is unchanged and no token figure is claimed.
+
     Returns a JSON-able dict. Only read-only ``SELECT`` / ``PRAGMA`` statements
-    are issued.
+    are issued against the database; the optional reader only reads transcripts.
     """
+    if usage_reader is not None and not callable(usage_reader):
+        raise TypeError("usage_reader must be callable or None")
     requested = _delegation_id_set("delegation_ids", delegation_ids)
     lock_map = _lock_state_map(lock_states)
     timeout_set = _delegation_id_set("timeouts", timeouts)
@@ -320,7 +437,7 @@ def compute_metrics(
         _check_schema(conn)
         return _compute(
             conn, requested, lock_map, timeout_set, timeout_measured,
-            route_map, now, now_dt,
+            route_map, now, now_dt, usage_reader,
         )
     finally:
         if owned is not None:
@@ -336,6 +453,7 @@ def _compute(
     route_map: Mapping[str, Mapping[str, Any]],
     now_iso: str | None,
     now_dt: datetime | None,
+    usage_reader: Any = None,
 ) -> dict:
     revision = conn.execute(
         "SELECT COALESCE(MAX(event_id), 0) FROM events"
@@ -655,7 +773,7 @@ def _compute(
         ),
     }
 
-    return {
+    report = {
         "schema_version": METRICS_SCHEMA_VERSION,
         "source": "events+sessions",
         "revision": revision,
@@ -663,8 +781,13 @@ def _compute(
         "events": event_summary,
         "delegations": delegations_summary,
         "routing": routing_summary,
-        "limitations": list(LIMITATIONS),
+        "limitations": _limitations(usage_reader is not None),
     }
+    if usage_reader is not None:
+        report["usage"] = _usage_section(
+            session_rows, session_routes, items, usage_reader
+        )
+    return report
 
 
 def read_lock_states(directory: str | os.PathLike) -> dict[str, str]:

@@ -13,6 +13,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -854,6 +855,540 @@ def test_app_js_refreshes_on_hash_token_change():
     assert "bootstrapToken" in source
     # The bundle stays text-only: untrusted text never becomes markup.
     assert ".innerHTML" not in source
+
+
+NODE = shutil.which("node")
+
+
+def _run_node_hub_script(tmp_path: Path, name: str, script: str) -> None:
+    """Run a Node behavior script against the real bundled app.js."""
+    app_path = tmp_path / "app.js"
+    app_path.write_text(
+        hub_web._asset_bytes("app.js").decode("utf-8"), encoding="utf-8"
+    )
+    script_path = tmp_path / name
+    script_path.write_text(script, encoding="utf-8")
+    proc = subprocess.run(
+        [NODE, str(script_path), str(app_path)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+OPEN_ROW_STATE_TEST = r'''
+"use strict";
+/* Behavior test for the hub open-row state logic (TASK-041), extracted from
+ * the marked block in app.js and evaluated in an isolated vm context. */
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const appPath = process.argv[2];
+assert(appPath, "usage: node state.js /path/to/app.js");
+const source = fs.readFileSync(appPath, "utf8");
+
+const BEGIN = "// BEGIN OPEN-ROWS-STATE";
+const END = "// END OPEN-ROWS-STATE";
+const start = source.indexOf(BEGIN);
+const stop = source.indexOf(END);
+assert(start >= 0 && stop > start, "OPEN-ROWS-STATE markers missing from app.js");
+const block = source.slice(start + BEGIN.length, stop);
+const api = vm.runInNewContext(
+  block + "\n;({ rowKey: rowKey, isRowOpen: isRowOpen, rememberRow: rememberRow," +
+  " OPEN_ROWS_MAX: OPEN_ROWS_MAX, size: function () { return openRows.size; } })",
+  {}
+);
+
+// Keys include project, section and record ID: the same record in two places
+// or two projects is a different row; a missing record ID has no key at all.
+const a = api.rowKey("p1", "overview/sessions", "s1");
+assert.strictEqual(a, api.rowKey("p1", "overview/sessions", "s1"));
+assert.notStrictEqual(a, api.rowKey("p2", "overview/sessions", "s1"));
+assert.notStrictEqual(a, api.rowKey("p1", "overview/activity", "s1"));
+assert.notStrictEqual(a, api.rowKey("p1", "history/events", "s1"));
+assert.strictEqual(api.rowKey("p1", "overview/sessions", null), null);
+assert.strictEqual(api.rowKey("p1", "overview/sessions", ""), null);
+assert.strictEqual(api.rowKey(null, "overview/sessions", "s1"), null);
+
+// New rows are closed; opening and closing is remembered.
+assert.strictEqual(api.isRowOpen(a), false);
+assert.strictEqual(api.isRowOpen(null), false);
+api.rememberRow(a, true);
+assert.strictEqual(api.isRowOpen(a), true);
+api.rememberRow(a, false);
+assert.strictEqual(api.isRowOpen(a), false);
+api.rememberRow(null, true);
+assert.strictEqual(api.size(), 0);
+
+// Only open rows are remembered, the set is bounded, and re-opening an
+// already open row refreshes it without growing the set.
+const cap = api.OPEN_ROWS_MAX;
+assert(Number.isInteger(cap) && cap > 0, "OPEN_ROWS_MAX must be a positive integer");
+for (let i = 0; i <= cap + 20; i += 1) {
+  api.rememberRow(api.rowKey("p", "s", "r" + i), true);
+}
+assert.strictEqual(api.size(), cap, "open keys must stay bounded");
+assert.strictEqual(api.isRowOpen(api.rowKey("p", "s", "r0")), false,
+  "the oldest open keys must be evicted");
+assert.strictEqual(api.isRowOpen(api.rowKey("p", "s", "r" + (cap + 20))), true,
+  "the newest open key must be remembered");
+api.rememberRow(api.rowKey("p", "s", "r" + (cap + 20)), true);
+assert.strictEqual(api.size(), cap, "re-opening an open row must not grow the set");
+
+// Closing keys shrinks the remembered set.
+for (let i = 0; i <= cap + 20; i += 1) {
+  api.rememberRow(api.rowKey("p", "s", "r" + i), false);
+}
+assert.strictEqual(api.size(), 0, "closing every row must empty the set");
+
+console.log("open-row state logic ok");
+'''
+
+
+HUB_ROW_BEHAVIOR_TEST = r'''
+"use strict";
+/* Behavior test for the hub frontend (TASK-041): runs the real app.js in a
+ * small purpose-built DOM fake, polls the fake API, toggles rows, and checks
+ * expanded state, focus and scroll across rebuilds. Node built-ins only. */
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const appPath = process.argv[2];
+assert(appPath, "usage: node harness.js /path/to/app.js");
+const source = fs.readFileSync(appPath, "utf8");
+
+let activeElement = null;
+
+function allDescendants(node, out) {
+  for (const child of node.children) {
+    if (child.nodeType === 1) { out.push(child); allDescendants(child, out); }
+  }
+  return out;
+}
+
+function allText(node) {
+  let text = node._text || "";
+  for (const child of node.children) text += allText(child);
+  return text;
+}
+
+class FakeText {
+  constructor(text) {
+    this.nodeType = 3; this._text = String(text); this.parentNode = null;
+  }
+}
+
+class FakeElement {
+  constructor(tagName) {
+    this.nodeType = 1;
+    this.tagName = String(tagName).toUpperCase();
+    this.children = [];
+    this.parentNode = null;
+    this.attributes = Object.create(null);
+    this.dataset = {};
+    this.listeners = Object.create(null);
+    this.className = "";
+    this._text = "";
+    this.disabled = false;
+    this.hidden = false;
+    this.tabIndex = -1;
+    this.value = "";
+    this._open = false;
+  }
+  get textContent() { return this._text; }
+  set textContent(value) {
+    this._text = value == null ? "" : String(value);
+    this.children = [];
+  }
+  get firstChild() { return this.children.length ? this.children[0] : null; }
+  append() {
+    for (const raw of arguments) {
+      if (raw == null) continue;
+      const node = typeof raw === "string" || typeof raw === "number" ? new FakeText(raw) : raw;
+      if (node.parentNode) {
+        const siblings = node.parentNode.children;
+        const index = siblings.indexOf(node);
+        if (index >= 0) siblings.splice(index, 1);
+      }
+      node.parentNode = this;
+      this.children.push(node);
+    }
+  }
+  replaceChildren() {
+    const old = allDescendants(this, []);
+    this._text = "";
+    this.children = [];
+    if (activeElement && old.includes(activeElement)) activeElement = null;
+    for (const node of old) node.parentNode = null;
+    this.append.apply(this, arguments);
+  }
+  setAttribute(name, value) { this.attributes[String(name)] = String(value); }
+  getAttribute(name) {
+    return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null;
+  }
+  addEventListener(type, listener) {
+    (this.listeners[type] || (this.listeners[type] = [])).push(listener);
+  }
+  dispatchEvent(event) {
+    (this.listeners[event.type] || []).forEach((listener) => listener.call(this, event));
+    return true;
+  }
+  dispatch(type) {
+    this.dispatchEvent({
+      type, target: this, preventDefault() {}, stopPropagation() {},
+    });
+  }
+  focus() { activeElement = this; }
+  contains(node) {
+    if (!node) return false;
+    if (node === this) return true;
+    return this.children.some((child) => child.nodeType === 1 && child.contains(node));
+  }
+  get open() { return this._open; }
+  set open(value) {
+    value = !!value;
+    if (value === this._open) return;
+    this._open = value;
+    this.dispatch("toggle");
+  }
+}
+
+// ---- The fixed elements index.html gives app.js ----
+const byId = {};
+function element(tag, id) {
+  const el = new FakeElement(tag);
+  if (id) byId[id] = el;
+  return el;
+}
+
+const document = new FakeElement("#document");
+element("div", "conn-badge");
+element("div", "conn-detail");
+element("select", "project-select");
+element("p", "project-meta");
+element("div", "overview");
+element("p", "overview-note");
+element("div", "history-panel");
+element("form", "search-form");
+element("input", "search-input");
+element("button", "search-button");
+element("button", "search-clear");
+element("nav", "pager");
+element("button", "page-prev");
+element("button", "page-next");
+element("span", "pager-status");
+element("div", "announcer");
+
+const tabs = ["tasks", "sessions", "events"].map((kind) => {
+  const tab = element("button", "tab-" + kind);
+  tab.dataset.kind = kind;
+  return tab;
+});
+
+document.readyState = "complete";
+document.hidden = false;
+Object.defineProperty(document, "activeElement", { get() { return activeElement; } });
+document.createElement = (tag) => new FakeElement(tag);
+document.getElementById = (id) => byId[id] || null;
+document.querySelectorAll = (selector) =>
+  String(selector).indexOf("history-tabs") >= 0 ? tabs : [];
+
+const window = {
+  location: { hash: "" },
+  listeners: Object.create(null),
+  addEventListener(type, listener) {
+    (this.listeners[type] || (this.listeners[type] = [])).push(listener);
+  },
+  dispatch(type) {
+    (this.listeners[type] || []).forEach((listener) => listener({ type }));
+  },
+  pageXOffset: 0,
+  pageYOffset: 0,
+  scrollTo(x, y) { this.pageXOffset = x; this.pageYOffset = y; },
+};
+
+// ---- Fake API ----
+function clone(value) { return JSON.parse(JSON.stringify(value)); }
+
+function session(sessionId, model) {
+  return {
+    session_id: sessionId, agent: "claude-code", agent_label: "claude-code",
+    model, state: "active_unconfirmed",
+    started_at: "2026-01-01T00:00:00Z", ended_at: null,
+    last_activity: "2026-01-01T00:01:00Z", cursor: 1, notified: 0,
+    unseen: 0, edit_count: 2, worktrees_touched: [],
+  };
+}
+function delegation(id, state, task) {
+  return { id, state, task, report: null, review: null };
+}
+function activity(eventId, summary, details) {
+  return {
+    event_id: eventId, type: "task_completed", summary, details: details || "",
+    timestamp: "2026-01-01T00:02:00Z", author: { kind: "user" },
+    references: [], changed_files: [],
+  };
+}
+function project(id, root) {
+  return {
+    id, root, roots: [root], db_status: "ok", error: null, revision: 1,
+    sessions: [], delegations: [], activity: [],
+  };
+}
+
+const p1 = project("p1", "C:/one");
+p1.sessions = [session("s1", "m1")];
+p1.delegations = [delegation("d1", "started_lock_held", "Docs/Tasks/T.md")];
+p1.activity = [activity(10, "first event")];
+
+const p2 = project("p2", "C:/two");
+p2.sessions = [session("s1", "other")];
+p2.delegations = [];
+p2.activity = [];
+
+const overviewDoc = { projects: [p1, p2] };
+
+const historyState = {
+  tasks: { items: [], next_cursor: null },
+  sessions: { items: [], next_cursor: null },
+  events: {
+    items: [activity(10, "first event"), activity(9, "older event")],
+    next_cursor: null,
+  },
+};
+
+function fakeFetch(url) {
+  const target = String(url);
+  if (target.indexOf("/api/overview") === 0) {
+    return Promise.resolve({
+      ok: true, status: 200, json: () => Promise.resolve(clone(overviewDoc)),
+    });
+  }
+  if (target.indexOf("/api/history") === 0) {
+    const params = new URLSearchParams(target.split("?")[1] || "");
+    const page = clone(historyState[params.get("kind")] || { items: [], next_cursor: null });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(page) });
+  }
+  return Promise.reject(new Error("unexpected fetch: " + target));
+}
+
+// ---- Run the real script ----
+const sandbox = {
+  window, document, fetch: fakeFetch,
+  setInterval: () => 1, clearInterval: () => {},
+  setTimeout, clearTimeout, URLSearchParams, console,
+};
+vm.createContext(sandbox);
+vm.runInContext(source, sandbox, { filename: appPath });
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+async function settle() { await tick(); await tick(); }
+async function poll() {
+  document.dispatch("visibilitychange");
+  await settle();
+}
+
+// ---- Helpers ----
+function key(projectId, section, recordId) {
+  return JSON.stringify([String(projectId), section, String(recordId)]);
+}
+function rowByKey(container, rowKey) {
+  return allDescendants(container, []).find(
+    (el) => el.tagName === "DETAILS" && el.dataset.rowKey === rowKey
+  ) || null;
+}
+function summaryOf(row) {
+  return row.children.find(
+    (child) => child.nodeType === 1 && child.tagName === "SUMMARY"
+  ) || null;
+}
+function mustRow(container, rowKey, where) {
+  const row = rowByKey(container, rowKey);
+  assert(row, "missing row " + rowKey + " in " + where);
+  return row;
+}
+function clickTab(kind) {
+  const tab = tabs.find((item) => item.dataset.kind === kind);
+  assert(tab, "no tab " + kind);
+  tab.dispatch("click");
+}
+function selectProject(projectId) {
+  const select = byId["project-select"];
+  select.value = projectId;
+  select.dispatch("change");
+}
+
+async function main() {
+  await settle();
+  const overview = byId.overview;
+
+  // A session row starts closed. Opening it, then changing its content and
+  // moving it (a newer row is inserted first), keeps it open.
+  const s1Key = key("p1", "overview/sessions", "s1");
+  const s1Row = mustRow(overview, s1Key, "initial overview");
+  assert.strictEqual(s1Row.open, false, "a new session row must start closed");
+  s1Row.open = true;
+  overviewDoc.projects[0].sessions = [session("s0", "new"), session("s1", "m2")];
+  overviewDoc.projects[0].revision = 2;
+  await poll();
+  const movedS1 = mustRow(overview, s1Key, "overview after session change");
+  assert.notStrictEqual(movedS1, s1Row, "the row should have been rebuilt");
+  assert.strictEqual(movedS1.open, true, "an open session row must survive a poll");
+  assert(allText(movedS1).indexOf("m2") >= 0, "the refreshed content must be shown");
+  assert.strictEqual(
+    mustRow(overview, key("p1", "overview/sessions", "s0"), "overview").open,
+    false, "a newly inserted row must start closed"
+  );
+
+  // Closing it keeps it closed across a reset poll.
+  movedS1.open = false;
+  overviewDoc.projects[0].revision = 3;
+  await poll();
+  assert.strictEqual(
+    mustRow(overview, s1Key, "overview after close").open, false,
+    "a closed session row must stay closed"
+  );
+
+  // Delegation rows behave the same way.
+  const d1Key = key("p1", "overview/delegations", "d1");
+  mustRow(overview, d1Key, "overview").open = true;
+  overviewDoc.projects[0].delegations = [
+    delegation("d2", "not_started", "newer"),
+    delegation("d1", "ended", "Docs/Tasks/T.md"),
+  ];
+  overviewDoc.projects[0].revision = 4;
+  await poll();
+  assert.strictEqual(mustRow(overview, d1Key, "overview").open, true,
+    "an open delegation row must survive a poll");
+  assert.strictEqual(
+    mustRow(overview, key("p1", "overview/delegations", "d2"), "overview").open,
+    false, "a new delegation row must start closed"
+  );
+
+  // Activity rows: same story with events moving down the list.
+  const eventKey = key("p1", "overview/activity", 10);
+  mustRow(overview, eventKey, "overview").open = true;
+  overviewDoc.projects[0].activity = [
+    activity(11, "newer event"), activity(10, "changed event", "more details"),
+  ];
+  overviewDoc.projects[0].revision = 5;
+  await poll();
+  const eventRowNow = mustRow(overview, eventKey, "overview");
+  assert.strictEqual(eventRowNow.open, true, "an open activity row must survive a poll");
+  assert(allText(eventRowNow).indexOf("changed event") >= 0, "its content must refresh");
+  assert.strictEqual(
+    mustRow(overview, key("p1", "overview/activity", 11), "overview").open,
+    false, "a new activity row must start closed"
+  );
+
+  // Focus on a summary and the page scroll both survive the rebuild.
+  const summary = summaryOf(eventRowNow);
+  assert(summary, "activity row has no summary");
+  summary.focus();
+  window.pageYOffset = 240;
+  window.pageXOffset = 0;
+  overviewDoc.projects[0].activity[1].details = "changed again";
+  overviewDoc.projects[0].revision = 6;
+  await poll();
+  const focusedRow = mustRow(overview, eventKey, "overview after focus poll");
+  assert.strictEqual(document.activeElement, summaryOf(focusedRow),
+    "keyboard focus on the summary must be restored");
+  assert.strictEqual(window.pageYOffset, 240, "the scroll position must be restored");
+
+  // Two projects keep separate state for the same record ID.
+  selectProject("p2");
+  const p2Key = key("p2", "overview/sessions", "s1");
+  const p2Row = mustRow(overview, p2Key, "p2 overview");
+  assert.strictEqual(p2Row.open, false, "another project's row starts closed");
+  p2Row.open = true;
+  selectProject("p1");
+  assert.strictEqual(
+    mustRow(overview, s1Key, "p1 overview again").open, false,
+    "p1 keeps its own closed state"
+  );
+  selectProject("p2");
+  assert.strictEqual(mustRow(overview, p2Key, "p2 overview again").open, true,
+    "p2 keeps its own open state");
+  selectProject("p1");
+
+  // History: load events on demand. The same record must have independent
+  // state from the overview, and a poll with unchanged history must not
+  // rebuild the history panel.
+  clickTab("events");
+  await settle();
+  const historyPanel = byId["history-panel"];
+  const historyKey = key("p1", "history/events", 10);
+  const historyRow = mustRow(historyPanel, historyKey, "history");
+  assert.strictEqual(historyRow.open, false,
+    "history state is separate from the overview's open activity row");
+  assert.strictEqual(mustRow(overview, eventKey, "overview").open, true,
+    "the overview activity row is still open");
+
+  const panelBefore = historyPanel.firstChild;
+  const rowBefore = historyRow;
+  await poll();
+  assert.strictEqual(historyPanel.firstChild, panelBefore,
+    "a poll with unchanged history must not rebuild the panel");
+  assert.strictEqual(rowByKey(historyPanel, historyKey), rowBefore,
+    "the history row element must be untouched");
+
+  // Opening a history row and changing the history content (a tab refresh,
+  // not a poll) keeps it open and preserves its separate state.
+  historyRow.open = true;
+  historyState.events.items = [
+    activity(12, "newest event"),
+    activity(10, "changed event"),
+    activity(9, "older event"),
+  ];
+  clickTab("events");
+  await settle();
+  const historyAfter = mustRow(historyPanel, historyKey, "history after refresh");
+  assert.notStrictEqual(historyAfter, historyRow, "history was expected to rebuild");
+  assert.strictEqual(historyAfter.open, true,
+    "an open history row must survive a content refresh");
+  assert.strictEqual(
+    mustRow(historyPanel, key("p1", "history/events", 12), "history").open,
+    false, "a new history row must start closed"
+  );
+
+  // Closing the overview's activity row must not close the same record's
+  // history row.
+  mustRow(overview, eventKey, "overview").open = false;
+  await poll();
+  assert.strictEqual(mustRow(historyPanel, historyKey, "history").open, true,
+    "overview and history keep separate state");
+  historyAfter.open = false;
+  assert.strictEqual(mustRow(historyPanel, historyKey, "history").open, false);
+
+  console.log("hub row state behavior ok");
+}
+
+main().catch((error) => {
+  console.error(error && error.stack ? error.stack : error);
+  process.exit(1);
+});
+'''
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is not installed")
+def test_app_js_open_row_state_logic_in_node(tmp_path):
+    """TASK-041: keys are stable and independent; open keys are bounded."""
+    _run_node_hub_script(tmp_path, "open_row_state.js", OPEN_ROW_STATE_TEST)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is not installed")
+def test_app_js_keeps_rows_open_across_polls_in_node(tmp_path):
+    """TASK-041: expanded rows, focus and scroll survive refreshes."""
+    _run_node_hub_script(tmp_path, "hub_row_behavior.js", HUB_ROW_BEHAVIOR_TEST)
+
+
+def test_app_js_keeps_open_state_in_memory_only():
+    source = hub_web._asset_bytes("app.js").decode("utf-8")
+    assert "BEGIN OPEN-ROWS-STATE" in source
+    assert "localStorage" not in source
+    assert "sessionStorage" not in source
 
 
 def test_server_close_snapshots_cache_against_concurrent_insertion(project_root):

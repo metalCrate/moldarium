@@ -147,6 +147,14 @@ def _build_tools(max_wait: int) -> tuple:
                                        "pre-approved actions: no source edits "
                                        "or tests. For reviews and research.",
                     },
+                    "source": {
+                        "type": "string",
+                        "description": "Optional self-reported label of the "
+                                       "delegating agent (who you are). Cleaned "
+                                       "to one line, at most 80 characters; "
+                                       "recorded with the start event, never "
+                                       "verified. A provider key value is refused.",
+                    },
                 },
                 "required": ["project", "task", "model"],
                 "additionalProperties": False,
@@ -466,6 +474,7 @@ def _delegate(arguments: dict, cancelled: threading.Event) -> dict:
         task_in_project=True,
         effort=arguments.get("effort"),
         strict=arguments.get("strict", False),
+        source=arguments.get("source"),
     )
     result = delegate.launch(plan)
     result["verified"] = False

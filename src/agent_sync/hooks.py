@@ -416,7 +416,12 @@ def _user_prompt_submit(data: dict) -> dict | None:
         return _start_flow(data, root, sid, "UserPromptSubmit")
     with AgentSync.open(root) as sync:
         note = _detect(sync, root, "UserPromptSubmit", sid)
-        updates = sync.get_unnotified_updates(sid)  # ascending event_id
+        # ascending event_id; task_started is never injected (TASK-042), so it
+        # neither consumes the prompt budget nor breaks the contiguous prefix.
+        updates = [
+            e for e in sync.get_unnotified_updates(sid)
+            if e.type not in context.NON_UPDATE_TYPES
+        ]
         edits = sync.count_edits(sid)
         if not updates and not edits and note is None:
             return None  # nothing new: inject nothing

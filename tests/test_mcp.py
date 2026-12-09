@@ -1360,3 +1360,69 @@ class TestSkill:
                         "## Security and coordination", "## Responsibility"):
             section = claude.split(heading)[1].split("\n## ")[0]
             assert section.strip() in text
+
+
+class TestSourceMcp:
+    """TASK-042: the optional self-reported source label (criteria 1, 2, 7)."""
+
+    def _ready(self, home, proj, monkeypatch):
+        monkeypatch.setenv("QWENCLOUD_API_KEY", FAKE_KEY)
+        write_trust(home, proj)
+        monkeypatch.setattr(
+            delegate, "find_claude", lambda p, c: Path("C:/fake bin/claude.exe")
+        )
+
+    def _capture_launch(self, monkeypatch):
+        captured = {}
+
+        class FakeProc:
+            pid = 4242
+
+            def __init__(self, args, **kwargs):
+                captured["args"] = args
+                captured["kwargs"] = kwargs
+
+        monkeypatch.setattr(delegate.subprocess, "Popen", FakeProc)
+        return captured
+
+    def test_source_reaches_window_and_result(self, home, proj, monkeypatch):
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", True)
+        self._ready(home, proj, monkeypatch)
+        captured = self._capture_launch(monkeypatch)
+        result = mcp_server._delegate(
+            {"task": TASK, "model": "qwen4-max", "project": str(proj),
+             "source": "  claude   opus  "},
+            threading.Event(),
+        )
+        assert result["source"] == "claude opus"
+        argv = captured["args"]
+        assert argv[argv.index("--source") + 1] == "claude opus"
+        assert_no_key_plaintext(json.dumps(result, ensure_ascii=False))
+
+    def test_source_optional(self, home, proj, monkeypatch):
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", True)
+        self._ready(home, proj, monkeypatch)
+        self._capture_launch(monkeypatch)
+        result = mcp_server._delegate(
+            {"task": TASK, "model": "qwen4-max", "project": str(proj)},
+            threading.Event(),
+        )
+        assert result["source"] is None
+
+    def test_key_source_refused(self, home, proj, monkeypatch):
+        self._ready(home, proj, monkeypatch)
+        monkeypatch.setattr(delegate.subprocess, "Popen", pytest.fail)
+        reply = talk(call("delegate", {
+            "project": str(proj), "task": TASK, "model": "qwen4-max",
+            "source": FAKE_KEY,
+        }))[0]
+        text = failure(reply)
+        assert "key" in text
+        assert_no_key_plaintext(text)
+
+    def test_source_in_schema_and_self_reported(self):
+        tools = {t["name"]: t for t in mcp_server.TOOLS}
+        props = tools["delegate"]["inputSchema"]["properties"]
+        assert props["source"]["type"] == "string"
+        assert "self-reported" in props["source"]["description"]
+        assert tools["delegate"]["inputSchema"]["additionalProperties"] is False

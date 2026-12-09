@@ -50,6 +50,10 @@ UPDATES_HEADING = "Unseen updates:"
 _CARD_HEADING = "Task card (excerpt; read the full task file):"
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# Event types never injected as updates (TASK-042): a task_started would be
+# noise in every session. They stay in the log and `agent-sync changes`; only
+# hook injection skips them, so acknowledging and other updates are unaffected.
+NON_UPDATE_TYPES = frozenset({"task_started"})
 _REVIEW_LINE_RE = re.compile(r"Review of: [0-9a-f]{12}")
 _HANDOFF_DECL_RE = re.compile(r"^Expected handoff:[ \t]*(.+?)[ \t]*$")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -557,7 +561,16 @@ def build_snapshot_detailed(data: dict) -> tuple[str, list[int]]:
     dirs, scope_files, systems = _scope_signals(data.get("scope"))
 
     # Updates: oldest MAX_UPDATES selected (contiguous), display order below.
-    updates_asc = sorted(data.get("updates") or [], key=lambda e: e["event_id"])
+    # NON_UPDATE_TYPES (task_started) are never injected, so they neither
+    # consume a slot nor hide a real update; the shown prefix stays contiguous
+    # over the injectable events, which is what mark_notified relies on.
+    updates_asc = sorted(
+        (
+            e for e in data.get("updates") or []
+            if e.get("type") not in NON_UPDATE_TYPES
+        ),
+        key=lambda e: e["event_id"],
+    )
     selected = updates_asc[:MAX_UPDATES]
 
     accepted_current: list[dict] = []

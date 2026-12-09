@@ -12,6 +12,11 @@
  * never sends to the server, and attached as the X-AgentSync-Token header.
  * The fragment stays in the address bar so a page refresh keeps working;
  * the token is never placed in a request URL or stored anywhere else.
+ *
+ * TASK-041: a poll rebuilds the overview and the history panel. Expanded
+ * <details> rows are remembered in memory by (project, section, record ID),
+ * so they stay open when rows are reordered or their content changes. The
+ * history panel is not rebuilt at all while its rendered state is unchanged.
  */
 "use strict";
 
@@ -143,6 +148,83 @@
   }
 
   // ------------------------------------------------------------------
+  // Remembered expanded rows (TASK-041)
+  //
+  // A row is identified by where it appears (project and section) plus its
+  // record ID — never by its position — so reordering or refreshed content
+  // does not lose the user's open/closed choice. State is in memory only
+  // and the set of remembered open keys is bounded.
+  // ------------------------------------------------------------------
+
+  // BEGIN OPEN-ROWS-STATE
+  var OPEN_ROWS_MAX = 500;   // bound on remembered expanded rows (TASK-041)
+  var openRows = new Map();
+  var rowIndex = null;   // key -> summary element for the render in progress
+
+  function rowKey(projectKey, section, recordId) {
+    if (projectKey == null || recordId == null || recordId === "") return null;
+    return JSON.stringify([String(projectKey), section, String(recordId)]);
+  }
+
+  function isRowOpen(key) {
+    return key != null && openRows.has(key);
+  }
+
+  function rememberRow(key, open) {
+    if (key == null) return;
+    openRows.delete(key);
+    if (!open) return;
+    openRows.set(key, true);
+    while (openRows.size > OPEN_ROWS_MAX) {
+      var oldest = openRows.keys().next();
+      if (oldest.done) break;
+      openRows.delete(oldest.value);   // evict the least recently opened
+    }
+  }
+
+  function beginRowIndex() {
+    rowIndex = new Map();
+  }
+
+  // Restore a row's open state, record later user toggles, and index its
+  // summary so keyboard focus can be restored after a rebuild.
+  function trackRow(details, summary, key) {
+    if (key == null) return details;
+    details.dataset.rowKey = key;
+    summary.dataset.rowKey = key;
+    if (rowIndex) rowIndex.set(key, summary);
+    details.open = isRowOpen(key);
+    details.addEventListener("toggle", function () {
+      rememberRow(key, details.open);
+    });
+    return details;
+  }
+  // END OPEN-ROWS-STATE
+
+  function captureViewState(container) {
+    var focusedKey = null;
+    var active = document.activeElement;
+    if (active && active.tagName === "SUMMARY" && active.dataset &&
+        active.dataset.rowKey && container.contains(active)) {
+      focusedKey = active.dataset.rowKey;
+    }
+    return {
+      focusedKey: focusedKey,
+      x: window.pageXOffset || 0,
+      y: window.pageYOffset || 0
+    };
+  }
+
+  function restoreViewState(saved) {
+    if (!saved) return;
+    if (saved.focusedKey && rowIndex) {
+      var summary = rowIndex.get(saved.focusedKey);
+      if (summary) summary.focus({ preventScroll: true });
+    }
+    window.scrollTo(saved.x, saved.y);
+  }
+
+  // ------------------------------------------------------------------
   // Evidence rendering (reports, verification, reviews)
   // ------------------------------------------------------------------
 
@@ -232,15 +314,15 @@
   // Overview rows
   // ------------------------------------------------------------------
 
-  function sessionRow(session) {
+  function sessionRow(session, projectKey) {
     var state = String(session.state || "");
     var stateLabel = SESSION_STATE_LABELS[state] || state || "unknown";
     var tone = state === "ended" ? "muted" : "warn";
-    var row = h("details", { class: "row" },
-      h("summary", {},
-        h("span", { class: "row-id", text: session.session_id || "?" }),
-        h("span", { class: "row-title", text: session.agent_label || session.agent || "", title: session.agent_label || session.agent || "" }),
-        badge(tone, stateLabel)));
+    var summary = h("summary", {},
+      h("span", { class: "row-id", text: session.session_id || "?" }),
+      h("span", { class: "row-title", text: session.agent_label || session.agent || "", title: session.agent_label || session.agent || "" }),
+      badge(tone, stateLabel));
+    var row = h("details", { class: "row" }, summary);
     var worktrees = (session.worktrees_touched || []).join(", ");
     row.append(h("div", { class: "row-body" }, metaList([
       ["Model", session.model ? mono(session.model) : null],
@@ -254,18 +336,19 @@
       ["Edits", session.edit_count != null ? mono(String(session.edit_count)) : null],
       ["Worktrees", worktrees ? h("span", { text: worktrees }) : null]
     ])));
+    trackRow(row, summary, rowKey(projectKey, "overview/sessions", session.session_id));
     return h("li", {}, row);
   }
 
-  function delegationRow(delegation) {
+  function delegationRow(delegation, projectKey) {
     var state = String(delegation.state || "");
     var stateLabel = DELEGATION_STATE_LABELS[state] || state || "unknown";
     var tones = { not_started: "muted", started_lock_held: "warn", ended: "ok", unknown: "muted" };
-    var row = h("details", { class: "row" },
-      h("summary", {},
-        h("span", { class: "row-id", text: delegation.id || "?" }),
-        badge(tones[state] || "muted", stateLabel),
-        h("span", { class: "row-title", text: delegation.task || "task unknown", title: delegation.task || "" })));
+    var summary = h("summary", {},
+      h("span", { class: "row-id", text: delegation.id || "?" }),
+      badge(tones[state] || "muted", stateLabel),
+      h("span", { class: "row-title", text: delegation.task || "task unknown", title: delegation.task || "" }));
+    var row = h("details", { class: "row" }, summary);
     var body = h("div", { class: "row-body" });
     if (delegation.report) {
       body.append(reportEvidence(delegation.report, delegation.review));
@@ -277,16 +360,17 @@
       if (delegation.review) body.append(reviewBlock(delegation.review));
     }
     row.append(body);
+    trackRow(row, summary, rowKey(projectKey, "overview/delegations", delegation.id));
     return h("li", {}, row);
   }
 
-  function eventRow(event) {
-    var row = h("details", { class: "row" },
-      h("summary", {},
-        timeEl(event.timestamp),
-        badge("accent", String(event.type || "event")),
-        h("span", { class: "row-title", text: event.summary || "", title: event.summary || "" }),
-        h("span", { class: "row-time", text: authorLabel(event.author) })));
+  function eventRow(event, projectKey, section) {
+    var summary = h("summary", {},
+      timeEl(event.timestamp),
+      badge("accent", String(event.type || "event")),
+      h("span", { class: "row-title", text: event.summary || "", title: event.summary || "" }),
+      h("span", { class: "row-time", text: authorLabel(event.author) }));
+    var row = h("details", { class: "row" }, summary);
     var body = h("div", { class: "row-body" });
     body.append(metaList([
       ["Event", event.event_id != null ? mono("#" + event.event_id) : null],
@@ -301,6 +385,7 @@
     body.append(listBlock("References", event.references, true));
     body.append(listBlock("Invalidates", event.invalidates, true));
     row.append(body);
+    trackRow(row, summary, rowKey(projectKey, section, event.event_id));
     return h("li", {}, row);
   }
 
@@ -320,15 +405,16 @@
   // History rows
   // ------------------------------------------------------------------
 
-  function historyTaskRow(item) {
+  function historyTaskRow(item, projectKey) {
     var info = verificationInfo(item.verification);
-    var row = h("details", { class: "row" },
-      h("summary", {},
-        timeEl(item.timestamp),
-        h("span", { class: "row-title", text: item.summary || "(no summary)", title: item.summary || "" }),
-        badge(info.tone, info.label),
-        item.review ? badge("accent", "reviewed") : null));
+    var summary = h("summary", {},
+      timeEl(item.timestamp),
+      h("span", { class: "row-title", text: item.summary || "(no summary)", title: item.summary || "" }),
+      badge(info.tone, info.label),
+      item.review ? badge("accent", "reviewed") : null);
+    var row = h("details", { class: "row" }, summary);
     row.append(h("div", { class: "row-body" }, reportEvidence(item, item.review)));
+    trackRow(row, summary, rowKey(projectKey, "history/tasks", item.event_id));
     return h("li", {}, row);
   }
 
@@ -347,8 +433,8 @@
       cell("Ended", ended ? timeEl(item.ended_at) : badge("muted", "no end recorded"))));
   }
 
-  function historyEventRow(item) {
-    return eventRow(item);
+  function historyEventRow(item, projectKey) {
+    return eventRow(item, projectKey, "history/events");
   }
 
   // ------------------------------------------------------------------
@@ -361,6 +447,7 @@
     overview: { status: "loading", error: null, updatedAt: null, disconnected: false },
     overviewInFlight: false,
     selectSignature: null,
+    overviewSignature: null,  // data last painted into the overview
     history: {
       kind: "tasks",
       q: "",
@@ -373,7 +460,8 @@
       nextCursor: null,
       seq: 0,
       lastFetch: { cursor: null, page: 0 },
-      reloadPending: false  // a token change wants the loaded page again
+      reloadPending: false, // a token change wants the loaded page again
+      lastRendered: null    // inputs of the last history-panel rebuild
     }
   };
 
@@ -459,6 +547,8 @@
 
   function renderOverview() {
     var overview = state.overview;
+    var view = captureViewState(dom.overview);
+    beginRowIndex();
     dom.overviewNote.textContent = overview.disconnected
       ? "Live refresh failed; showing the last successful snapshot."
       : "Refreshes every " + Math.round(OVERVIEW_POLL_MS / 1000) + " s.";
@@ -466,25 +556,38 @@
     renderProjectMeta();
 
     if (overview.status === "loading") {
+      state.overviewSignature = null;
       dom.overview.setAttribute("aria-busy", "true");
       dom.overview.replaceChildren(stateCard("Loading overview…", false, null));
+      restoreViewState(view);
       return;
     }
     if (overview.status === "error" && !state.projects.length) {
+      state.overviewSignature = null;
       dom.overview.setAttribute("aria-busy", "false");
       dom.overview.replaceChildren(stateCard(
         "Could not load the overview: " + (overview.error || "unknown error"), true, pollOverview));
+      restoreViewState(view);
       return;
     }
     dom.overview.setAttribute("aria-busy", "false");
     if (!state.projects.length) {
+      state.overviewSignature = null;
       dom.overview.replaceChildren(stateCard(
         "No projects to show. Register projects with 'agent-sync hub projects add DIR', or start the hub with --project / --all.", false, null));
+      restoreViewState(view);
       return;
     }
     var project = selectedProject();
-    if (!project) return;
+    if (!project) { state.overviewSignature = null; return; }
 
+    // A poll with unchanged data must not replace the DOM: that would drop
+    // focus and scroll inside rows the user is reading.
+    var signature = JSON.stringify([state.selectedId, project]);
+    if (signature === state.overviewSignature) return;
+    state.overviewSignature = signature;
+
+    var projectKey = projectId(project);
     var cards = [];
     var dbOk = project.db_status === "ok";
     if (!dbOk) {
@@ -499,28 +602,67 @@
     var unavailable = dbOk ? null : "Unavailable — the database is not readable.";
     cards.push(sectionCard(
       "Sessions", (project.sessions || []).length,
-      (project.sessions || []).map(sessionRow),
+      (project.sessions || []).map(function (session) { return sessionRow(session, projectKey); }),
       unavailable || "No sessions recorded."));
     cards.push(sectionCard(
       "Delegations", (project.delegations || []).length,
-      (project.delegations || []).map(delegationRow),
+      (project.delegations || []).map(function (delegation) { return delegationRow(delegation, projectKey); }),
       dbOk ? "No delegations recorded." : "No delegation lock files or reports found."));
     cards.push(sectionCard(
       "Recent activity", (project.activity || []).length,
-      (project.activity || []).map(eventRow),
+      (project.activity || []).map(function (event) { return eventRow(event, projectKey, "overview/activity"); }),
       unavailable || "No activity recorded.",
       dbOk ? "Latest events only — full history in the Activity tab below." : null));
     dom.overview.replaceChildren.apply(dom.overview, cards);
+    restoreViewState(view);
   }
 
   // ------------------------------------------------------------------
   // History rendering
   // ------------------------------------------------------------------
 
+  function historyViewUnchanged(history, hasProject) {
+    var last = history.lastRendered;
+    return !!last &&
+      last.project === state.selectedId &&
+      last.hasProject === hasProject &&
+      last.kind === history.kind &&
+      last.q === history.q &&
+      last.status === history.status &&
+      last.error === history.error &&
+      last.page === history.page &&
+      last.nextCursor === history.nextCursor &&
+      last.fetchPage === history.lastFetch.page &&
+      last.fetchCursor === history.lastFetch.cursor &&
+      last.items === history.items &&
+      last.loaded === history.loaded;
+  }
+
   function renderHistory() {
     var history = state.history;
     var panel = dom.historyPanel;
     var hasProject = state.selectedId != null && state.projects.length > 0;
+
+    // Polls call this every few seconds. When nothing the panel shows has
+    // changed, leave the DOM — and its expanded rows and focus — untouched.
+    if (historyViewUnchanged(history, hasProject)) return;
+    history.lastRendered = {
+      project: state.selectedId,
+      hasProject: hasProject,
+      kind: history.kind,
+      q: history.q,
+      status: history.status,
+      error: history.error,
+      page: history.page,
+      nextCursor: history.nextCursor,
+      fetchPage: history.lastFetch.page,
+      fetchCursor: history.lastFetch.cursor,
+      items: history.items,
+      loaded: history.loaded
+    };
+
+    var view = captureViewState(panel);
+    beginRowIndex();
     dom.searchInput.disabled = !hasProject;
     dom.searchButton.disabled = !hasProject;
     dom.searchClear.disabled = !hasProject || !history.q;
@@ -529,6 +671,7 @@
     if (!hasProject) {
       panel.replaceChildren(stateCard("Select a project to browse its history.", false, null));
       dom.pager.hidden = true;
+      restoreViewState(view);
       return;
     }
     if (history.status === "idle") {
@@ -541,6 +684,7 @@
           onclick: function () { fetchHistory(null, 0); }
         })));
       dom.pager.hidden = true;
+      restoreViewState(view);
       return;
     }
     if (history.status === "loading") {
@@ -549,6 +693,7 @@
       dom.pagePrev.disabled = true;
       dom.pageNext.disabled = true;
       dom.pagerStatus.textContent = "Page " + (history.lastFetch.page + 1);
+      restoreViewState(view);
       return;
     }
     if (history.status === "error") {
@@ -556,6 +701,7 @@
         "Could not load history: " + (history.error || "unknown error"), true,
         function () { fetchHistory(history.lastFetch.cursor, history.lastFetch.page); }));
       dom.pager.hidden = true;
+      restoreViewState(view);
       return;
     }
 
@@ -568,7 +714,9 @@
     } else {
       var rowFn = history.kind === "tasks" ? historyTaskRow
         : history.kind === "sessions" ? historySessionRow : historyEventRow;
-      panel.replaceChildren(h("ul", { class: "history-list" }, history.items.map(rowFn)));
+      var projectKey = state.selectedId;
+      panel.replaceChildren(h("ul", { class: "history-list" },
+        history.items.map(function (item) { return rowFn(item, projectKey); })));
     }
     dom.pager.hidden = false;
     dom.pagePrev.disabled = history.page === 0;
@@ -576,6 +724,7 @@
     dom.pagerStatus.textContent = "Page " + (history.page + 1) + " · " +
       history.items.length + " item" + (history.items.length === 1 ? "" : "s") +
       (history.q ? " · search: “" + history.q + "”" : "");
+    restoreViewState(view);
   }
 
   function renderTabs() {
@@ -655,6 +804,7 @@
     history.cursors = [null];
     history.nextCursor = null;
     history.lastFetch = { cursor: null, page: 0 };
+    history.lastRendered = null;
   }
 
   function fetchHistory(cursor, page) {

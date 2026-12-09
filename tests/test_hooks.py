@@ -1395,3 +1395,69 @@ class TestAntigravityAndRouteHooks:
         )
         assert stop_out["decision"] == "continue"
         assert "unpublished" in stop_out["reason"]
+
+
+# ---------------------------------------------------------------------------
+# TASK-042 criterion 5: task_started is never injected as an update
+# ---------------------------------------------------------------------------
+
+
+class TestTaskStartedNotInjected:
+    def _publish(self, root, types):
+        with AgentSync.open(root) as sync:
+            sync.register_session("author", session_id="auth")
+            return [
+                sync.publish_event(
+                    {"type": t, "summary": f"a {t}"}, session_id="auth"
+                ).event.event_id
+                for t in types
+            ]
+
+    def test_session_start_skips_task_started(self, project_root, hook):
+        ids = self._publish(
+            project_root, ["task_started", "implementation_changed", "task_started"]
+        )
+        text = context_of(hook(
+            ev("SessionStart", "reader", project_root, source="startup"),
+            cwd=project_root,
+        ))
+        assert "task_started" not in text
+        assert shown_ids(text) == [ids[1]]
+        assert notified_of(project_root, "reader") == ids[1]
+
+    def test_prompt_skips_task_started(self, project_root, hook):
+        hook(ev("SessionStart", "reader", project_root, source="startup"),
+             cwd=project_root)
+        ids = self._publish(
+            project_root,
+            ["task_started", "implementation_changed", "task_started", "finding_reported"],
+        )
+        text = context_of(hook(
+            ev("UserPromptSubmit", "reader", project_root, prompt="p"),
+            cwd=project_root,
+        ))
+        assert "task_started" not in text
+        assert shown_ids(text) == [ids[1], ids[3]]
+        assert notified_of(project_root, "reader") == ids[3]
+
+    def test_only_task_started_injects_nothing(self, project_root, hook):
+        self._publish(project_root, ["task_started", "task_started"])
+        hook(ev("SessionStart", "reader", project_root, source="startup"),
+             cwd=project_root)
+        again = hook(ev("UserPromptSubmit", "reader", project_root, prompt="p"),
+                     cwd=project_root)
+        assert out_json(again) is None
+
+    def test_changes_still_lists_task_started(self, project_root, cli):
+        ids = self._publish(project_root, ["task_started"])
+        proc = cli("changes", "--since", "0", "--json")
+        data = json.loads(proc.stdout.decode("utf-8"))
+        assert [e["event_id"] for e in data["events"]] == ids
+        assert data["events"][0]["type"] == "task_started"
+
+    def test_task_started_does_not_block_acknowledging(self, project_root):
+        ids = self._publish(project_root, ["task_started", "implementation_changed"])
+        with AgentSync.open(project_root) as sync:
+            sync.register_session("reader", session_id="reader")
+            session = sync.acknowledge("reader", ids[1])
+            assert session.cursor == ids[1]

@@ -782,3 +782,38 @@ class TestTaskBlock:
         assert all(len(l) <= 300 for l in text.split("\n"))
         assert "\x00" not in text and "\x1f" not in text and "\x7f" not in text
         assert "bad line with control" in text
+
+
+class TestTaskStartedNotInjected:
+    """TASK-042 criterion 5: task_started is never an injected update, never
+    hides a real update, and is not counted as an omitted item."""
+
+    def started(self, i):
+        return {**event(i), "type": "task_started", "priority": "low"}
+
+    def test_task_started_excluded_from_updates(self):
+        updates = [self.started(1), event(2), self.started(3), event(4)]
+        text, shown = context.build_snapshot_detailed(data(updates=updates))
+        assert shown == [2, 4]
+        assert "task_started" not in text
+        assert len(section_lines(text, "Unseen updates:")[1:]) == 2
+
+    def test_task_started_does_not_hide_real_updates(self):
+        # 20 starts would fill the 15-update cap and push out the real update.
+        updates = [self.started(i) for i in range(1, 21)]
+        updates.append(event(21, "the real update"))
+        text, shown = context.build_snapshot_detailed(data(updates=updates))
+        assert shown == [21]
+        assert "the real update" in text
+
+    def test_only_task_started_injects_no_updates(self):
+        updates = [self.started(i) for i in range(1, 5)]
+        text, shown = context.build_snapshot_detailed(data(updates=updates))
+        assert shown == []
+        assert "Unseen updates:" not in text
+
+    def test_task_started_not_counted_as_omitted(self):
+        updates = [self.started(1), event(2)]
+        text, shown = context.build_snapshot_detailed(data(updates=updates))
+        assert shown == [2]
+        assert "item(s) omitted" not in text

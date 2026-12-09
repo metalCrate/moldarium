@@ -854,11 +854,14 @@ def require_folder_trust(project: Path, provider: dict) -> None:
 def here_command(
     task: Path, model: str, project: Path, delegation: str | None,
     unattended: bool = True, *, effort: str | None = None, strict: bool = False,
+    source: str | None = None,
 ) -> list[str]:
     """The same delegate command with --here, for the new console. *model* is
     the route ID, since several routes may share one model. -P keeps
     a planted agent_sync package in the project off sys.path. --unattended /
-    --interactive and --strict carry the resolved mode to the actual launcher."""
+    --interactive and --strict carry the resolved mode to the actual launcher.
+    --source carries the self-reported delegator label (TASK-042); it reaches
+    the launcher only, never claude's prompt, arguments or environment."""
     return [
         sys.executable, "-P", "-m", "agent_sync", "delegate",
         "--task", str(task), "--model", model,
@@ -867,6 +870,7 @@ def here_command(
         *(["--delegation", delegation] if delegation else []),
         "--unattended" if unattended else "--interactive",
         *(["--strict"] if strict else []),
+        *(["--source", source] if source else []),
     ]
 
 
@@ -969,12 +973,32 @@ def _report_received(project: Path, delegation: str) -> bool:
         return False
 
 
+def _publish_started(
+    project: Path, delegation: str, task_rel: str, source: str | None
+) -> None:
+    """Best-effort task_started publication (TASK-042, criterion 4).
+
+    Any failure is one warning line on stderr and never stops or noticeably
+    delays the launch: the attempt is a single local SQLite write, bounded by
+    the standard busy timeout, and the delegated agent starts regardless.
+    """
+    try:
+        completion.publish_started(project, delegation, task_rel, source)
+    except Exception as exc:
+        detail = " ".join(str(exc).split()) or type(exc).__name__
+        print(
+            f"Warning: task_started not published: {detail}",
+            file=sys.stderr, flush=True,
+        )
+
+
 def run_here(
     task_rel: str, model: str, provider: dict, key: str | None,
     claude: Path, project: Path, pause: bool = False,
     delegation: str | None = None, slot=None, close_on_finish: bool = True,
     unattended: bool = False, *, route: str | None = None,
     effort: str | None = None, strict: bool = False,
+    source: str | None = None,
 ) -> int:
     """Run claude interactively in this terminal and wait for it. With *pause*
     (the new window), wait for Enter afterwards, so that errors stay readable.
@@ -1044,6 +1068,11 @@ def run_here(
                 require_folder_trust(project, provider)
             else:
                 _print_trust(project, provider)
+            # TASK-042: the slot is held and trust is verified, so claude is
+            # about to start. Record one low-priority task_started for a
+            # tracked delegation; a publish failure never stops the launch.
+            if delegation:
+                _publish_started(project, delegation, task_rel, source)
             code = _run_claude(args, claude, project, env)
     finally:
         if pause:
@@ -1276,6 +1305,56 @@ def _provider_of(config: dict, model: str) -> tuple[str, dict]:
     return name, config["providers"][name]
 
 
+# --- delegation source label (TASK-042) ------------------------------------
+SOURCE_LIMIT = 80
+# C0/C1 control characters and DEL become spaces; bidirectional-format
+# characters (Trojan Source) are removed outright. The result is one
+# collapsed line, so the label is safe to show and to carry on a command line.
+_SOURCE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# LRM, RLM, ALM, LRE..RLO, LRI..PDI: the bidirectional formatting characters.
+_BIDI_RE = re.compile("[\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]")
+
+
+def clean_source(label: str) -> str:
+    """One line, no control or bidi-format characters, at most SOURCE_LIMIT."""
+    text = _SOURCE_CONTROL_RE.sub(" ", label)
+    text = _BIDI_RE.sub("", text)
+    text = " ".join(text.split())
+    return text[:SOURCE_LIMIT].rstrip()
+
+
+def _provider_key_values(config: dict) -> list[str]:
+    """The configured non-native provider key values; never printed (D24)."""
+    values = []
+    for prov in config["providers"].values():
+        if prov.get("native"):
+            continue
+        key = find_key(prov["key_env"])
+        if key:
+            values.append(key)
+    return values
+
+
+def validate_source(source: object, config: dict) -> str | None:
+    """Clean the self-reported delegator label and refuse any provider key
+    value (D24) without printing it. None or a blank label records nothing.
+
+    The raw and the cleaned label are both checked: cleaning can join
+    characters into a key value (a control character inside it becomes a
+    space), so neither form may carry a secret into the event or the window.
+    """
+    if source is None:
+        return None
+    if not isinstance(source, str):
+        raise ValidationError("source", "must be a string")
+    keys = _provider_key_values(config)
+    cleaned = clean_source(source)
+    for value in (source, cleaned):
+        if any(key in value for key in keys):
+            raise ValidationError("source", "must not contain a provider key value")
+    return cleaned or None
+
+
 @dataclass(frozen=True)
 class Plan:
     """A delegation that passed every check."""
@@ -1295,6 +1374,7 @@ class Plan:
     tier: int | None = None
     effort: str | None = None  # the override, else the route's own effort
     strict: bool = False
+    source: str | None = None  # self-reported delegator label (TASK-042)
 
 
 def prepare(
@@ -1302,6 +1382,7 @@ def prepare(
     delegation: str | None = None, task_in_project: bool = False,
     unattended: bool = False, interactive: bool = False,
     effort: str | None = None, strict: bool = False,
+    source: str | None = None,
 ) -> Plan:
     """Every check before anything starts, for the CLI and the MCP server.
     A relative task is taken from the current directory, or with
@@ -1310,6 +1391,7 @@ def prepare(
     *strict* implies unattended; AGENT_SYNC_STRICT=1 only tightens unattended runs."""
     _refuse_nested()
     config = load_providers()
+    source = validate_source(source, config)
     route_id, route = _resolve_route(config, model, effort_override=effort)
     resolved_model = route["model"]
     effective_effort = effort if effort is not None else route["effort"]
@@ -1351,6 +1433,7 @@ def prepare(
         config, resolved_model, provider_name, provider, key, claude, project,
         task, task_rel, delegation, unattended,
         route=route_id, tier=route["tier"], effort=effective_effort, strict=strict,
+        source=source,
     )
 
 
@@ -1361,6 +1444,7 @@ def launch(plan: Plan) -> dict:
     cmd = here_command(
         plan.task, plan.route or plan.model, plan.project, plan.delegation,
         plan.unattended, effort=plan.effort, strict=plan.strict,
+        source=plan.source,
     )
     meta = {
         "route": plan.route,
@@ -1372,6 +1456,7 @@ def launch(plan: Plan) -> dict:
         "delegation": plan.delegation,
         "unattended": plan.unattended,
         "strict": plan.strict,
+        "source": plan.source,
     }
     if not _IS_WINDOWS:
         return {"launched": False, "command": cmd, **meta}
@@ -1389,7 +1474,8 @@ def launch(plan: Plan) -> dict:
 
 def run(args) -> int:
     """CLI entry: args has .list, .task, .model, .project, .here, .json,
-    .unattended, and optional .interactive / .strict / .route / .effort."""
+    .unattended, and optional .interactive / .strict / .route / .effort /
+    .source."""
     if args.list:
         return list_models(args.json)
     selector = getattr(args, "route", None) or args.model
@@ -1399,6 +1485,7 @@ def run(args) -> int:
         interactive=getattr(args, "interactive", False),
         effort=getattr(args, "effort", None),
         strict=getattr(args, "strict", False),
+        source=getattr(args, "source", None),
     )
     if args.here:
         # The new-console child is marked so that ONLY that window pauses
@@ -1414,6 +1501,7 @@ def run(args) -> int:
             route=plan.route,
             effort=plan.effort,
             strict=plan.strict,
+            source=plan.source,
         )
     result = launch(plan)
     if args.json:

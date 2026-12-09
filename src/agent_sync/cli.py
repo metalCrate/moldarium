@@ -119,6 +119,7 @@ SessionStart hook); the commands below pick it up automatically, or take
 5. Delegate to an external coding agent (needs claude and a provider key)
    agent-sync delegate --list
    agent-sync delegate --task Docs/Tasks/TASK-007.md --model qwen4-max
+   agent-sync delegate --task Docs/Tasks/TASK-007.md --model qwen4-max --source "claude-opus"
    agent-sync delegate --task Docs/Tasks/REVIEW-007.md --model opus
    agent-sync delegate --task Docs/Tasks/TASK-007.md --interactive
    agent-sync start
@@ -154,6 +155,10 @@ SessionStart hook); the commands below pick it up automatically, or take
    ends when the delegated agent runs finish, its session ends, or after 4
    hours. Launching is not completion, and a report is not proof: verify the
    handoff and the actual changes. A delegated session cannot delegate again.
+   --source LABEL is your self-reported name as the delegating agent: it is
+   cleaned to one line (at most 80 characters), recorded with the delegation's
+   task_started event, and never verified. A label containing a provider key
+   value is refused. Without --source no label is recorded.
    finish references the task's handoff: a top-level line "Expected handoff:
    Docs/Handoffs/example.md" in the task file, or --handoff PATH (overrides
    the declaration). The handoff must be a readable file inside the project.
@@ -459,6 +464,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="opt out of unattended print mode and open an interactive Claude "
              "Code session instead (also: AGENT_SYNC_INTERACTIVE=1 or "
              "AGENT_SYNC_UNATTENDED=0)",
+    )
+
+    p_delegate.add_argument(
+        "--source", default=None, metavar="LABEL",
+        help="self-reported name of the delegating agent, recorded with the "
+             "delegation's start event (one line, at most 80 characters; "
+             "never verified, and a provider key value is refused)",
     )
 
     p_delegate.add_argument("--delegation", default=None, help=argparse.SUPPRESS)
@@ -1080,7 +1092,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             if (
                 args.task or args.model or args.route or args.effort
                 or args.project or args.here or args.unattended or args.interactive
-                or args.strict
+                or args.strict or args.source
             ):
                 raise UsageError(
                     "delegate: --list cannot be combined with other flags"

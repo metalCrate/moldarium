@@ -2981,3 +2981,292 @@ class TestTieredRoutesAndAntiPatterns:
         )
         assert proc.returncode == 2
         assert "--route" in err_text(proc)
+
+
+# ---------------------------------------------------------------------------
+# TASK-042: the delegation source label and the task_started event
+# ---------------------------------------------------------------------------
+
+SOURCE_ID = "0123456789ab"
+
+
+class TestSourceCleaning:
+    """Criterion 1: one line, no control or bidi characters, at most 80
+    characters; a provider key value is refused without being printed."""
+
+    def test_control_characters_become_spaces(self):
+        assert delegate.clean_source("a\x00b\tc\nd\x7fe\x9ff") == "a b c d e f"
+
+    def test_bidi_format_characters_removed(self):
+        raw = "a\u202eb\u2066c\u200fd\u061ce\u202a f\u2069"
+        cleaned = delegate.clean_source(raw)
+        assert cleaned == "abcde f"
+        assert not delegate._BIDI_RE.search(cleaned)
+
+    def test_whitespace_collapsed_and_stripped(self):
+        assert delegate.clean_source("  claude   opus  ") == "claude opus"
+
+    def test_line_separators_collapse_to_one_line(self):
+        assert delegate.clean_source("a\u2028b\u2029c") == "a b c"
+
+    def test_limited_to_80_characters(self):
+        assert len(delegate.clean_source("x" * 200)) == 80
+        assert delegate.clean_source("y" * 80) == "y" * 80
+
+    def test_unicode_preserved(self):
+        assert delegate.clean_source(" Ünïcödé 测试 ") == "Ünïcödé 测试"
+
+    def test_none_and_blank_record_nothing(self):
+        config = {"providers": {}}
+        assert delegate.validate_source(None, config) is None
+        assert delegate.validate_source("", config) is None
+        assert delegate.validate_source("   \t ", config) is None
+
+    def test_non_string_refused(self):
+        with pytest.raises(ValidationError):
+            delegate.validate_source(123, {"providers": {}})
+
+    def test_key_value_refused_without_printing(self, monkeypatch):
+        monkeypatch.setenv("QWENCLOUD_API_KEY", FAKE_KEY)
+        config = {"providers": {"p": {"key_env": "QWENCLOUD_API_KEY"}}}
+        label = f"agent {FAKE_KEY} suffix"
+        with pytest.raises(ValidationError) as exc:
+            delegate.validate_source(label, config)
+        message = str(exc.value)
+        assert FAKE_KEY not in message and label not in message
+        assert "key" in message
+
+    def test_key_revealed_by_cleaning_is_refused(self, monkeypatch):
+        # A control character inside the key becomes a space when cleaned, so
+        # the cleaned label carries the key even though the raw one did not.
+        monkeypatch.setenv("QWENCLOUD_API_KEY", "a b")
+        config = {"providers": {"p": {"key_env": "QWENCLOUD_API_KEY"}}}
+        with pytest.raises(ValidationError):
+            delegate.validate_source("a\x00b", config)
+
+    def test_native_provider_has_no_key_to_refuse(self):
+        config = {"providers": {"n": {"native": True}}}
+        assert delegate.validate_source("anything", config) == "anything"
+
+
+class TestSourcePropagation:
+    """Criteria 2, 3, 7: the label reaches the launcher (never claude), one
+    task_started is published after the slot is acquired, and the launch JSON
+    carries source."""
+
+    @pytest.fixture
+    def fake_claude(self, monkeypatch):
+        # Only claude is faked; real subprocesses (git for the database path)
+        # keep working while Popen is patched.
+        real_popen = subprocess.Popen
+        calls = []
+
+        class FakeProc:
+            def __init__(self, args, **kwargs):
+                self.args = args
+                self.kwargs = kwargs
+                calls.append(self)
+
+            def wait(self):
+                return 0
+
+        def selective(args, **kwargs):
+            if args and Path(str(args[0])).name.lower().startswith("claude"):
+                return FakeProc(args, **kwargs)
+            return real_popen(args, **kwargs)
+
+        monkeypatch.setattr(delegate.subprocess, "Popen", selective)
+        return calls
+
+    @pytest.fixture
+    def fake_window(self, monkeypatch):
+        # launch() spawns the python window command (not claude) and never
+        # asks git, so a full fake with a pid is safe here.
+        calls = []
+
+        class FakeProc:
+            pid = 4242
+
+            def __init__(self, args, **kwargs):
+                self.args = args
+                self.kwargs = kwargs
+                calls.append(self)
+
+            def wait(self):
+                return 0
+
+        monkeypatch.setattr(delegate.subprocess, "Popen", FakeProc)
+        return calls
+
+    def provider(self):
+        return {"base_url": BASE_URL, "profile": "~/.claude-qwen",
+                "key_env": "QWENCLOUD_API_KEY"}
+
+    def test_here_command_carries_source(self):
+        cmd = delegate.here_command(
+            Path("t.md"), "m", Path("p"), SOURCE_ID, source="claude-opus"
+        )
+        assert cmd[cmd.index("--source") + 1] == "claude-opus"
+        assert "--source" not in delegate.here_command(
+            Path("t.md"), "m", Path("p"), SOURCE_ID
+        )
+
+    def test_prepare_cleans_and_stores_source(self, home, proj, bin_dir, monkeypatch):
+        monkeypatch.setenv("PATH", str(bin_dir))
+        monkeypatch.setenv("QWENCLOUD_API_KEY", FAKE_KEY)
+        monkeypatch.chdir(proj)
+        write_trust(home, proj)
+        plan = delegate.prepare(
+            "Docs/Tasks/TASK-TEST.md", "qwen4-max", str(proj),
+            source="  claude\u202e opus  ",
+        )
+        assert plan.source == "claude opus"
+
+    def test_prepare_refuses_key_source(self, home, proj, bin_dir, monkeypatch):
+        monkeypatch.setenv("PATH", str(bin_dir))
+        monkeypatch.setenv("QWENCLOUD_API_KEY", FAKE_KEY)
+        monkeypatch.chdir(proj)
+        write_trust(home, proj)
+        with pytest.raises(ValidationError):
+            delegate.prepare(
+                "Docs/Tasks/TASK-TEST.md", "qwen4-max", str(proj), source=FAKE_KEY
+            )
+
+    def test_launch_json_and_argv_include_source(self, home, proj, monkeypatch, fake_window):
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", True)
+        config = delegate.load_providers()
+        plan = delegate.Plan(
+            config, "shared-model", "qwencloud", config["providers"]["qwencloud"],
+            None, Path("claude"), proj, proj / "Docs/Tasks/TASK-TEST.md",
+            "Docs/Tasks/TASK-TEST.md", SOURCE_ID, True, route="qwen-t2",
+            source="claude-opus",
+        )
+        result = delegate.launch(plan)
+        assert result["source"] == "claude-opus"
+        argv = fake_window[0].args
+        assert argv[argv.index("--source") + 1] == "claude-opus"
+
+    def test_cli_json_includes_source(self, home, proj, monkeypatch, capsys, fake_window):
+        write_trust(home, proj)
+        monkeypatch.chdir(proj)
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", True)
+        monkeypatch.setenv("QWENCLOUD_API_KEY", FAKE_KEY)
+        monkeypatch.setattr(
+            delegate, "find_claude", lambda p, c: Path("C:/fake/claude.exe")
+        )
+        code = delegate.run(ns(
+            task="Docs/Tasks/TASK-TEST.md", project=str(proj), json=True,
+            source="claude-opus",
+        ))
+        assert code == 0
+        assert json.loads(capsys.readouterr().out)["source"] == "claude-opus"
+
+    def test_source_absent_from_claude_prompt_args_env(self, home, proj, monkeypatch, fake_claude):
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", False)
+        code = delegate.run_here(
+            "Docs/Tasks/TASK-TEST.md", "qwen4-max", self.provider(), FAKE_KEY,
+            Path("/bin/claude"), proj, False, SOURCE_ID, None, source="claude-opus",
+        )
+        assert code == 0
+        call = fake_claude[0]
+        assert "--source" not in call.args
+        assert not any("claude-opus" in str(a) for a in call.args)
+        assert not any("claude-opus" in str(v) for v in call.kwargs["env"].values())
+
+    def test_task_started_published_after_slot(self, home, proj, monkeypatch, fake_claude):
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", False)
+        held = []
+
+        class Slot:
+            def __enter__(self):
+                held.append(True)
+                return self
+
+            def __exit__(self, *a):
+                held.append(False)
+                return False
+
+        seen = []
+        real = completion.publish_started
+
+        def spy(root, delegation, task_rel, source=None):
+            seen.append(held[-1])
+            return real(root, delegation, task_rel, source)
+
+        monkeypatch.setattr(completion, "publish_started", spy)
+        code = delegate.run_here(
+            "Docs/Tasks/TASK-TEST.md", "qwen4-max", self.provider(), FAKE_KEY,
+            Path("/bin/claude"), proj, False, SOURCE_ID, Slot(), source="claude-opus",
+        )
+        assert code == 0
+        assert seen == [True]  # published while the provider slot was held
+        with AgentSync.open(proj) as sync:
+            events = sync.events_of_type("task_started")
+        assert len(events) == 1
+        event = events[0]
+        assert event.priority == "low"
+        assert event.author.kind == "unknown" and event.author.session_id is None
+        assert event.references == [
+            "Docs/Tasks/TASK-TEST.md", f"delegation:{SOURCE_ID}", "source:claude-opus",
+        ]
+
+    def test_untracked_delegation_publishes_nothing(self, home, proj, monkeypatch, fake_claude):
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", False)
+        code = delegate.run_here(
+            "Docs/Tasks/TASK-TEST.md", "qwen4-max", self.provider(), FAKE_KEY,
+            Path("/bin/claude"), proj, False, None, None, source="claude-opus",
+        )
+        assert code == 0
+        with AgentSync.open(proj) as sync:
+            assert sync.events_of_type("task_started") == []
+
+    def test_publish_failure_warns_once_and_launches(self, home, proj, monkeypatch, fake_claude, capsys):
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", False)
+
+        def boom(*a, **k):
+            raise OSError("database is locked")
+
+        monkeypatch.setattr(completion, "publish_started", boom)
+        code = delegate.run_here(
+            "Docs/Tasks/TASK-TEST.md", "qwen4-max", self.provider(), FAKE_KEY,
+            Path("/bin/claude"), proj, False, SOURCE_ID, None, source="claude-opus",
+        )
+        assert code == 0
+        assert len(fake_claude) == 1  # claude started despite the publish failure
+        err = capsys.readouterr().err
+        assert err.count("task_started not published") == 1
+        assert "database is locked" in err
+
+
+class TestSourceCLI:
+    """End to end through the real CLI subprocess (fake claude, fake key)."""
+
+    def test_here_source_recorded_and_absent_from_claude(self, dcli, home, proj, record_path):
+        write_trust(home, proj)
+        proc = dcli(
+            "delegate", "--task", "Docs/Tasks/TASK-TEST.md", "--here",
+            "--source", "  claude\u202e opus  ", cwd=proj,
+        )
+        assert proc.returncode == 0, err_text(proc)
+        rec = read_record(record_path)
+        assert not any("claude opus" in str(a) for a in rec["argv"])
+        assert not any("claude opus" in str(v) for v in rec["env"].values())
+        with AgentSync.open(proj) as sync:
+            events = sync.events_of_type("task_started")
+        assert len(events) == 1
+        assert events[0].priority == "low"
+        assert "source:claude opus" in events[0].references
+        assert_no_key_plaintext(out_text(proc), err_text(proc))
+
+    def test_key_source_refused_before_launch(self, dcli, home, proj):
+        write_trust(home, proj)
+        proc = dcli(
+            "delegate", "--task", "Docs/Tasks/TASK-TEST.md",
+            "--source", FAKE_KEY, cwd=proj,
+        )
+        assert proc.returncode != 0
+        assert_no_key_plaintext(out_text(proc), err_text(proc))
+
+    def test_list_with_source_is_usage_error(self, dcli, proj):
+        proc = dcli("delegate", "--list", "--source", "x", cwd=proj)
+        assert proc.returncode == 2

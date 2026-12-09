@@ -66,6 +66,35 @@ def running(root: Path, delegation: str):
         yield
 
 
+def publish_started(
+    root: Path, delegation: str, task_rel: str, source: str | None = None
+) -> Event:
+    """Record one low-priority ``task_started`` event for a tracked delegation
+    (TASK-042), authored without a session (D8): the launcher is not a
+    registered session. References the task path, ``delegation:<id>`` and,
+    when given, the self-reported ``source:<label>``. ``wait``, ``finish`` and
+    the review lookups only match ``task_completed``, so this never affects
+    them. Any failure raises; the launcher degrades it to one stderr warning
+    and starts the agent regardless (criterion 4)."""
+    references = [task_rel, f"delegation:{check_id(delegation)}"]
+    if source:
+        references.append(f"source:{source}")
+    event = {
+        "type": "task_started",
+        "summary": f"Delegated agent started: {task_rel}",
+        "references": references,
+        "priority": "low",
+    }
+    # Never create a database as a side effect of a best-effort start record:
+    # a missing project database is a failure (the launcher warns), exactly as
+    # the read-only report lookup treats it.
+    db_path = database_path(root)
+    if not db_path.is_file():
+        raise DatabaseError(f"database does not exist: {db_path}")
+    with AgentSync.open(root) as sync:
+        return sync.publish_event(event, session_id=None).event
+
+
 def _has_ended(path: Path) -> bool | None:
     """None if claude has not started yet."""
     try:
