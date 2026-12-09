@@ -21,3 +21,4 @@ packages = ["src/agent_sync"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+addopts = "-n auto"  # parallel by default (pytest-xdist); use -n 0 for a serial run

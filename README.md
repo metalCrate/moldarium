@@ -36,9 +36,12 @@ they never break a session (every failure exits 0 and is logged).
 commands.
 
 Development: `pip install -e ".[dev]"` adds pytest and pytest-xdist (test
-tooling only; the runtime stays standard library). Run the suite in parallel
-with `python -m pytest -n 8` (about 3 minutes, versus about 9 serially). A few
-wall-clock benchmark tests can fail under parallel load; rerun them serially.
+tooling only; the runtime stays standard library). The test suite runs in
+parallel by default through pytest-xdist (`addopts = "-n auto"` in
+`pyproject.toml`), so `python -m pytest` needs pytest-xdist installed. Use
+`python -m pytest -n 0` for a serial run, or `-n N` to choose the worker count.
+A few wall-clock benchmark tests can fail under parallel load; rerun them with
+`-n 0`.
 
 ## Quick start
 
