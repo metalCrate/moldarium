@@ -1691,8 +1691,23 @@ def test_task_starts_keeps_newest_start_and_source():
     ]
     starts = hub._task_starts(events)
     assert starts == {
-        "aaaaaaaaaaaa": {"started_at": "2026-12-09T10:05:00Z", "source": "flash-t1"}
+        "aaaaaaaaaaaa": {
+            "started_at": "2026-12-09T10:05:00Z",
+            "source": "flash-t1",
+            "claude_session": None,
+        }
     }
+
+
+def test_task_starts_reads_valid_claude_session_only():
+    good = "0123abcd-0123-4abc-8abc-0123456789ab"
+    events = [
+        _FakeEvent("2026-12-09T10:05:00Z", ["delegation:aaaaaaaaaaaa", f"claude-session:{good}"]),
+        _FakeEvent("2026-12-09T10:06:00Z", ["delegation:bbbbbbbbbbbb", "claude-session:../../x"]),
+    ]
+    starts = hub._task_starts(events)
+    assert starts["aaaaaaaaaaaa"]["claude_session"] == good
+    assert starts["bbbbbbbbbbbb"]["claude_session"] is None
 
 
 def test_delegation_timing_running_and_ended():
@@ -1735,3 +1750,89 @@ def test_delegation_usage_none_without_link_and_totals_with_transcript(monkeypat
     assert usage_out["input_tokens"] == 10
     assert usage_out["messages"] == 3
     assert usage_out["partial"] is False
+
+
+# ---------------------------------------------------------------------------
+# D33: /api/transcript (live Messages tab)
+# ---------------------------------------------------------------------------
+
+_LIVE_DELEGATION = "0123456789ab"
+_LIVE_SESSION = "0123abcd-0123-4abc-8abc-0123456789ab"
+
+
+def _live_setup(tmp_path, project_root, monkeypatch, *, with_transcript=True):
+    from agent_sync.usage import UsageReader
+
+    reader = UsageReader(home=tmp_path / "home", providers={})
+    monkeypatch.setattr(hub, "_usage_reader", lambda: reader)
+    completion.publish_started(
+        project_root, _LIVE_DELEGATION, "Docs/Tasks/T.md", "tester", _LIVE_SESSION
+    )
+    if with_transcript:
+        folder = tmp_path / "home" / ".claude" / "projects" / "p"
+        folder.mkdir(parents=True)
+        line = {
+            "type": "assistant", "timestamp": "2026-12-09T10:00:00Z",
+            "message": {"id": "m1", "role": "assistant",
+                        "content": [{"type": "text", "text": "working on it"}]},
+        }
+        (folder / f"{_LIVE_SESSION}.jsonl").write_text(
+            json.dumps(line) + "\n", encoding="utf-8"
+        )
+
+
+def test_api_transcript_returns_newest_messages(server, project_root, tmp_path, monkeypatch):
+    _live_setup(tmp_path, project_root, monkeypatch)
+    _, _, overview = _json_request(server, "/api/overview")
+    project = overview["projects"][0]
+    delegation = next(d for d in project["delegations"] if d["id"] == _LIVE_DELEGATION) \
+        if project["delegations"] else None
+    # A started-but-unreported delegation has no lock file, so it may not be a
+    # row; the endpoint works from the event log regardless.
+    if delegation is not None:
+        assert delegation["timing"]["live_link"] is True
+        assert "claude_session" not in json.dumps(delegation["timing"])
+    status, _, body = _json_request(
+        server,
+        f"/api/transcript?project={project['id']}&delegation={_LIVE_DELEGATION}",
+    )
+    assert status == 200
+    assert body["available"] is True
+    assert body["messages"][0]["parts"][0]["text"] == "working on it"
+    assert _LIVE_SESSION not in json.dumps(body)
+
+
+def test_api_transcript_unavailable_reasons(server, project_root, tmp_path, monkeypatch):
+    _live_setup(tmp_path, project_root, monkeypatch, with_transcript=False)
+    _, _, overview = _json_request(server, "/api/overview")
+    pid = overview["projects"][0]["id"]
+    _, _, body = _json_request(
+        server, f"/api/transcript?project={pid}&delegation={_LIVE_DELEGATION}"
+    )
+    assert body["available"] is False and "transcript" in body["reason"]
+    _, _, body = _json_request(
+        server, f"/api/transcript?project={pid}&delegation=ffffffffffff"
+    )
+    assert body["available"] is False and "linked" in body["reason"]
+
+
+def test_api_transcript_validates_input(server, project_root):
+    _, _, overview = _json_request(server, "/api/overview")
+    pid = overview["projects"][0]["id"]
+    for query in (
+        "",
+        f"?project={pid}",
+        f"?project={pid}&delegation=../../x",
+        f"?project={pid}&delegation=0123456789ab&limit=0",
+        f"?project={pid}&delegation=0123456789ab&limit=999",
+    ):
+        status, _, _ = _json_request(server, "/api/transcript" + query)
+        assert status == 400, query
+    status, _, _ = _json_request(
+        server, "/api/transcript?project=nope&delegation=0123456789ab"
+    )
+    assert status == 404
+    status, _, _ = _json_request(
+        server, f"/api/transcript?project={pid}&delegation=0123456789ab", with_token=False
+    )
+    assert status == 401

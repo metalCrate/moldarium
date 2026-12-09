@@ -361,12 +361,111 @@
     } else {
       tokens = timing.running ? "available after the run reports" : "no transcript found";
     }
-    return h("dl", { class: "timing" },
+    return h("dl", { class: "meta" },
       h("dt", { text: "Source" }), h("dd", { text: timing.source || "not recorded" }),
       h("dt", { text: "Started" }), h("dd", {}, timeEl(timing.started_at)),
       h("dt", { text: timing.running ? "Elapsed so far" : "Elapsed" }),
       h("dd", { text: formatElapsed(timing.elapsed_seconds) }),
       h("dt", { text: "Tokens" }), h("dd", { text: tokens }));
+  }
+
+  // ------------------------------------------------------------------
+  // Messages tab (D33): the newest messages of a delegation's Claude session,
+  // read on demand from /api/transcript. Row tab choice and fetched messages
+  // are kept by row key, so the periodic overview rebuild does not lose them.
+  // ------------------------------------------------------------------
+
+  var MSG_REFRESH_MS = 4000;
+  var MSG_CACHE_MAX = 60;
+  var rowTabs = new Map();     // row key -> "messages" (details is the default)
+  var msgCache = new Map();    // row key -> { body, error, at }
+  var msgPanels = new Map();   // row key -> panel element of the latest render
+  var msgInFlight = new Set();
+
+  function rememberMessages(key, entry) {
+    msgCache.delete(key);
+    msgCache.set(key, entry);
+    while (msgCache.size > MSG_CACHE_MAX) {
+      var oldest = msgCache.keys().next();
+      if (oldest.done) break;
+      msgCache.delete(oldest.value);
+    }
+  }
+
+  function messagePart(part) {
+    if (part.kind === "tool_use") {
+      return h("p", { class: "msg-tool" },
+        h("span", { class: "mono", text: "▸ " + part.name }),
+        part.detail ? h("span", { class: "muted", text: "  " + part.detail }) : null);
+    }
+    if (part.kind === "tool_result") {
+      return h("p", { class: "msg-result muted" },
+        part.error ? badge("bad", "error") : null,
+        h("span", { text: "↳ " + (part.text || "(empty result)") }));
+    }
+    return h("p", { class: "msg-text", text: part.text || "" });
+  }
+
+  function renderMessages(panel, entry, onRefresh) {
+    var refresh = h("button", { class: "btn", type: "button", text: "Refresh", onclick: onRefresh });
+    if (!entry) {
+      panel.replaceChildren(h("p", { class: "muted", text: "Loading messages…" }));
+      return;
+    }
+    if (entry.error) {
+      panel.replaceChildren(h("p", { class: "empty-note", text: "Could not load messages: " + entry.error }), refresh);
+      return;
+    }
+    var body = entry.body || {};
+    if (!body.available) {
+      panel.replaceChildren(h("p", { class: "empty-note", text: body.reason || "No messages available." }), refresh);
+      return;
+    }
+    var items = (body.messages || []).map(function (message) {
+      var who = message.role === "assistant" ? "Agent" : "User / tool results";
+      return h("li", { class: "msg msg-" + message.role },
+        h("div", { class: "msg-head" },
+          h("span", { class: "msg-role", text: who }),
+          message.timestamp ? timeEl(message.timestamp) : null),
+        (message.parts || []).map(messagePart));
+    });
+    var note = (body.truncated ? "Showing the newest messages only. " : "")
+      + "Updated " + (body.updated_at || "?") + ". Transcript text is shown as recorded.";
+    panel.replaceChildren(
+      h("p", { class: "muted", text: note }),
+      items.length ? h("ol", { class: "msg-list" }, items) : h("p", { class: "empty-note", text: "No messages yet." }),
+      refresh);
+  }
+
+  function loadMessages(key, projectKey, delegationId, force) {
+    var cached = msgCache.get(key);
+    var panel = msgPanels.get(key);
+    if (panel) renderMessages(panel, cached, function () { loadMessages(key, projectKey, delegationId, true); });
+    if (!force && cached && Date.now() - cached.at < MSG_REFRESH_MS) return;
+    if (msgInFlight.has(key)) return;
+    msgInFlight.add(key);
+    var url = "/api/transcript?project=" + encodeURIComponent(projectKey)
+      + "&delegation=" + encodeURIComponent(delegationId) + "&limit=20";
+    fetch(url, { cache: "no-store", headers: apiHeaders() })
+      .then(function (res) {
+        return res.json().catch(function () { return null; }).then(function (body) {
+          if (!res.ok || !body || body.error) {
+            throw new Error((body && body.error) || "HTTP " + res.status);
+          }
+          return body;
+        });
+      })
+      .then(function (body) { rememberMessages(key, { body: body, error: null, at: Date.now() }); })
+      .catch(function (err) {
+        rememberMessages(key, { body: null, error: String((err && err.message) || err), at: Date.now() });
+      })
+      .then(function () {
+        msgInFlight.delete(key);
+        var target = msgPanels.get(key);
+        if (target && target.isConnected) {
+          renderMessages(target, msgCache.get(key), function () { loadMessages(key, projectKey, delegationId, true); });
+        }
+      });
   }
 
   function delegationRow(delegation, projectKey) {
@@ -379,18 +478,43 @@
       h("span", { class: "row-title", text: delegation.task || "task unknown", title: delegation.task || "" }));
     var row = h("details", { class: "row" }, summary);
     var body = h("div", { class: "row-body" });
-    if (delegation.timing) body.append(timingBlock(delegation.timing));
+    var detailsPanel = h("div", { class: "tab-panel" });
+    if (delegation.timing) detailsPanel.append(timingBlock(delegation.timing));
     if (delegation.report) {
-      body.append(reportEvidence(delegation.report, delegation.review));
+      detailsPanel.append(reportEvidence(delegation.report, delegation.review));
       if (delegation.report_count > 1) {
-        body.append(h("p", { class: "muted", text: delegation.report_count + " reports recorded; the latest is shown. All reports are in the Tasks tab." }));
+        detailsPanel.append(h("p", { class: "muted", text: delegation.report_count + " reports recorded; the latest is shown. All reports are in the Tasks tab." }));
       }
     } else {
-      body.append(h("p", { class: "empty-note", text: "No report yet." }));
-      if (delegation.review) body.append(reviewBlock(delegation.review));
+      detailsPanel.append(h("p", { class: "empty-note", text: "No report yet." }));
+      if (delegation.review) detailsPanel.append(reviewBlock(delegation.review));
+    }
+    var key = rowKey(projectKey, "overview/delegations", delegation.id);
+    var hasLive = !!(delegation.timing && delegation.timing.live_link) && key != null;
+    if (hasLive) {
+      var messagesPanel = h("div", { class: "tab-panel", hidden: true });
+      var detailsTab = h("button", { role: "tab", type: "button", text: "Details" });
+      var messagesTab = h("button", { role: "tab", type: "button", text: "Messages" });
+      msgPanels.set(key, messagesPanel);
+      var select = function (which) {
+        var showMessages = which === "messages";
+        detailsTab.setAttribute("aria-selected", showMessages ? "false" : "true");
+        messagesTab.setAttribute("aria-selected", showMessages ? "true" : "false");
+        detailsPanel.hidden = showMessages;
+        messagesPanel.hidden = !showMessages;
+        if (showMessages) rowTabs.set(key, "messages"); else rowTabs.delete(key);
+        if (showMessages) loadMessages(key, projectKey, delegation.id, false);
+      };
+      detailsTab.addEventListener("click", function () { select("details"); });
+      messagesTab.addEventListener("click", function () { select("messages"); });
+      body.append(h("div", { class: "tabs", role: "tablist" }, detailsTab, messagesTab));
+      body.append(detailsPanel, messagesPanel);
+      select(rowTabs.get(key) === "messages" ? "messages" : "details");
+    } else {
+      body.append(detailsPanel);
     }
     row.append(body);
-    trackRow(row, summary, rowKey(projectKey, "overview/delegations", delegation.id));
+    trackRow(row, summary, key);
     return h("li", {}, row);
   }
 

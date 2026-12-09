@@ -531,3 +531,14 @@ def test_publish_started_missing_database_raises(tmp_path):
 def test_publish_started_invalid_id(sync, project_root):
     with pytest.raises(ValidationError):
         completion.publish_started(project_root, "../../x", "T.md")
+
+
+def test_publish_started_records_claude_session(sync, project_root):
+    session = "0123abcd-0123-4abc-8abc-0123456789ab"
+    event = completion.publish_started(project_root, ID, "T.md", None, session)
+    assert event.references == ["T.md", f"delegation:{ID}", f"claude-session:{session}"]
+
+
+def test_publish_started_rejects_malformed_claude_session(sync, project_root):
+    with pytest.raises(ValidationError):
+        completion.publish_started(project_root, ID, "T.md", None, "../../x")

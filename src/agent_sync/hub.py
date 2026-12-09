@@ -42,7 +42,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import locks, review, usage
+from . import live, locks, review, usage
 from .core import AgentSync
 from .db import SCHEMA_VERSION, connect_readonly
 from .errors import (
@@ -68,6 +68,7 @@ HISTORY_KINDS = ("tasks", "sessions", "events")
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _DELEGATION_ID_RE = re.compile(r"[0-9a-f]{12}")
+_CLAUDE_SESSION_RE = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 SESSION_STATE_LABELS = {
     "ended": "ended",
@@ -1067,13 +1068,22 @@ def _task_starts(events: list[Event]) -> dict[str, dict]:
         data = _sanitize_event(event.to_json())
         did = None
         source = None
+        session = None
         for ref in data["references"]:
             if did is None and ref.startswith("delegation:"):
                 did = ref[len("delegation:"):]
             elif source is None and ref.startswith("source:"):
                 source = _line(ref[len("source:"):], 80) or None
+            elif session is None and ref.startswith("claude-session:"):
+                candidate = ref[len("claude-session:"):]
+                if _CLAUDE_SESSION_RE.fullmatch(candidate):
+                    session = candidate
         if did and _DELEGATION_ID_RE.fullmatch(did) and did not in out:
-            out[did] = {"started_at": data["timestamp"], "source": source}
+            out[did] = {
+                "started_at": data["timestamp"],
+                "source": source,
+                "claude_session": session,
+            }
     return out
 
 
@@ -1087,12 +1097,14 @@ def _parse_timestamp(value: str | None) -> datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
-def _delegation_usage(report: dict | None) -> dict | None:
-    """Approximate token totals for the Claude session that filed *report*,
-    read from its local transcript. None (not zero) when there is no session
-    link or no transcript; a running delegation has no report, so no link."""
+def _delegation_usage(report: dict | None, session_id: str | None = None) -> dict | None:
+    """Approximate token totals for a delegation's Claude session, read from
+    its local transcript. The session is the launch-time ID recorded on
+    ``task_started`` (TASK-045), else the session that filed *report*. None
+    (not zero) when there is no session link or no transcript."""
     author = (report or {}).get("author") or {}
-    session_id = author.get("session_id")
+    if not session_id:
+        session_id = author.get("session_id")
     if not session_id:
         return None
     try:
@@ -1124,8 +1136,62 @@ def _delegation_timing(row: dict, start: dict | None, now: datetime) -> dict | N
         "ended_at": ended_at if ended is not None else None,
         "elapsed_seconds": max(0, int((end - started).total_seconds())),
         "running": report is None,
-        "usage": _delegation_usage(report),
+        "usage": _delegation_usage(report, start.get("claude_session")),
+        # The browser never sees the session ID; it asks /api/transcript by
+        # delegation ID. This only says whether a transcript can be linked.
+        "live_link": bool(
+            start.get("claude_session") or ((report or {}).get("author") or {}).get("session_id")
+        ),
     }
+
+
+def delegation_messages(project: dict, delegation_id: str, *, limit: int = live.MAX_MESSAGES) -> dict:
+    """Newest transcript messages for one delegation (``/api/transcript``).
+
+    ``project`` is an entry from ``project_index``. The Claude session comes
+    from the launch-time ID on ``task_started`` (TASK-045), else the author of
+    the latest completion report. Returns ``{"available": bool, "reason":
+    str|None, "messages": [...], ...}``; a missing link or transcript is a
+    reason, never an empty success. Raises DatabaseError / ValidationError
+    like ``history_page``."""
+    if not isinstance(delegation_id, str) or not _DELEGATION_ID_RE.fullmatch(delegation_id):
+        raise ValidationError("delegation", "must be a 12-character delegation ID")
+    database = project.get("database")
+    if database is None:
+        raise DatabaseError(project.get("error") or "project database is unavailable")
+    db_path = Path(database)
+    if not db_path.is_file():
+        raise DatabaseError(_MISSING_DB_ERROR)
+    session_id = None
+    provider = None
+    with _open_readonly_at(Path(project["root"]), db_path) as sync:
+        ref = f"delegation:{delegation_id}"
+        starts = sync.events_referencing(ref, event_type="task_started", limit=WEB_SECTION_LIMIT)
+        found = _task_starts(starts).get(delegation_id)
+        if found:
+            session_id = found.get("claude_session")
+        if session_id is None:
+            reports = sync.events_referencing(ref, event_type="task_completed", limit=WEB_SECTION_LIMIT)
+            grouped = _reports_by_delegation(list(reversed(reports))).get(delegation_id, [])
+            if grouped:
+                author = grouped[-1].get("author") or {}
+                session_id = author.get("session_id")
+                provider = author.get("provider")
+    if not session_id:
+        return {
+            "available": False,
+            "reason": "No session is linked to this delegation. Runs started before "
+                      "TASK-045 are linked only after they report.",
+            "messages": [],
+        }
+    tail = live.read_tail(_usage_reader(), session_id, provider, limit=limit)
+    if tail is None:
+        return {
+            "available": False,
+            "reason": "No transcript found for the linked session (yet).",
+            "messages": [],
+        }
+    return {"available": True, "reason": None, **tail}
 
 
 def web_overview(

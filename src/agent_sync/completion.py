@@ -68,8 +68,15 @@ def running(root: Path, delegation: str):
         yield
 
 
+_CLAUDE_SESSION_RE = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
 def publish_started(
-    root: Path, delegation: str, task_rel: str, source: str | None = None
+    root: Path,
+    delegation: str,
+    task_rel: str,
+    source: str | None = None,
+    claude_session: str | None = None,
 ) -> Event:
     """Record one low-priority ``task_started`` event for a tracked delegation
     (TASK-042), authored without a session (D8): the launcher is not a
@@ -81,6 +88,10 @@ def publish_started(
     references = [task_rel, f"delegation:{check_id(delegation)}"]
     if source:
         references.append(f"source:{source}")
+    if claude_session:
+        if not _CLAUDE_SESSION_RE.fullmatch(claude_session):
+            raise ValidationError("claude_session", "must be a lower-case UUID")
+        references.append(f"claude-session:{claude_session}")
     event = {
         "type": "task_started",
         "summary": f"Delegated agent started: {task_rel}",

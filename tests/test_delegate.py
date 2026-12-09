@@ -1085,7 +1085,14 @@ class TestDelegateHereCLI:
             + delegate.INTERACTIVE_SCOPE_CLAUSE
             + delegate.FINISH_PROMPT
         )
-        assert rec["argv"] == [
+        argv = list(rec["argv"])
+        # TASK-045: a launch-time session ID sits before --allowedTools.
+        at = argv.index("--session-id")
+        assert re.fullmatch(
+            r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", argv[at + 1]
+        )
+        del argv[at:at + 2]
+        assert argv == [
             "--model", "qwen4-max", "--effort", "high", prompt,
             *delegate.web_search_args({}),
             "--allowedTools", delegate.FINISH_TOOLS,
@@ -3222,9 +3229,9 @@ class TestSourcePropagation:
         seen = []
         real = completion.publish_started
 
-        def spy(root, delegation, task_rel, source=None):
+        def spy(root, delegation, task_rel, source=None, claude_session=None):
             seen.append(held[-1])
-            return real(root, delegation, task_rel, source)
+            return real(root, delegation, task_rel, source, claude_session)
 
         monkeypatch.setattr(completion, "publish_started", spy)
         code = delegate.run_here(
@@ -3239,9 +3246,15 @@ class TestSourcePropagation:
         event = events[0]
         assert event.priority == "low"
         assert event.author.kind == "unknown" and event.author.session_id is None
-        assert event.references == [
+        assert event.references[:3] == [
             "Docs/Tasks/TASK-TEST.md", f"delegation:{SOURCE_ID}", "source:claude-opus",
         ]
+        # TASK-045: the launch-time Claude session is recorded and is the very
+        # ID passed to claude, so the hub can link a running delegation.
+        assert len(event.references) == 4
+        recorded = event.references[3].removeprefix("claude-session:")
+        passed = fake_claude[0].args
+        assert passed[passed.index("--session-id") + 1] == recorded
 
     def test_untracked_delegation_publishes_nothing(self, home, proj, monkeypatch, fake_claude):
         monkeypatch.setattr(delegate, "_IS_WINDOWS", False)

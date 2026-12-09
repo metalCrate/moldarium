@@ -322,6 +322,15 @@ class UsageReader:
             "partial": partial,
         }
 
+    def locate(self, session_id: str, provider: str | None = None) -> Path | None:
+        """The transcript path for *session_id*, or ``None``. The id is
+        validated before it reaches any glob; symlink escapes are ignored.
+        Used by :mod:`agent_sync.live`, which owns reading message text."""
+        if not isinstance(session_id, str) or not _SESSION_ID_RE.fullmatch(session_id):
+            return None
+        with self._lock:
+            return self._find_transcript(session_id, provider)
+
     def read(self, session_id: str, provider: str | None = None) -> dict | None:
         """Token totals for *session_id*, or ``None``.
 

@@ -17,6 +17,9 @@ Routes (fixed; no filesystem lookup from browser input):
 - ``GET /api/overview``-> ``{"projects": [...]}`` (bounded hub rows)
 - ``GET /api/history?project=&kind=tasks|sessions|events&q=&cursor=&limit=``
                          -> ``{"items": [...], "next_cursor": ...}``
+- ``GET /api/transcript?project=&delegation=&limit=``
+                         -> ``{"available", "reason", "messages": [...]}`` the
+  newest messages of one delegation's Claude session (D33), read on demand
 - ``GET /api/prompts``  -> ``{"items": [...]}`` pending agent prompts (D32)
 - ``POST /api/prompts/answer`` body ``{"id", "behavior": allow|deny|console,
   "message"?, "answers"?}`` -> ``{"ok": true}``; the only write the hub
@@ -249,6 +252,8 @@ class _HubHandler(BaseHTTPRequestHandler):
             self._api_overview()
         elif path == "/api/history":
             self._api_history(parts.query)
+        elif path == "/api/transcript":
+            self._api_transcript(parts.query)
         elif path == "/api/prompts":
             self._api_prompts()
         else:
@@ -337,6 +342,46 @@ class _HubHandler(BaseHTTPRequestHandler):
         except (ValueError, TypeError, KeyError, OverflowError):
             # OverflowError is defense in depth: _decode_cursor already
             # bounds event cursors to the SQLite INTEGER range.
+            self._send_error_json(400, "malformed request")
+
+    def _api_transcript(self, query: str) -> None:
+        try:
+            params = self._query_params(query)
+            project_id = params.get("project")
+            delegation = params.get("delegation")
+            if not project_id:
+                raise ValidationError("project", "required")
+            if not delegation:
+                raise ValidationError("delegation", "required")
+            limit_text = params.get("limit", "20")
+            if not limit_text.isdigit() or len(limit_text) > 3:
+                raise ValidationError("limit", "must be a positive integer")
+            limit = int(limit_text)
+            if not 1 <= limit <= 40:
+                raise ValidationError("limit", "must be between 1 and 40")
+            project = next(
+                (
+                    p
+                    for p in hub.project_index(
+                        self.server.roots, cache=self.server.cache
+                    )
+                    if p["id"] == project_id
+                ),
+                None,
+            )
+            if project is None:
+                self._send_error_json(404, "unknown project")
+                return
+            self._send_json(
+                200, hub.delegation_messages(project, delegation, limit=limit)
+            )
+        except ValidationError as exc:
+            self._send_error_json(400, str(exc))
+        except (DatabaseError, sqlite3.Error, OSError) as exc:
+            self._send_error_json(503, str(exc))
+        except AgentSyncError as exc:
+            self._send_error_json(500, str(exc))
+        except (ValueError, TypeError, KeyError, OverflowError):
             self._send_error_json(400, "malformed request")
 
     def _prompt_roots(self) -> list:

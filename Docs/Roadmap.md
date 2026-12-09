@@ -63,9 +63,11 @@ Milestone labels below (M1 to M9) come from the proposal.
 - **`agent-sync graph` CLI**: approved by B under `Docs/Plans/AUDIT-001-unwired-and-redundant-code.md`.
 - **AUDIT-001 cleanup**: relabel the context-selection eval, consolidate
   helpers, and remove `session_counts` and `fit_lines`. Leave `context.py` as is.
-- **Hub display**: show each delegation's source label, elapsed time since
-  `task_started`, and approximate tokens. A session with no transcript shows
-  nothing, not 0.
+- **Hub display** (built): each delegation shows its source label, elapsed
+  time since `task_started`, and approximate tokens. A delegation with no
+  transcript shows "no transcript found", not 0.
+- **Live Messages tab** (built): a per-delegation tab shows the newest
+  messages of the run, linked by a launch-time `--session-id` (D33).
 
 ## Known bugs and open items
 

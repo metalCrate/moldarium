@@ -33,6 +33,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass
 from importlib import resources
@@ -1011,7 +1012,8 @@ def _report_received(project: Path, delegation: str) -> bool:
 
 
 def _publish_started(
-    project: Path, delegation: str, task_rel: str, source: str | None
+    project: Path, delegation: str, task_rel: str, source: str | None,
+    claude_session: str | None = None,
 ) -> None:
     """Best-effort task_started publication (TASK-042, criterion 4).
 
@@ -1020,7 +1022,9 @@ def _publish_started(
     the standard busy timeout, and the delegated agent starts regardless.
     """
     try:
-        completion.publish_started(project, delegation, task_rel, source)
+        completion.publish_started(
+            project, delegation, task_rel, source, claude_session
+        )
     except Exception as exc:
         detail = " ".join(str(exc).split()) or type(exc).__name__
         print(
@@ -1071,6 +1075,7 @@ def run_here(
     else:
         args += [prompt, *search_args]
     tracked = nullcontext()
+    claude_session: str | None = None
     if delegation:
         # Last: --allowedTools takes several values. Nothing else is pre-approved.
         rules = FINISH_TOOLS
@@ -1081,6 +1086,11 @@ def run_here(
             # rule is accepted but never matches current versions (kept for
             # older ones). Both spell the same exact project-relative path.
             rules += f",Edit({handoff_rel}),Write({handoff_rel})"
+        # TASK-045: a launch-time session ID links this delegation to its
+        # transcript while it runs (live tail, tokens). Before --allowedTools,
+        # which takes several values.
+        claude_session = str(uuid.uuid4())
+        args += ["--session-id", claude_session]
         args += ["--allowedTools", rules]
         env[completion.ID_ENV] = delegation
         env[completion.TASK_ENV] = task_rel
@@ -1109,7 +1119,7 @@ def run_here(
             # about to start. Record one low-priority task_started for a
             # tracked delegation; a publish failure never stops the launch.
             if delegation:
-                _publish_started(project, delegation, task_rel, source)
+                _publish_started(project, delegation, task_rel, source, claude_session)
             code = _run_claude(args, claude, project, env)
     finally:
         if pause:

@@ -449,6 +449,24 @@ button:disabled { opacity: 0.5; cursor: default; }
   font-size: 0.82rem;
 }
 
+/* ---- Delegation row tabs and live messages (D33) ---- */
+
+.row-body .tabs { margin-bottom: 8px; }
+.row-body .tab-panel[hidden] { display: none; }
+.msg-list { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 8px; }
+.msg {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 10px;
+  background: var(--card);
+}
+.msg-assistant { border-left: 3px solid var(--accent); }
+.msg-user { border-left: 3px solid var(--line); }
+.msg-head { display: flex; gap: 10px; align-items: baseline; font-size: 0.76rem; color: var(--muted); }
+.msg-role { font-weight: 650; }
+.msg-text, .msg-tool, .msg-result { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0; }
+.msg-tool .mono { color: var(--accent); }
+
 /* ---- Footer ---- */
 
 .foot {
