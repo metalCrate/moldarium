@@ -227,6 +227,44 @@ def _counts(counter: Counter) -> dict:
     return {key: counter[key] for key in sorted(counter)}
 
 
+_WINDOW_5H_SECONDS = 5 * 3600
+_WINDOW_7D_SECONDS = 7 * 24 * 3600
+
+
+def _default_routes() -> dict[str, dict]:
+    try:
+        from . import delegate
+
+        return dict(delegate.load_providers().get("routes") or {})
+    except Exception:
+        return {}
+
+
+def _classify_route(
+    agent: str | None, model: str | None, routes: Mapping[str, Mapping[str, Any]]
+) -> tuple[str, str]:
+    """Map ``(agent, model)`` to ``(route_id, tier_label)`` using *routes*."""
+    if agent and agent in routes:
+        tier = routes[agent].get("tier")
+        return agent, f"tier_{tier}" if tier in (1, 2, 3, 4) else "unclassified"
+    if model:
+        matches = [
+            (rid, r) for rid, r in routes.items() if r.get("model") == model
+        ]
+        if matches:
+            avail = [(rid, r) for rid, r in matches if r.get("available", True)]
+            chosen_id, chosen = sorted(
+                avail or matches,
+                key=lambda item: (item[1].get("tier", 99), item[0]),
+            )[0]
+            tier = chosen.get("tier")
+            return (
+                chosen_id,
+                f"tier_{tier}" if tier in (1, 2, 3, 4) else "unclassified",
+            )
+    return "unclassified", "unclassified"
+
+
 def _open_source(source: Any) -> tuple[sqlite3.Connection, sqlite3.Connection | None]:
     if isinstance(source, AgentSync):
         return source._conn, None
@@ -246,6 +284,8 @@ def compute_metrics(
     delegation_ids: Iterable[str] | None = None,
     lock_states: Mapping[str, str] | None = None,
     timeouts: Iterable[str] | None = None,
+    routes: Mapping[str, Mapping[str, Any]] | None = None,
+    now: str | None = None,
 ) -> dict:
     """Compute deterministic, read-only delegation metrics.
 
@@ -256,19 +296,32 @@ def compute_metrics(
     only ``ended`` changes an unreported delegation's outcome. ``timeouts``
     lists delegations whose ``wait`` was observed to time out; this is the only
     way a timeout is counted, because waits themselves are not persisted.
+    ``routes`` optionally supplies the route catalog (defaulting to
+    ``delegate.load_providers()['routes']``), and ``now`` (UTC ISO-8601 string)
+    anchors deterministic 5-hour and 7-day rolling task windows.
 
-    Returns a JSON-able dict. Only ``SELECT`` statements are issued.
+    Returns a JSON-able dict. Only read-only ``SELECT`` / ``PRAGMA`` statements
+    are issued.
     """
     requested = _delegation_id_set("delegation_ids", delegation_ids)
     lock_map = _lock_state_map(lock_states)
     timeout_set = _delegation_id_set("timeouts", timeouts)
     timeout_measured = timeouts is not None
     requested |= set(lock_map) | timeout_set
+    now_dt: datetime | None = None
+    if now is not None:
+        now_dt = _timestamp(now)
+        if now_dt is None:
+            raise ValidationError("now", f"invalid ISO-8601 timestamp: {now!r}")
+    route_map = _default_routes() if routes is None else dict(routes)
 
     conn, owned = _open_source(source)
     try:
         _check_schema(conn)
-        return _compute(conn, requested, lock_map, timeout_set, timeout_measured)
+        return _compute(
+            conn, requested, lock_map, timeout_set, timeout_measured,
+            route_map, now, now_dt,
+        )
     finally:
         if owned is not None:
             owned.close()
@@ -280,6 +333,9 @@ def _compute(
     lock_map: dict[str, str],
     timeout_set: set[str],
     timeout_measured: bool,
+    route_map: Mapping[str, Mapping[str, Any]],
+    now_iso: str | None,
+    now_dt: datetime | None,
 ) -> dict:
     revision = conn.execute(
         "SELECT COALESCE(MAX(event_id), 0) FROM events"
@@ -291,10 +347,19 @@ def _compute(
     )
     event_rows = _query(
         conn,
-        'SELECT event_id, type, timestamp, author_session_id, "references", '
-        "changed_files, verification FROM events ORDER BY event_id",
+        'SELECT event_id, type, timestamp, author_provider, author_model, '
+        'author_session_id, "references", changed_files, verification '
+        "FROM events ORDER BY event_id",
     )
     sessions = {row["session_id"]: row for row in session_rows}
+    session_routes: dict[str, tuple[str, str]] = {}
+    session_route_counter: Counter = Counter()
+    session_tier_counter: Counter = Counter()
+    for row in session_rows:
+        rid, tier_label = _classify_route(row["agent"], row["model"], route_map)
+        session_routes[row["session_id"]] = (rid, tier_label)
+        session_route_counter[rid] += 1
+        session_tier_counter[tier_label] += 1
 
     ended_sessions = [row for row in session_rows if row["ended_at"] is not None]
     session_summary = {
@@ -315,6 +380,8 @@ def _compute(
                 for row in session_rows
             )
         ),
+        "by_route": _counts(session_route_counter),
+        "by_tier": _counts(session_tier_counter),
         "duration_seconds": _duration_stats(
             [
                 _seconds_between(row["started_at"], row["ended_at"])
@@ -515,6 +582,79 @@ def _compute(
         "items": items,
     }
 
+    completed_by_route: Counter = Counter()
+    completed_by_tier: Counter = Counter()
+    win_5h_route: Counter = Counter()
+    win_5h_tier: Counter = Counter()
+    win_5h_provider: Counter = Counter()
+    win_7d_route: Counter = Counter()
+    win_7d_tier: Counter = Counter()
+    win_7d_provider: Counter = Counter()
+    win_5h_total = 0
+    win_7d_total = 0
+
+    for row in event_rows:
+        if row["type"] != "task_completed":
+            continue
+        sid = row["author_session_id"]
+        sess = sessions.get(sid) if sid else None
+        if sid and sid in session_routes:
+            rid, tier_label = session_routes[sid]
+        else:
+            rid, tier_label = _classify_route(
+                sess["agent"] if sess else None,
+                row["author_model"] or (sess["model"] if sess else None),
+                route_map,
+            )
+        prov_label = (
+            (route_map[rid]["provider"] if rid in route_map else None)
+            or row["author_provider"]
+            or (sess["provider"] if sess else None)
+            or "unknown"
+        )
+        completed_by_route[rid] += 1
+        completed_by_tier[tier_label] += 1
+        if now_dt is not None:
+            ev_dt = _timestamp(row["timestamp"])
+            if ev_dt is not None:
+                age = (now_dt - ev_dt).total_seconds()
+                if 0 <= age <= _WINDOW_7D_SECONDS:
+                    win_7d_total += 1
+                    win_7d_route[rid] += 1
+                    win_7d_tier[tier_label] += 1
+                    win_7d_provider[prov_label] += 1
+                    if age <= _WINDOW_5H_SECONDS:
+                        win_5h_total += 1
+                        win_5h_route[rid] += 1
+                        win_5h_tier[tier_label] += 1
+                        win_5h_provider[prov_label] += 1
+
+    routing_summary = {
+        "sessions_by_route": _counts(session_route_counter),
+        "sessions_by_tier": _counts(session_tier_counter),
+        "completed_tasks_by_route": _counts(completed_by_route),
+        "completed_tasks_by_tier": _counts(completed_by_tier),
+        "window_anchor": now_iso if now_dt is not None else None,
+        "rolling_windows": (
+            None
+            if now_dt is None
+            else {
+                "last_5h": {
+                    "total_completed": win_5h_total,
+                    "by_route": _counts(win_5h_route),
+                    "by_tier": _counts(win_5h_tier),
+                    "by_provider": _counts(win_5h_provider),
+                },
+                "last_7d": {
+                    "total_completed": win_7d_total,
+                    "by_route": _counts(win_7d_route),
+                    "by_tier": _counts(win_7d_tier),
+                    "by_provider": _counts(win_7d_provider),
+                },
+            }
+        ),
+    }
+
     return {
         "schema_version": METRICS_SCHEMA_VERSION,
         "source": "events+sessions",
@@ -522,6 +662,7 @@ def _compute(
         "sessions": session_summary,
         "events": event_summary,
         "delegations": delegations_summary,
+        "routing": routing_summary,
         "limitations": list(LIMITATIONS),
     }
 

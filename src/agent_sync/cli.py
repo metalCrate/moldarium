@@ -101,10 +101,20 @@ SessionStart hook); the commands below pick it up automatically, or take
    agent-sync hub projects add DIR
    agent-sync hub projects list
    hub is a read-only overview (sessions, task reports, recent activity);
-   it never scans, writes or launches. hub --serve opens the same data as a
-   local web dashboard on 127.0.0.1 only (prints the URL; --port N picks a
-   fixed port, --no-open skips the browser; Ctrl+C exits 0). projects
-   add/remove edit only the user-level registry ~/.agent-sync/hub/projects.json.
+   it never scans or launches and writes no hub data. hub --serve opens the
+   same data as a local web dashboard on 127.0.0.1 only (prints the URL;
+   --port N picks a fixed port, --no-open skips the browser; Ctrl+C exits 0).
+   projects add/remove edit only the user-level registry
+   ~/.agent-sync/hub/projects.json.
+   Startup commands run inside a project (init, status, start, delegate,
+   hub) also ensure the hook configs (.claude/settings.local.json and
+   .agents/hooks.json) and, when ~/.gemini exists, the Antigravity MCP entry
+   are installed, keeping an existing --long-wait choice;
+   .agent-sync/runtime/setup_cache.json makes repeated runs a no-op.
+   hooks uninstall (per project and --client) and mcp --uninstall (for your
+   user) stay in effect until you install again.
+   AGENT_SYNC_NO_AUTO_SETUP=1 disables this; failures only warn on stderr
+   and never break the command or its --json output.
 
 5. Delegate to an external coding agent (needs claude and a provider key)
    agent-sync delegate --list
@@ -123,14 +133,18 @@ SessionStart hook); the commands below pick it up automatically, or take
    agent-sync skill uninstall --agent codex
    agent-sync mcp
    agent-sync mcp --config
+   agent-sync mcp --install
+   agent-sync mcp --uninstall
    --list shows models, roles, the default and whether each key is set,
    never a key value. delegate checks model, task, key and claude before
    it opens a window (Windows) or prints the --here command to run in a
-   terminal. By default delegation runs in unattended print mode: permission
-   prompts are denied, never bypassed; only the user's existing approved
-   rules, agent-sync finish, and the declared handoff write are pre-approved,
-   and the exact project root must be trusted in the provider's Claude
-   profile or the delegation fails closed. Pass --interactive (or
+   terminal. By default delegation runs in unattended print mode with
+   Claude's auto permissions: a safety checker decides what may run, and
+   nothing prompts. With a third-party model the checker probably runs on that
+   model too. Use --strict (or AGENT_SYNC_STRICT=1) for reviews and research:
+   only the user's existing approved rules, agent-sync finish, and the
+   declared handoff write are allowed. The exact project root must be trusted
+   in the provider's Claude profile or the delegation fails closed. Pass --interactive (or
    AGENT_SYNC_INTERACTIVE=1 / AGENT_SYNC_UNATTENDED=0) to opt out to an
    interactive session. skill install --force replaces
    a modified skill file. start runs a main session on another model in
@@ -147,8 +161,11 @@ SessionStart hook); the commands below pick it up automatically, or take
    and a self-reported verification object to the same task_completed event.
    Other local agents such as Codex delegate through the stdio MCP server
    that mcp runs (tools list_models, delegate, wait). mcp --config prints the
-   table for the user's ~/.codex/config.toml and changes nothing; skill
-   install --agent codex writes .agents/skills/agent-sync-delegate/SKILL.md.
+   table for the user's ~/.codex/config.toml and changes nothing; mcp
+   --install/--uninstall merge/remove AgentSync's entry in Antigravity's
+   global ~/.gemini/config/mcp_config.json (--client agy is the default;
+   --long-wait pairs with --install). skill install --agent codex writes
+   .agents/skills/agent-sync-delegate/SKILL.md.
 """
 
 
@@ -376,16 +393,22 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     p_hooks = sub.add_parser(
-        "hooks", help="manage the Claude Code hooks", allow_abbrev=False
+        "hooks", help="manage Claude Code and Antigravity hooks", allow_abbrev=False
     )
     hooks_sub = p_hooks.add_subparsers(dest="hooks_command", required=True)
+    hooks_client = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    hooks_client.add_argument(
+        "--client", choices=("claude", "agy"), default="claude",
+        help="hook target: .claude/settings.local.json (default) or .agents/hooks.json (agy)",
+    )
     hooks_sub.add_parser(
-        "install",
-        help="merge AgentSync's hooks into .claude/settings.local.json",
+        "install", parents=[hooks_client],
+        help="merge AgentSync's hooks into the project's hook configuration",
         allow_abbrev=False,
     )
     hooks_sub.add_parser(
-        "uninstall", help="remove AgentSync's hook entries", allow_abbrev=False
+        "uninstall", parents=[hooks_client],
+        help="remove AgentSync's hook entries", allow_abbrev=False
     )
 
     p_delegate = sub.add_parser(
@@ -401,7 +424,18 @@ def _build_parser() -> argparse.ArgumentParser:
         "--task", default=None, metavar="FILE",
         help="task specification file inside the project",
     )
-    p_delegate.add_argument("--model", default=None, metavar="M")
+    p_delegate.add_argument(
+        "--model", default=None, metavar="M",
+        help="route ID (e.g. flash-t1) or unambiguous model ID",
+    )
+    p_delegate.add_argument(
+        "--route", "--agent", dest="route", default=None, metavar="ROUTE",
+        help="alias for --model: select a configured route ID",
+    )
+    p_delegate.add_argument(
+        "--effort", default=None, choices=("low", "medium", "high", "xhigh", "max"),
+        help="override reasoning effort (subject to routing anti-pattern checks)",
+    )
     p_delegate.add_argument(
         "--project", default=None, metavar="DIR",
         help="project directory (default: the AgentSync root, else cwd)",
@@ -412,8 +446,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_delegate.add_argument(
         "--unattended", action="store_true",
-        help="run in noninteractive print mode (default); permission prompts are "
-             "denied, never bypassed",
+        help="run in noninteractive print mode with Claude's auto permissions "
+             "(default); what would still prompt is denied, never bypassed",
+    )
+    p_delegate.add_argument(
+        "--strict", action="store_true",
+        help="unattended, but allow only pre-approved actions, for reviews and "
+             "research (also: AGENT_SYNC_STRICT=1)",
     )
     p_delegate.add_argument(
         "--interactive", action="store_true",
@@ -586,13 +625,27 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_mcp.add_argument(
         "--config", action="store_true",
-        help="print the Codex config.toml table and change nothing",
+        help="print the client MCP configuration snippet and change nothing",
+    )
+    p_mcp.add_argument(
+        "--client", choices=("codex", "agy"), default=None,
+        help="with --config: output format for codex (TOML, default) or agy (JSON)",
     )
     p_mcp.add_argument(
         "--long-wait", action="store_true",
         help="with --config: opt in to a 3600 s client timeout paired with a "
              "3540 s server wait (env AGENT_SYNC_MCP_MAX_WAIT); the default "
              "table keeps 300 s / 270 s",
+    )
+    p_mcp.add_argument(
+        "--install", action="store_true",
+        help="merge AgentSync's server into Antigravity's global MCP config "
+             "(~/.gemini/config/mcp_config.json); implies --client agy",
+    )
+    p_mcp.add_argument(
+        "--uninstall", action="store_true",
+        help="remove AgentSync's entry from Antigravity's global MCP config; "
+             "implies --client agy",
     )
 
     sub.add_parser(
@@ -606,6 +659,25 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _print_json(document: dict) -> None:
     print(json.dumps(document, ensure_ascii=False, indent=2))
+
+
+def _startup_setup(root: Path) -> None:
+    """Best-effort hook/MCP auto-setup on project-scoped startup (TASK-037).
+    Never raises, never prints to stdout: ``--json`` output stays pure."""
+    from . import installer
+
+    installer.ensure_startup_setup(root)
+
+
+def _startup_setup_if_project(root: Path) -> None:
+    """TASK-040 M3: run startup setup only when *root* lies inside an
+    AgentSync project (the same find_root() check hub uses). A plain folder
+    gets no hooks and no setup cache, even when the command then fails."""
+    try:
+        project_root = find_root(root)
+    except NotInitializedError:
+        return
+    _startup_setup(project_root)
 
 
 def _event_line(event: Event) -> str:
@@ -881,6 +953,14 @@ def _dispatch_hub(args: argparse.Namespace) -> int:
         raise UsageError("hub: --port/--no-open require --serve")
     if args.watch is not None and not 0 < args.watch < float("inf"):
         raise UsageError("hub: --watch N must be a positive number of seconds")
+    # TASK-037: auto-setup only when a project root exists around cwd; the
+    # hub overview itself stays read-only (no scan, no database write).
+    try:
+        local_root = find_root()
+    except NotInitializedError:
+        local_root = None
+    if local_root is not None:
+        _startup_setup(local_root)
     roots = hub.select_roots(args.project, args.all)
     if args.serve:
         from . import hub_web
@@ -969,6 +1049,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             else:
                 print(f"Initialized AgentSync at {sync.root}")
                 print(f"Database: {sync.db_path}")
+        _startup_setup(sync.root)
         return 0
 
     if args.command == "guide":
@@ -980,7 +1061,7 @@ def _dispatch(args: argparse.Namespace) -> int:
 
         root = find_root()
         if args.hooks_command == "install":
-            result = installer.install(root)
+            result = installer.install(root, client=args.client)
             print(f"installed AgentSync hooks in {result['settings']}")
             if result["detection_error"]:
                 print(
@@ -988,7 +1069,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
         else:
-            path = installer.uninstall(root)
+            path = installer.uninstall(root, client=args.client)
             print(f"removed AgentSync hooks from {path}")
         return 0
 
@@ -997,23 +1078,31 @@ def _dispatch(args: argparse.Namespace) -> int:
 
         if args.list:
             if (
-                args.task or args.model or args.project
-                or args.here or args.unattended or args.interactive
+                args.task or args.model or args.route or args.effort
+                or args.project or args.here or args.unattended or args.interactive
+                or args.strict
             ):
                 raise UsageError(
                     "delegate: --list cannot be combined with other flags"
                 )
-        elif args.unattended and args.interactive:
+        elif args.model and args.route and args.model != args.route:
             raise UsageError(
-                "delegate: --unattended and --interactive cannot be combined"
+                "delegate: pass either --model or --route/--agent, not conflicting values"
+            )
+        elif (args.unattended or args.strict) and args.interactive:
+            raise UsageError(
+                "delegate: --unattended/--strict and --interactive cannot be combined"
             )
         elif not args.task:
             raise UsageError("delegate: --task FILE is required (or --list)")
+        if not args.list:
+            _startup_setup_if_project(delegate.resolve_project(args.project))
         return delegate.run(args)
 
     if args.command == "start":
-        from . import main_session
+        from . import delegate, main_session
 
+        _startup_setup_if_project(delegate.resolve_project(args.project))
         return main_session.start(
             args.model, args.project, args.resume, args.permission_mode, args.effort
         )
@@ -1033,12 +1122,49 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "mcp":
-        from . import mcp_server
+        from . import installer, mcp_server
 
-        if args.long_wait and not args.config:
-            raise UsageError("mcp: --long-wait requires --config")
+        if args.install and args.uninstall:
+            raise UsageError("mcp: --install and --uninstall cannot be combined")
+        if args.config and (args.install or args.uninstall):
+            raise UsageError(
+                "mcp: --config cannot be combined with --install/--uninstall"
+            )
+        if args.long_wait and not (args.config or args.install):
+            raise UsageError("mcp: --long-wait requires --config or --install")
+        if args.client is not None and not (
+            args.config or args.install or args.uninstall
+        ):
+            raise UsageError(
+                "mcp: --client requires --config, --install or --uninstall"
+            )
+        if args.install or args.uninstall:
+            # TASK-037: explicit Antigravity MCP registration (D28 helpers).
+            if (args.client or "agy") != "agy":
+                raise UsageError(
+                    "mcp: --install/--uninstall support only --client agy"
+                )
+            if args.install:
+                path, changed = mcp_server.install_agy_config(
+                    long_wait=args.long_wait
+                )
+                print(f"{'installed' if changed else 'unchanged'}: {path}")
+            else:
+                path, changed = mcp_server.uninstall_agy_config()
+                print(f"{'removed' if changed else 'unchanged'}: {path}")
+            # Startup auto-setup respects an uninstall until the next install.
+            installer.set_setup_opt_out(
+                installer.mcp_opt_out_path(), "mcp", args.uninstall
+            )
+            return 0
         if args.config:
-            print(mcp_server.config_snippet(long_wait=args.long_wait), end="")
+            print(
+                mcp_server.config_snippet(
+                    long_wait=args.long_wait,
+                    client=args.client or "codex",
+                ),
+                end="",
+            )
             return 0
         return mcp_server.main()
 
@@ -1050,6 +1176,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             return _dispatch_review(sync, args)
 
         if args.command == "status":
+            _startup_setup(sync.root)
             status = sync.status()
             if args.json:
                 _print_json(status.to_json())

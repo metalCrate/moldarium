@@ -6,10 +6,12 @@ project. Keys are read from the environment (on Windows also from the user's
 registry environment) and never appear in files, arguments, output or logs.
 Delegated sessions cannot delegate.
 
-By default, delegation runs Claude Code in unattended print mode, with every
-permission prompt denied and only the existing user-approved rules plus the
-narrow finish pre-approval and (TASK-029) Write/Edit of exactly the task's
-declared handoff file. It requires the exact project root to be trusted in the
+By default, delegation runs Claude Code in unattended print mode with the
+``auto`` permission mode: Claude Code's safety checker decides what may run,
+and anything that would still prompt is denied. ``--strict`` (or
+``AGENT_SYNC_STRICT=1``) uses ``dontAsk`` instead: only the existing
+user-approved rules, the narrow finish pre-approval and (TASK-029) Write/Edit
+of exactly the task's declared handoff file. Either way it requires the exact project root to be trusted in the
 Claude profile that will run, because print mode skips the trust dialog;
 otherwise it fails closed. Pass ``--interactive`` (or ``AGENT_SYNC_INTERACTIVE=1``
 / ``AGENT_SYNC_UNATTENDED=0``) to opt out to an interactive session.
@@ -67,6 +69,13 @@ CLOSE_ENV = "AGENT_SYNC_CLOSE_ON_FINISH"
 # Like CLOSE_ENV these are stripped from claude's own env by build_claude_env.
 UNATTENDED_ENV = "AGENT_SYNC_UNATTENDED"
 INTERACTIVE_ENV = "AGENT_SYNC_INTERACTIVE"
+# Locks unattended runs down to dontAsk; it does not affect interactive ones.
+STRICT_ENV = "AGENT_SYNC_STRICT"
+ROUTE_ENV = "AGENT_SYNC_ROUTE"
+
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+RUNNERS = ("claude", "codex", "agy")
+TIERS = (1, 2, 3, 4)
 
 # Five shared clauses; build_prompt adds exactly one mode-aware scope clause
 # (TASK-029 P1.2), keeping the template single-line and at six clauses.
@@ -159,6 +168,13 @@ def unattended_requested(flag: bool = False, *, interactive: bool = False) -> bo
     return True
 
 
+def unattended_note(strict: bool) -> str:
+    """One line for the user about what an unattended agent may do."""
+    if strict:
+        return "unattended, strict (only pre-approved actions run)"
+    return "unattended, auto permissions (a safety checker decides; nothing prompts)"
+
+
 def _norm(path: Path | str) -> str:
     return os.path.normcase(str(Path(path).resolve()))
 
@@ -167,6 +183,34 @@ def _require_str(value: object, field: str, source: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValidationError(field, f"must be a non-empty string ({source})")
     return value
+
+
+def validate_model_effort(
+    model: str, effort: str | None, field: str, source: str | None = None
+) -> None:
+    """Validate an optional reasoning-effort level and block audited routing
+    anti-patterns (TASK-035)."""
+    if effort is None:
+        return
+    suffix = f" ({source})" if source else ""
+    if not isinstance(effort, str) or effort not in EFFORTS:
+        raise ValidationError(
+            field,
+            f"must be one of {', '.join(EFFORTS)}{suffix}",
+        )
+    lower = model.lower()
+    if effort == "xhigh" and "sonnet" in lower:
+        raise ValidationError(
+            field,
+            f"routing anti-pattern blocked: {model!r} at 'xhigh' effort is "
+            f"strictly dominated by Opus at 'high'{suffix}",
+        )
+    if effort == "low" and "hydrogen" in lower:
+        raise ValidationError(
+            field,
+            f"routing anti-pattern blocked: {model!r} at 'low' effort drops "
+            f"below coding threshold{suffix}",
+        )
 
 
 def _validate_models(models: object, field: str, source: str) -> dict:
@@ -179,6 +223,66 @@ def _validate_models(models: object, field: str, source: str) -> dict:
     return dict(models)
 
 
+def _validate_routes(routes: object, field: str, source: str) -> dict:
+    if not isinstance(routes, dict) or not routes:
+        raise ValidationError(field, f"must be a non-empty object ({source})")
+    out: dict = {}
+    allowed = {
+        "provider", "runner", "model", "tier", "effort",
+        "tasks", "available", "unavailable_reason",
+    }
+    for route_id, raw in routes.items():
+        rfield = f"{field}.{route_id}"
+        if not isinstance(route_id, str) or not _MODEL_NAME_RE.fullmatch(route_id):
+            raise ValidationError(field, f"invalid route name {route_id!r} ({source})")
+        if not isinstance(raw, dict):
+            raise ValidationError(rfield, f"must be an object ({source})")
+        unknown = set(raw) - allowed
+        if unknown:
+            raise ValidationError(
+                f"{rfield}.{sorted(unknown)[0]}", f"unknown field ({source})"
+            )
+        provider = _require_str(raw.get("provider"), f"{rfield}.provider", source)
+        runner = raw.get("runner", "claude")
+        if not isinstance(runner, str) or runner not in RUNNERS:
+            raise ValidationError(
+                f"{rfield}.runner",
+                f"must be one of {', '.join(RUNNERS)} ({source})",
+            )
+        model = _require_str(raw.get("model"), f"{rfield}.model", source)
+        if not _MODEL_NAME_RE.fullmatch(model):
+            raise ValidationError(
+                f"{rfield}.model", f"invalid model name {model!r} ({source})"
+            )
+        tier = raw.get("tier")
+        if type(tier) is not int or tier not in TIERS:
+            raise ValidationError(
+                f"{rfield}.tier", f"must be an integer in 1..4 ({source})"
+            )
+        effort = raw.get("effort")
+        validate_model_effort(model, effort, f"{rfield}.effort", source)
+        tasks = _require_str(raw.get("tasks"), f"{rfield}.tasks", source)
+        available = raw.get("available", True)
+        if not isinstance(available, bool):
+            raise ValidationError(
+                f"{rfield}.available", f"must be a boolean ({source})"
+            )
+        reason = raw.get("unavailable_reason")
+        if reason is not None:
+            reason = _require_str(reason, f"{rfield}.unavailable_reason", source)
+        out[route_id] = {
+            "provider": provider,
+            "runner": runner,
+            "model": model,
+            "tier": tier,
+            "effort": effort,
+            "tasks": tasks,
+            "available": available,
+            "unavailable_reason": None if available else reason,
+        }
+    return out
+
+
 def _validate_config(data: object, source: str) -> dict:
     """Strict validation of a providers document; every error names its field.
     Everything but ``schema_version`` is optional, so that a user's file can
@@ -186,7 +290,8 @@ def _validate_config(data: object, source: str) -> dict:
     if not isinstance(data, dict):
         raise ValidationError("providers", f"must be a JSON object ({source})")
     unknown = set(data) - {
-        "schema_version", "default_model", "max_sessions", "providers"
+        "schema_version", "default_model", "default_route",
+        "max_sessions", "providers", "routes",
     }
     if unknown:
         raise ValidationError(
@@ -198,6 +303,9 @@ def _validate_config(data: object, source: str) -> dict:
     default = None
     if "default_model" in data:
         default = _require_str(data["default_model"], "default_model", source)
+    default_route = None
+    if "default_route" in data:
+        default_route = _require_str(data["default_route"], "default_route", source)
     limits = data.get("max_sessions", {})
     if not isinstance(limits, dict):
         raise ValidationError("max_sessions", f"must be an object ({source})")
@@ -207,6 +315,11 @@ def _validate_config(data: object, source: str) -> dict:
             raise ValidationError(
                 f"max_sessions.{name}", f"must be a positive integer or null ({source})"
             )
+    has_routes = "routes" in data
+    routes = (
+        _validate_routes(data["routes"], "routes", source)
+        if has_routes else {}
+    )
     providers = data.get("providers", {})
     if not isinstance(providers, dict) or ("providers" in data and not providers):
         raise ValidationError("providers", f"must be a non-empty object ({source})")
@@ -226,7 +339,10 @@ def _validate_config(data: object, source: str) -> dict:
             raise ValidationError(
                 f"{field}.{sorted(unknown)[0]}", f"unknown field ({source})"
             )
-        models = _validate_models(prov.get("models"), f"{field}.models", source)
+        if "models" in prov or not has_routes:
+            models = _validate_models(prov.get("models"), f"{field}.models", source)
+        else:
+            models = None
         if native:
             out[name] = {"native": True, "models": models}
             continue
@@ -273,21 +389,53 @@ def _validate_config(data: object, source: str) -> dict:
             "profile": profile,
             "models": models,
         }
-    return {"default_model": default, "max_sessions": limits, "providers": out}
+    return {
+        "default_model": default,
+        "default_route": default_route,
+        "max_sessions": limits,
+        "providers": out,
+        "routes": routes,
+    }
+
+
+def _synthesize_routes_from_models(provider_name: str, models: dict) -> dict:
+    """Lift a legacy ``providers.<name>.models`` map into route entries."""
+    return {
+        model: {
+            "provider": provider_name,
+            "runner": "claude",
+            "model": model,
+            "tier": 2,
+            "effort": None,
+            "tasks": role,
+            "available": True,
+            "unavailable_reason": None,
+        }
+        for model, role in models.items()
+    }
 
 
 def load_providers() -> dict:
-    """Shipped providers, replaced name-wise by ~/.agent-sync/providers.json.
+    """Shipped providers and routes, merged with ~/.agent-sync/providers.json.
 
     A providers.json in the project or in .agent-sync/ is never read (D24).
-    Returns {"default_model", "max_sessions", "providers", "model_provider"}.
+    Supports both top-level ``routes`` and legacy ``providers.<name>.models``
+    overrides. Returns ``{"default_model", "default_route", "max_sessions",
+    "providers", "routes", "model_provider"}``.
     """
     shipped = _validate_config(
         json.loads(_data_text("providers.json")), "shipped providers.json"
     )
-    merged = dict(shipped["providers"])
-    default = shipped["default_model"]
+    merged = {name: dict(prov) for name, prov in shipped["providers"].items()}
+    routes = {rid: dict(route) for rid, route in shipped["routes"].items()}
+    for name, prov in merged.items():
+        if prov.get("models"):
+            for rid, route in _synthesize_routes_from_models(name, prov["models"]).items():
+                routes.setdefault(rid, route)
+    default_model = shipped["default_model"]
+    default_route = shipped["default_route"]
     limits = dict(shipped["max_sessions"])
+
     user_path = _home() / ".agent-sync" / "providers.json"
     if user_path.exists():
         try:
@@ -296,28 +444,99 @@ def load_providers() -> dict:
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             raise DelegationError(f"cannot read {user_path}: {exc}") from exc
         user = _validate_config(data, str(user_path))
-        merged.update(user["providers"])
-        default = user["default_model"] or default
+        for name, prov in user["providers"].items():
+            merged[name] = dict(prov)
+            if prov.get("models") is not None:
+                # A legacy provider replacement replaces that provider's shipped routes.
+                routes = {
+                    rid: r for rid, r in routes.items() if r["provider"] != name
+                }
+                routes.update(_synthesize_routes_from_models(name, prov["models"]))
+        for rid, route in user["routes"].items():
+            routes[rid] = dict(route)
+        if user["default_route"]:
+            default_route = user["default_route"]
+            default_model = None
+        elif user["default_model"]:
+            default_model = user["default_model"]
+            default_route = None
         limits.update(user["max_sessions"])
+
     for name in limits:
         if name not in merged:
             raise ValidationError(f"max_sessions.{name}", "unknown provider")
+
+    for rid, route in routes.items():
+        if route["provider"] not in merged:
+            raise ValidationError(
+                f"routes.{rid}.provider",
+                f"unknown provider {route['provider']!r}",
+            )
+
+    # Rebuild prov["models"] for every provider and ensure no model ID spans
+    # two different providers.
+    per_provider_models: dict[str, dict[str, str]] = {name: {} for name in merged}
+    for name, prov in merged.items():
+        if prov.get("models"):
+            per_provider_models[name].update(prov["models"])
+    for route in routes.values():
+        per_provider_models[route["provider"]].setdefault(
+            route["model"], route["tasks"]
+        )
+
     seen: dict[str, str] = {}
     for name, prov in merged.items():
-        for model in prov["models"]:
+        models_map = per_provider_models[name]
+        if not models_map:
+            raise ValidationError(
+                f"providers.{name}.models",
+                f"provider {name!r} has no models or routes",
+            )
+        prov["models"] = models_map
+        for model in models_map:
             if model in seen:
                 raise ValidationError(
                     "models",
                     f"model {model} is offered by both {seen[model]} and {name}",
                 )
             seen[model] = name
-    if default not in seen:
-        raise ValidationError(
-            "default_model", f"{default} is not offered by any provider"
-        )
+
+    if default_route is not None:
+        if default_route not in routes:
+            raise ValidationError(
+                "default_route", f"{default_route} is not a configured route"
+            )
+        resolved_default_model = routes[default_route]["model"]
+        if default_model is not None and default_model != resolved_default_model:
+            raise ValidationError(
+                "default_model",
+                f"{default_model} does not match default_route {default_route}",
+            )
+        default_model = resolved_default_model
+    elif default_model is not None:
+        if default_model in routes:
+            default_route = default_model
+            default_model = routes[default_route]["model"]
+        elif default_model in seen:
+            matches = [
+                rid for rid, r in routes.items() if r["model"] == default_model
+            ]
+            avail = [rid for rid in matches if routes[rid]["available"]]
+            default_route = (avail or matches)[0]
+        else:
+            raise ValidationError(
+                "default_model", f"{default_model} is not offered by any provider"
+            )
+    else:
+        raise ValidationError("default_route", "no default route or model configured")
+
     return {
-        "default_model": default, "max_sessions": limits,
-        "providers": merged, "model_provider": seen,
+        "default_model": default_model,
+        "default_route": default_route,
+        "max_sessions": limits,
+        "providers": merged,
+        "routes": routes,
+        "model_provider": seen,
     }
 
 
@@ -634,17 +853,20 @@ def require_folder_trust(project: Path, provider: dict) -> None:
 
 def here_command(
     task: Path, model: str, project: Path, delegation: str | None,
-    unattended: bool = True,
+    unattended: bool = True, *, effort: str | None = None, strict: bool = False,
 ) -> list[str]:
-    """The same delegate command with --here, for the new console. -P keeps
+    """The same delegate command with --here, for the new console. *model* is
+    the route ID, since several routes may share one model. -P keeps
     a planted agent_sync package in the project off sys.path. --unattended /
-    --interactive carries the resolved mode to the actual launcher."""
+    --interactive and --strict carry the resolved mode to the actual launcher."""
     return [
         sys.executable, "-P", "-m", "agent_sync", "delegate",
         "--task", str(task), "--model", model,
+        *(["--effort", effort] if effort else []),
         "--project", str(project), "--here",
         *(["--delegation", delegation] if delegation else []),
         "--unattended" if unattended else "--interactive",
+        *(["--strict"] if strict else []),
     ]
 
 
@@ -751,18 +973,20 @@ def run_here(
     task_rel: str, model: str, provider: dict, key: str | None,
     claude: Path, project: Path, pause: bool = False,
     delegation: str | None = None, slot=None, close_on_finish: bool = True,
-    unattended: bool = False,
+    unattended: bool = False, *, route: str | None = None,
+    effort: str | None = None, strict: bool = False,
 ) -> int:
     """Run claude interactively in this terminal and wait for it. With *pause*
     (the new window), wait for Enter afterwards, so that errors stay readable.
     With *close_on_finish* enabled, a spawned Windows console skips
     that pause only when claude exited 0 and the delegation has a report.
 
-    With *unattended* (the explicit TASK-020 opt-in), claude runs in print
-    mode and exits on its own. Permission prompts are denied explicitly
-    (dontAsk + --permission-prompts none), never bypassed: only the user's
-    existing approved rules, the narrow finish pre-approval and (TASK-029
-    P0.4) Write/Edit of exactly the task's declared handoff file apply. The
+    With *unattended*, claude runs in print mode and exits on its own, in
+    auto mode: its safety checker decides, and what would still prompt is
+    denied (--permission-prompts none), never bypassed. With *strict* it is
+    dontAsk: only the user's existing approved rules, the narrow finish
+    pre-approval and (TASK-029 P0.4) Write/Edit of exactly the task's
+    declared handoff file apply. The
     exact folder trust is required before claude starts; a failure raises
     and the pause keeps the console inspectable. The slot is still released
     only when the process exits, and the auto-close gate is unchanged."""
@@ -773,18 +997,21 @@ def run_here(
         handoff_rel=handoff_rel,
     )
     search_args = web_search_args(provider)
+    validate_model_effort(model, effort, "effort")
     args = [str(claude), "--model", model]
+    if effort:
+        args += ["--effort", effort]
     if unattended:
         args += [
             "-p", prompt, *search_args,
-            "--permission-mode", "dontAsk",
+            "--permission-mode", "dontAsk" if strict else "auto",
             "--permission-prompts", "none",
         ]
     else:
         args += [prompt, *search_args]
     tracked = nullcontext()
     if delegation:
-        # Last: --allowedTools takes several values. Nothing else is allowed.
+        # Last: --allowedTools takes several values. Nothing else is pre-approved.
         rules = FINISH_TOOLS
         if unattended and handoff_rel:
             # P0.4: pre-approve writing exactly the declared handoff, no
@@ -796,13 +1023,15 @@ def run_here(
         args += ["--allowedTools", rules]
         env[completion.ID_ENV] = delegation
         env[completion.TASK_ENV] = task_rel
+        if route:
+            env[ROUTE_ENV] = route
         tracked = completion.running(project, delegation)
     print("External delegated agent")
     print(f"Model:   {model}")
     print(f"Project: {project}")
     print(f"Task:    {task_rel}")
     if unattended:
-        print("Mode:    unattended (print mode; permission prompts denied)", flush=True)
+        print(f"Mode:    {unattended_note(strict)}", flush=True)
     else:
         sys.stdout.flush()
     code: int | None = None
@@ -832,22 +1061,39 @@ def run_here(
 def model_list() -> dict:
     """What ``delegate --list --json`` prints; never a key value."""
     config = load_providers()
+    ordered = sorted(
+        config["routes"].items(),
+        key=lambda item: (not item[1]["available"], item[1]["tier"], item[0]),
+    )
     entries = []
-    for name, prov in config["providers"].items():
+    for route_id, route in ordered:
+        name = route["provider"]
+        prov = config["providers"][name]
         native = prov.get("native", False)
         key_set = None if native else find_key(prov["key_env"]) is not None
         limit = config["max_sessions"].get(name)
-        for model, role in prov["models"].items():
-            entries.append({
-                "model": model,
-                "role": role,
-                "provider": name,
-                "key_env": prov.get("key_env"),
-                "key_set": key_set,
-                "max_sessions": limit,
-                "default": model == config["default_model"],
-            })
-    return {"default_model": config["default_model"], "models": entries}
+        entries.append({
+            "route": route_id,
+            "model": route["model"],
+            "role": route["tasks"],
+            "tasks": route["tasks"],
+            "provider": name,
+            "runner": route["runner"],
+            "tier": route["tier"],
+            "effort": route["effort"],
+            "available": route["available"],
+            "unavailable_reason": route["unavailable_reason"],
+            "key_env": prov.get("key_env"),
+            "key_set": key_set,
+            "max_sessions": limit,
+            "default": route_id == config["default_route"],
+        })
+    return {
+        "default_model": config["default_model"],
+        "default_route": config["default_route"],
+        "models": entries,
+        "routes": entries,
+    }
 
 
 def list_models(as_json: bool) -> int:
@@ -855,18 +1101,35 @@ def list_models(as_json: bool) -> int:
     if as_json:
         print(json.dumps(listing, ensure_ascii=False, indent=2))
     else:
-        print(f"default model: {listing['default_model']}")
+        print(
+            f"default route: {listing['default_route']} "
+            f"(model: {listing['default_model']})"
+        )
         for entry in listing["models"]:
             mark = " (default)" if entry["default"] else ""
+            status = (
+                ""
+                if entry["available"]
+                else f" [UNAVAILABLE: {entry['unavailable_reason'] or 'disabled'}]"
+            )
             if entry["key_env"] is None:
-                access = "Claude login"
+                access = f"{entry['runner']} login"
             else:
                 state = "set" if entry["key_set"] else "NOT SET"
                 access = f"key {entry['key_env']}: {state}"
             limit = entry["max_sessions"]
             at_once = f", at most {limit} at once" if limit else ""
-            print(f"{entry['model']}{mark}: {entry['role']}")
-            print(f"  provider {entry['provider']}, {access}{at_once}")
+            effort = f", effort {entry['effort']}" if entry["effort"] else ""
+            label = (
+                f"{entry['route']} ({entry['model']})"
+                if entry["route"] != entry["model"]
+                else entry["model"]
+            )
+            print(f"[T{entry['tier']}] {label}{mark}{status}: {entry['tasks']}")
+            print(
+                f"  provider {entry['provider']}, runner {entry['runner']}"
+                f"{effort}, {access}{at_once}"
+            )
     return 0
 
 
@@ -936,13 +1199,57 @@ def _refuse_nested() -> None:
         )
 
 
-def _provider_of(config: dict, model: str) -> tuple[str, dict]:
-    if model not in config["model_provider"]:
+def _resolve_route(
+    config: dict, selector: str | None, effort_override: str | None = None
+) -> tuple[str, dict]:
+    """Resolve a route ID or unambiguous model ID to ``(route_id, route_dict)``."""
+    routes = config["routes"]
+    if selector is None:
+        rid = config["default_route"]
+        return rid, routes[rid]
+    if selector in routes:
+        return selector, routes[selector]
+    matches = [(rid, r) for rid, r in routes.items() if r["model"] == selector]
+    if not matches:
         raise DelegationError(
-            f"unknown model: {model} (see 'agent-sync delegate --list')"
+            f"unknown model: {selector} (see 'agent-sync delegate --list')"
         )
-    name = config["model_provider"][model]
-    return name, config["providers"][name]
+    avail = [(rid, r) for rid, r in matches if r["available"]]
+    pool = avail or matches
+    if effort_override is not None:
+        by_effort = [(rid, r) for rid, r in pool if r["effort"] == effort_override]
+        if len(by_effort) == 1:
+            return by_effort[0]
+    if len(pool) == 1:
+        return pool[0]
+    if avail:
+        names = ", ".join(rid for rid, _ in avail)
+        raise DelegationError(
+            f"model {selector!r} matches multiple routes ({names}); "
+            "pass a route ID from 'agent-sync delegate --list'"
+        )
+    return sorted(pool, key=lambda item: (item[1]["tier"], item[0]))[0]
+
+
+def _require_route_available(config: dict, route_id: str, route: dict) -> None:
+    if not route["available"]:
+        reason = route["unavailable_reason"] or "disabled in configuration"
+        same_tier = [
+            rid for rid, r in config["routes"].items()
+            if r["available"] and r["tier"] == route["tier"]
+        ]
+        hint = (
+            f" (available in tier {route['tier']}: {', '.join(same_tier)})"
+            if same_tier else ""
+        )
+        raise DelegationError(
+            f"route {route_id!r} ({route['model']}) is unavailable: {reason}{hint}"
+        )
+    if route["runner"] != "claude":
+        raise DelegationError(
+            f"route {route_id!r} requires runner {route['runner']!r}, "
+            "which is not yet supported by delegate"
+        )
 
 
 def _require_key(provider: dict) -> str | None:
@@ -955,6 +1262,18 @@ def _require_key(provider: dict) -> str | None:
             "(set it in the environment or in your user environment variables)"
         )
     return key
+
+
+def _provider_of(config: dict, model: str) -> tuple[str, dict]:
+    if model in config["routes"]:
+        name = config["routes"][model]["provider"]
+        return name, config["providers"][name]
+    if model not in config["model_provider"]:
+        raise DelegationError(
+            f"unknown model: {model} (see 'agent-sync delegate --list')"
+        )
+    name = config["model_provider"][model]
+    return name, config["providers"][name]
 
 
 @dataclass(frozen=True)
@@ -972,22 +1291,34 @@ class Plan:
     task_rel: str
     delegation: str | None
     unattended: bool = True
+    route: str | None = None
+    tier: int | None = None
+    effort: str | None = None  # the override, else the route's own effort
+    strict: bool = False
 
 
 def prepare(
     task_arg: str, model: str | None, project_arg: str | None, *,
     delegation: str | None = None, task_in_project: bool = False,
     unattended: bool = False, interactive: bool = False,
+    effort: str | None = None, strict: bool = False,
 ) -> Plan:
     """Every check before anything starts, for the CLI and the MCP server.
     A relative task is taken from the current directory, or with
     *task_in_project* from the project. Unattended is the default;
-    *interactive* or AGENT_SYNC_INTERACTIVE=1 / AGENT_SYNC_UNATTENDED=0 opts out."""
+    *interactive* or AGENT_SYNC_INTERACTIVE=1 / AGENT_SYNC_UNATTENDED=0 opts out.
+    *strict* implies unattended; AGENT_SYNC_STRICT=1 only tightens unattended runs."""
     _refuse_nested()
     config = load_providers()
-    model = model or config["default_model"]
-    provider_name, provider = _provider_of(config, model)
+    route_id, route = _resolve_route(config, model, effort_override=effort)
+    resolved_model = route["model"]
+    effective_effort = effort if effort is not None else route["effort"]
+    validate_model_effort(resolved_model, effective_effort, "effort")
+    provider_name = route["provider"]
+    provider = config["providers"][provider_name]
     project = resolve_project(project_arg)
+    if route["runner"] != "claude":
+        _require_route_available(config, route_id, route)
     cwd = Path.cwd()
     claude = find_claude(project, cwd)
     # Everything is checked before a window opens: model, task, key, claude.
@@ -999,12 +1330,14 @@ def prepare(
     handoff_rel, _ = task_handoff_scope(project, task_rel)
     if handoff_rel:
         check_cmd_task_path(claude, handoff_rel, kind="handoff")
+    _require_route_available(config, route_id, route)
     # Non-blocking schema warnings (P1.1), on stderr so that --json stdout
     # and the MCP protocol stream stay pure.
     for warning in task_schema_warnings(project, task_rel):
         print(warning, file=sys.stderr, flush=True)
     key = _require_key(provider)
-    unattended = unattended_requested(unattended, interactive=interactive)
+    unattended = unattended_requested(unattended or strict, interactive=interactive)
+    strict = unattended and (strict or os.environ.get(STRICT_ENV) == "1")
     if unattended:
         # Check existing trust without editing either profile. The launcher
         # repeats this check after acquiring its slot.
@@ -1015,8 +1348,9 @@ def prepare(
     else:
         delegation = None
     return Plan(
-        config, model, provider_name, provider, key, claude, project, task,
-        task_rel, delegation, unattended,
+        config, resolved_model, provider_name, provider, key, claude, project,
+        task, task_rel, delegation, unattended,
+        route=route_id, tier=route["tier"], effort=effective_effort, strict=strict,
     )
 
 
@@ -1025,14 +1359,22 @@ def launch(plan: Plan) -> dict:
     and the result holds the command for the user to run. The unattended
     opt-in travels in the command itself, so the actual launcher re-checks it."""
     cmd = here_command(
-        plan.task, plan.model, plan.project, plan.delegation, plan.unattended
+        plan.task, plan.route or plan.model, plan.project, plan.delegation,
+        plan.unattended, effort=plan.effort, strict=plan.strict,
     )
+    meta = {
+        "route": plan.route,
+        "model": plan.model,
+        "tier": plan.tier,
+        "effort": plan.effort,
+        "task": plan.task_rel,
+        "project": str(plan.project),
+        "delegation": plan.delegation,
+        "unattended": plan.unattended,
+        "strict": plan.strict,
+    }
     if not _IS_WINDOWS:
-        return {
-            "launched": False, "command": cmd, "model": plan.model,
-            "task": plan.task_rel, "project": str(plan.project),
-            "delegation": plan.delegation, "unattended": plan.unattended,
-        }
+        return {"launched": False, "command": cmd, **meta}
     # Without explicit handles, Windows gives the child those of its own new
     # console, even if this process has pipes. Do not pass DEVNULL: isatty()
     # is true for NUL, but it is not a terminal.
@@ -1042,22 +1384,21 @@ def launch(plan: Plan) -> dict:
         cmd, cwd=str(plan.project), env=window_env,
         creationflags=subprocess.CREATE_NEW_CONSOLE,
     )
-    return {
-        "launched": True, "pid": proc.pid, "model": plan.model,
-        "task": plan.task_rel, "project": str(plan.project), "verified": False,
-        "delegation": plan.delegation, "unattended": plan.unattended,
-    }
+    return {"launched": True, "pid": proc.pid, "verified": False, **meta}
 
 
 def run(args) -> int:
     """CLI entry: args has .list, .task, .model, .project, .here, .json,
-    .unattended, and optional .interactive."""
+    .unattended, and optional .interactive / .strict / .route / .effort."""
     if args.list:
         return list_models(args.json)
+    selector = getattr(args, "route", None) or args.model
     plan = prepare(
-        args.task, args.model, args.project, delegation=args.delegation,
+        args.task, selector, args.project, delegation=args.delegation,
         unattended=args.unattended,
         interactive=getattr(args, "interactive", False),
+        effort=getattr(args, "effort", None),
+        strict=getattr(args, "strict", False),
     )
     if args.here:
         # The new-console child is marked so that ONLY that window pauses
@@ -1070,6 +1411,9 @@ def run(args) -> int:
             _session_slot(plan.config, plan.provider_name),
             close_on_finish=os.environ.get(CLOSE_ENV, "1") == "1",
             unattended=plan.unattended,
+            route=plan.route,
+            effort=plan.effort,
+            strict=plan.strict,
         )
     result = launch(plan)
     if args.json:
@@ -1083,7 +1427,7 @@ def run(args) -> int:
         print("Run this command in a terminal to start the delegated agent:")
         print(shlex.join(result["command"]))
     if plan.unattended:
-        print("Unattended print mode: permission prompts are denied, not bypassed.")
+        print(f"Mode:  {unattended_note(plan.strict)}")
     print("Completion has not yet been verified.")
     _print_wait_hint(plan.delegation)
     return 0

@@ -12,6 +12,7 @@ import math
 import os
 import shlex
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -77,8 +78,9 @@ INSTRUCTIONS = (
     "project is always the absolute path of the project directory. The task "
     "file must be inside it and say what may be changed, how to test and which "
     "handoff to write. By default, delegate opens an unattended print-mode "
-    "window on Windows (permission prompts denied, exact folder trust "
-    "required); elsewhere it returns a command for the user to run. Only "
+    "window on Windows (Claude's auto permissions, nothing prompts, exact "
+    "folder trust required); pass strict=true for reviews and research, so "
+    "that only pre-approved actions run; elsewhere it returns a command for the user to run. Only "
     "the user's AGENT_SYNC_INTERACTIVE=1 or AGENT_SYNC_UNATTENDED=0 in the "
     "server environment switches delegation to interactive mode; you cannot "
     "request it as an argument. A timeout "
@@ -99,9 +101,9 @@ def _build_tools(max_wait: int) -> tuple:
         {
             "name": "list_models",
             "description": (
-                "List the models that can be delegated to, their roles, the "
-                "default model and whether each provider key is set (never "
-                "its value)."
+                "List configured delegation routes and models, including tier "
+                "(1..4), default effort, tasks/role, runner, availability, and "
+                "whether each provider key is set (never its value)."
             ),
             "inputSchema": {
                 "type": "object", "properties": {}, "additionalProperties": False,
@@ -129,7 +131,21 @@ def _build_tools(max_wait: int) -> tuple:
                     },
                     "model": {
                         "type": "string",
-                        "description": "A model name from list_models.",
+                        "description": "A route ID (e.g. 'flash-t1') or unambiguous "
+                                       "model name from list_models (route must have "
+                                       "available=true).",
+                    },
+                    "effort": {
+                        "type": "string",
+                        "enum": list(delegate.EFFORTS),
+                        "description": "Optional reasoning-effort override "
+                                       "(low, medium, high, xhigh, max).",
+                    },
+                    "strict": {
+                        "type": "boolean", "default": False,
+                        "description": "Run unattended and allow only "
+                                       "pre-approved actions: no source edits "
+                                       "or tests. For reviews and research.",
                     },
                 },
                 "required": ["project", "task", "model"],
@@ -202,24 +218,53 @@ def _toml_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
-def config_snippet(*, long_wait: bool = False) -> str:
-    """The Codex config.toml table. Names of variables, never their values.
+MCP_CLIENTS = ("codex", "agy")
 
-    The default table keeps the legacy pair: tool_timeout_sec = 300 and no
-    env, so the server falls back to SAFE_MAX_WAIT (270). long_wait is the
-    explicit opt-in: it prints a literal env value beside the matching client
-    timeout. The two values are a pair and belong together; the server wait
-    must stay below the client's tool_timeout_sec.
+
+def _agy_entry(*, long_wait: bool = False) -> dict:
+    """The agent-sync stdio server entry for Antigravity's ``mcpServers``.
+
+    The only env value written is the server's own wait cap, a number and
+    not a secret; provider key values are never written into a config (D24).
     """
+    entry: dict = {
+        "command": os.path.abspath(sys.executable),  # resolving would leave a venv
+        "args": ["-P", "-m", "agent_sync", "mcp"],
+    }
+    if long_wait:
+        entry["env"] = {WAIT_LIMIT_ENV: str(LONG_MAX_WAIT)}
+    return entry
+
+
+def config_snippet(*, long_wait: bool = False, client: str = "codex") -> str:
+    """Client MCP configuration snippet. Names of variables, never their values.
+
+    ``client="codex"`` (default) prints the ``~/.codex/config.toml`` table.
+    ``client="agy"`` prints the ``~/.gemini/config/mcp_config.json`` JSON
+    document for Antigravity.
+    """
+    if client not in MCP_CLIENTS:
+        raise DelegationError(
+            f"unknown MCP client {client!r}; expected one of: "
+            + ", ".join(MCP_CLIENTS)
+        )
+    if client == "agy":
+        return json.dumps(
+            {"mcpServers": {"agent-sync": _agy_entry(long_wait=long_wait)}},
+            indent=2, ensure_ascii=False,
+        ) + "\n"
+
+    args = ["-P", "-m", "agent_sync", "mcp"]
+    command = os.path.abspath(sys.executable)
     providers = delegate.load_providers()["providers"].values()
     names = [p["key_env"] for p in providers if not p.get("native")]
     # Without AGENT_SYNC_DELEGATED, Codex would drop the nesting guard (D24).
-    # UNATTENDED_ENV forwards the user's explicit unattended opt-in (TASK-020).
+    # UNATTENDED_ENV / INTERACTIVE_ENV / STRICT_ENV forward the user's mode preference.
     names += [
         "CLAUDE_CODE_GIT_BASH_PATH", "AGENT_SYNC_DELEGATED",
         delegate.CLOSE_ENV, delegate.UNATTENDED_ENV, delegate.INTERACTIVE_ENV,
+        delegate.STRICT_ENV,
     ]
-    args = ["-P", "-m", "agent_sync", "mcp"]
     lines = ["# Add this to your ~/.codex/config.toml"]
     if long_wait:
         lines += [
@@ -228,7 +273,7 @@ def config_snippet(*, long_wait: bool = False) -> str:
         ]
     lines += [
         "[mcp_servers.agent-sync]",
-        f"command = {_toml_string(os.path.abspath(sys.executable))}",
+        f"command = {_toml_string(command)}",
         f"args = [{', '.join(map(_toml_string, args))}]",
         f"env_vars = [{', '.join(map(_toml_string, dict.fromkeys(names)))}]",
         "startup_timeout_sec = 30",
@@ -239,6 +284,104 @@ def config_snippet(*, long_wait: bool = False) -> str:
         lines.append(f"env = {{ {WAIT_LIMIT_ENV} = {value} }}")
     lines.append("")
     return "\n".join(lines)
+
+
+# -- Antigravity global MCP config (TASK-036) ---------------------------------
+#
+# Install-time helpers for the CLI (TASK-037), not part of the stdio server:
+# a running server never edits a client's configuration (D28). The merge
+# follows installer.py: BOM-tolerant read (D12), atomic UTF-8 write, an
+# invalid file is left untouched, and an up-to-date install writes nothing.
+
+
+def agy_mcp_config_path() -> Path:
+    """Antigravity's global MCP config, honoring USERPROFILE/HOME."""
+    return delegate._home() / ".gemini" / "config" / "mcp_config.json"
+
+
+def _read_agy_config(path: Path) -> dict:
+    """The config document; a missing, 0-byte or whitespace-only file is {}.
+
+    Anything else that is not a JSON object, or whose ``mcpServers`` is
+    present and not an object, raises DelegationError. Nothing is written
+    here, so the file stays untouched on every failure.
+    """
+    if not path.exists():
+        return {}
+    raw = path.read_bytes()
+    try:
+        text = raw.decode("utf-8-sig")  # D12: tolerate a BOM
+        if not text.strip():
+            return {}
+        data = json.loads(text, parse_constant=_reject_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise DelegationError(
+            f"{path} is not valid JSON; left untouched: {exc}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise DelegationError(
+            f"{path} must contain a JSON object; left untouched"
+        )
+    if "mcpServers" in data and not isinstance(data["mcpServers"], dict):
+        raise DelegationError(
+            f"{path} 'mcpServers' must be an object; left untouched"
+        )
+    return data
+
+
+def _atomic_write_json(path: Path, document: dict) -> None:
+    """Write UTF-8 without a BOM (D12), atomically, like installer.py."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(document, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".mcp-config-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def install_agy_config(*, long_wait: bool = False) -> tuple[Path, bool]:
+    """Merge AgentSync's stdio server into Antigravity's global MCP config.
+
+    Returns ``(path, changed)``. All other servers and top-level keys are
+    preserved; an up-to-date file is not rewritten. No key value is ever
+    written (D24): the entry sets only the wait-cap variable.
+    """
+    path = agy_mcp_config_path()
+    data = _read_agy_config(path)
+    merged = json.loads(json.dumps(data))  # deep copy
+    merged.setdefault("mcpServers", {})["agent-sync"] = _agy_entry(long_wait=long_wait)
+    changed = merged != data or not path.exists()
+    if changed:
+        _atomic_write_json(path, merged)
+    return path, changed
+
+
+def uninstall_agy_config() -> tuple[Path, bool]:
+    """Remove only AgentSync's entry; other servers and keys stay.
+
+    Returns ``(path, changed)``. A missing file is a no-op; an invalid file
+    raises DelegationError untouched. An emptied ``mcpServers`` object is
+    kept: only the ``agent-sync`` entry itself is removed.
+    """
+    path = agy_mcp_config_path()
+    if not path.exists():
+        return path, False
+    data = _read_agy_config(path)
+    cleaned = json.loads(json.dumps(data))  # deep copy
+    servers = cleaned.get("mcpServers")
+    if isinstance(servers, dict):
+        servers.pop("agent-sync", None)
+    changed = cleaned != data
+    if changed:
+        _atomic_write_json(path, cleaned)
+    return path, changed
 
 
 # -- tools ------------------------------------------------------------------
@@ -280,6 +423,12 @@ def _check_arguments(schema: dict, arguments: dict) -> str | None:
         if rule["type"] == "string":
             if not isinstance(value, str) or not value.strip():
                 return f"{name} must be a non-empty string"
+            if "enum" in rule and value not in rule["enum"]:
+                return f"{name} must be one of: {', '.join(rule['enum'])}"
+            continue
+        if rule["type"] == "boolean":
+            if not isinstance(value, bool):
+                return f"{name} must be true or false"
             continue
         kinds = (int,) if rule["type"] == "integer" else (int, float)
         low, high = rule.get("minimum", -math.inf), rule.get("maximum", math.inf)
@@ -315,6 +464,8 @@ def _delegate(arguments: dict, cancelled: threading.Event) -> dict:
     plan = delegate.prepare(
         arguments["task"], arguments["model"], _project(arguments["project"]),
         task_in_project=True,
+        effort=arguments.get("effort"),
+        strict=arguments.get("strict", False),
     )
     result = delegate.launch(plan)
     result["verified"] = False
@@ -331,9 +482,7 @@ def _delegate(arguments: dict, cancelled: threading.Event) -> dict:
     else:
         note += " Without 'agent-sync init' in the project, wait cannot be used."
     if plan.unattended:
-        note += (
-            " Unattended print mode: permission prompts are denied, not bypassed."
-        )
+        note += f" Mode: {delegate.unattended_note(plan.strict)}."
     result["note"] = note
     return result
 

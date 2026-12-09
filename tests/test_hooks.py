@@ -126,7 +126,7 @@ def hook(cli_env):
         # Hermetic: the authoring machine may itself run through a provider,
         # or be a delegated session with its own task (TASK-010).
         for var in ("ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL", "CLAUDE_ENV_FILE",
-                    "AGENT_SYNC_TASK", "AGENT_SYNC_DELEGATION"):
+                    "AGENT_SYNC_TASK", "AGENT_SYNC_DELEGATION", "AGENT_SYNC_ROUTE"):
             full_env.pop(var, None)
         if env:
             full_env.update(env)
@@ -156,6 +156,7 @@ def launch_hook(data, cwd, env):
     env = dict(env)
     env.pop("AGENT_SYNC_TASK", None)  # hermetic: the authoring machine's task
     env.pop("AGENT_SYNC_DELEGATION", None)
+    env.pop("AGENT_SYNC_ROUTE", None)
     proc = subprocess.Popen(
         [sys.executable, "-P", "-m", "agent_sync", "hook"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1279,3 +1280,118 @@ def test_hook_timings_with_5000_files(tmp_path, hook):
     for name, elapsed in timings.items():
         print(f"  {name}: {elapsed:.2f}s")
     assert all(elapsed < 30 for elapsed in timings.values())
+
+
+class TestAntigravityAndRouteHooks:
+    """TASK-035 Phase 2 & Phase 3: AGENT_SYNC_ROUTE session tagging and
+    Antigravity (.agents/hooks.json) camelCase protojson hook lifecycle."""
+
+    def test_route_env_tags_session_agent_preserving_model(self, project_root, monkeypatch):
+        from agent_sync import hooks
+
+        monkeypatch.setenv("AGENT_SYNC_ROUTE", "flash-t1")
+        monkeypatch.setenv("ANTHROPIC_MODEL", "deepseek-v4.1-flash-1017")
+        out = hooks.handle(
+            json.dumps(ev("SessionStart", "route-sess-1", project_root, source="startup")).encode()
+        )
+        assert out and "hookSpecificOutput" in out
+        with AgentSync.open(project_root) as sync:
+            session = sync.get_session("route-sess-1")
+            assert session.agent == "flash-t1"
+            assert session.model == "deepseek-v4.1-flash-1017"
+
+    def test_agy_hook_lifecycle_end_to_end(self, project_root, monkeypatch):
+        from agent_sync import hooks
+
+        monkeypatch.delenv("AGENT_SYNC_ROUTE", raising=False)  # hermetic
+
+        conv_id = "ec33ebf9-0cba-4100-8142-c61503f6c587"
+        common = {
+            "conversationId": conv_id,
+            "workspacePaths": [str(project_root)],
+            "cwd": str(project_root),
+            "modelName": "gemini-4-neon",
+        }
+        # 1. SessionStart -> protojson injectSteps + session recorded in state.db
+        start_out = hooks.handle(
+            json.dumps({**common, "hookEventName": "SessionStart"}).encode()
+        )
+        assert "injectSteps" in start_out
+        injected = start_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "AgentSync" in injected
+
+        with AgentSync.open(project_root) as sync:
+            sess = sync.get_session(conv_id)
+            assert sess.agent == "antigravity"
+            assert sess.provider == "google"
+            assert sess.model == "gemini-4-neon"
+
+        # 2. PreToolUse (--as-user -> force_ask; normal -> allow)
+        allow_out = hooks.handle(
+            json.dumps({
+                **common,
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}},
+            }).encode()
+        )
+        assert allow_out == {"decision": "allow"}
+        ask_out = hooks.handle(
+            json.dumps({
+                **common,
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "agent-sync publish --as-user"},
+                },
+            }).encode()
+        )
+        assert ask_out["decision"] == "force_ask"
+
+        # 3. PostToolUse (write_file tracked; failed call with error ignored)
+        target = project_root / "agy_created.py"
+        target.write_text("x = 1\n", encoding="utf-8")
+        post_out = hooks.handle(
+            json.dumps({
+                **common,
+                "hookEventName": "PostToolUse",
+                "toolCall": {"name": "write_file", "args": {"Path": str(target)}},
+            }).encode()
+        )
+        assert post_out == {}
+        err_post = hooks.handle(
+            json.dumps({
+                **common,
+                "hookEventName": "PostToolUse",
+                "error": "failed",
+                "toolCall": {"name": "write_file", "args": {"Path": str(project_root / "nope.py")}},
+            }).encode()
+        )
+        assert err_post == {}
+
+        with AgentSync.open(project_root) as sync:
+            assert sync.count_edits(conv_id) == 1
+            # Tracked edit must NOT appear as an external change!
+            det = sync.detect_changes()
+            assert det.event is None
+
+        # 4. PreInvocation skips invocationNum > 0, runs on invocationNum == 0
+        skip_inv = hooks.handle(
+            json.dumps({**common, "hookEventName": "PreInvocation", "invocationNum": 2}).encode()
+        )
+        assert skip_inv == {}
+        turn_inv = hooks.handle(
+            json.dumps({**common, "hookEventName": "PreInvocation", "invocationNum": 0}).encode()
+        )
+        assert "injectSteps" in turn_inv
+        assert "unpublished file edit" in turn_inv["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        # 5. Stop reminds once with decision="continue", respects continuationActive
+        cont_skip = hooks.handle(
+            json.dumps({**common, "hookEventName": "Stop", "continuationActive": True}).encode()
+        )
+        assert cont_skip == {}
+        stop_out = hooks.handle(
+            json.dumps({**common, "hookEventName": "Stop", "continuationActive": False}).encode()
+        )
+        assert stop_out["decision"] == "continue"
+        assert "unpublished" in stop_out["reason"]

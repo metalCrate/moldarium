@@ -87,8 +87,8 @@ review the handoff and the diff. Delegated sessions cannot delegate again.
 
 `agent-sync wait ID` blocks until the delegated agent reports with
 `agent-sync finish` or its session ends. Run as a background command in Claude
-Code, it wakes the delegating session. `finish` is the only command that a
-delegated session may run without a permission prompt.
+Code, it wakes the delegating session. `finish` is always
+pre-approved, so reporting never waits for a permission prompt.
 
 ### Unattended delegation (default) and interactive opt-out
 
@@ -99,9 +99,15 @@ provider slot without anyone pressing Enter. Pass `--interactive` (or
 `AGENT_SYNC_INTERACTIVE=1` / `AGENT_SYNC_UNATTENDED=0`) to opt out to an
 interactive, human-supervised session.
 
-Claude Code applies its existing permission rules and the narrow
-`agent-sync finish` approval. It denies any action that would otherwise
-prompt (`--permission-mode dontAsk` and `--permission-prompts none`).
+Unattended runs use Claude Code's `auto` permission mode, so the agent can edit
+files and run commands on your machine. A safety checker blocks risky actions,
+and anything that would still prompt is denied (`--permission-prompts none`).
+With a third-party model the checker probably runs on that model too, so it may
+be weaker than with Claude. Permission checks are never bypassed.
+
+Use `--strict` (or `AGENT_SYNC_STRICT=1`) for reviews and research. It uses
+`--permission-mode dontAsk`: only your existing permission rules,
+`agent-sync finish` and writing the declared handoff are allowed.
 
 Print mode skips Claude's workspace trust dialog, so the exact project root
 must already be trusted in the Claude profile that will run. If that trust
@@ -182,22 +188,21 @@ asks depends on your Codex approval settings.
 Codex passes only a few environment variables to MCP servers. `env_vars` in the
 table forwards, by name, each provider's key variable and
 `CLAUDE_CODE_GIT_BASH_PATH`, `AGENT_SYNC_DELEGATED` (keeps delegated sessions
-from delegating through Codex), `AGENT_SYNC_CLOSE_ON_FINISH`, and
-`AGENT_SYNC_UNATTENDED`. Regenerate the table after adding a provider or
+from delegating through Codex), `AGENT_SYNC_CLOSE_ON_FINISH`,
+`AGENT_SYNC_UNATTENDED`, `AGENT_SYNC_INTERACTIVE` and `AGENT_SYNC_STRICT`. Regenerate the table after adding a provider or
 changing these settings. The delegated window inherits the server's
 environment.
 
-To make MCP delegations unattended, set `AGENT_SYNC_UNATTENDED=1` in your user
-environment before starting Codex and regenerate the table so the variable is
-forwarded. The `delegate` tool has no unattended argument: the opt-in is
-yours, not the calling model's. The same trust and deny-on-prompt rules as
-`--unattended` apply.
+MCP delegations are unattended too, with the same trust and permission rules.
+The calling model can only tighten them, with `strict: true`. To make them
+interactive, set `AGENT_SYNC_INTERACTIVE=1` in your user environment before
+starting Codex and regenerate the table so the variable is forwarded.
 
 On Windows, AgentSync-owned delegation consoles close automatically after a
 clean Claude exit and a matching completion report. Failed or unreported runs
 keep the console open for inspection. Set `AGENT_SYNC_CLOSE_ON_FINISH=0`
-before starting AgentSync or Codex to keep the final Enter prompt. With the
-unattended opt-in, Claude exits on its own after the task, so a clean reported
+before starting AgentSync or Codex to keep the final Enter prompt. In
+unattended mode, Claude exits on its own after the task, so a clean reported
 run closes without input; an interactive session still waits for you to exit
 Claude.
 

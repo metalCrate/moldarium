@@ -21,7 +21,7 @@ from .errors import DelegationError
 MAIN_ENV = "AGENT_SYNC_MAIN"
 # Deliberately without bypassPermissions and dontAsk.
 PERMISSION_MODES = ("manual", "acceptEdits", "plan", "auto")
-EFFORTS = ("low", "medium", "high", "xhigh", "max")
+EFFORTS = delegate.EFFORTS
 _KEEP = 10
 _ID_RE = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
@@ -193,6 +193,7 @@ def start(
         print(f"Resuming: {_describe(entry)}", flush=True)
     model = entry["model"]
     name, provider = delegate._provider_of(config, model)
+    delegate.validate_model_effort(model, entry.get("effort"), "effort")
     key = delegate._require_key(provider)
     args = [str(claude), "--model", model]
     args += ["--resume" if resume else "--session-id", entry["id"]]

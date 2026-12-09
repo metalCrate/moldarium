@@ -21,8 +21,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# Root-anchored directories, any-depth directories and file-name patterns,
-# as specified in D11 / TASK-002.  All three are matched case-insensitively.
+# Root-anchored directories, any-depth directories, file-name patterns and
+# root-anchored files, as specified in D11 / TASK-002 and extended by
+# TASK-037.  All forms are matched case-insensitively.
 DEFAULT_EXCLUDE: tuple[str, ...] = (
     "/.agent-sync/runtime/",
     "/.agent-sync/export/",
@@ -33,6 +34,7 @@ DEFAULT_EXCLUDE: tuple[str, ...] = (
     "obj/",
     ".vs/",
     "settings.local.json",  # Claude Code rewrites it on every saved permission
+    "/.agents/hooks.json",  # TASK-037: auto-installed Antigravity hooks
 )
 
 # Unity generated directories, added only when the project is a Unity project.
@@ -137,17 +139,18 @@ class ChangeSet:
 
 @dataclass(frozen=True)
 class _Exclude:
-    kind: str  # "anchored", "anydir", "file"
+    kind: str  # "anchored", "anydir", "file", "anchored_file"
     parts: tuple[str, ...]  # already lowercased
 
 
 def _compile_exclude(pattern: str) -> _Exclude:
     """Validate and compile one exclude pattern.
 
-    Exactly three forms are accepted, case-insensitively:
-      * ``/a/b/``  -- a directory anchored at the root;
-      * ``name/``  -- a directory at any depth;
-      * ``name``   -- an ``fnmatch`` pattern on the file name (no ``/``).
+    Four forms are accepted, case-insensitively:
+      * ``/a/b/``      -- a directory anchored at the root;
+      * ``name/``      -- a directory at any depth;
+      * ``name``       -- an ``fnmatch`` pattern on the file name (no ``/``);
+      * ``/a/b.json``  -- one file anchored at the root (TASK-037).
     Anything else raises :class:`ValueError`.
     """
     if not isinstance(pattern, str) or not pattern:
@@ -163,11 +166,21 @@ def _compile_exclude(pattern: str) -> _Exclude:
                 f"must be a bare name ending in '/'"
             )
         return _Exclude("anchored" if anchored else "anydir", parts)
-    # No trailing slash: must be a file-name pattern with no '/' at all.
+    if pattern.startswith("/"):
+        # A root-anchored file path (TASK-037): every segment must be a
+        # plain name, so empty, '.' and '..' segments stay invalid.
+        parts = tuple(pattern.lower()[1:].split("/"))
+        if not all(parts) or any(p in (".", "..") for p in parts):
+            raise ValueError(
+                f"invalid exclude pattern {pattern!r}: empty or relative "
+                f"path segment"
+            )
+        return _Exclude("anchored_file", parts)
+    # No trailing slash and not anchored: a file-name pattern with no '/'.
     if "/" in pattern:
         raise ValueError(
             f"invalid exclude pattern {pattern!r}: a pattern with '/' must be "
-            f"a directory ending in '/'"
+            f"a directory ending in '/' or a root-anchored file path"
         )
     if pattern == "." or pattern == "..":
         raise ValueError(f"invalid exclude pattern {pattern!r}")
@@ -192,6 +205,12 @@ def _is_excluded(excludes: tuple[_Exclude, ...], parts: tuple[str, ...], is_dir:
     for ex in excludes:
         if ex.kind == "file":
             if not is_dir and _match_file_pattern(ex.parts[0], parts[-1]):
+                return True
+            continue
+        if ex.kind == "anchored_file":
+            # One exact root-anchored file path (TASK-037); a directory at
+            # that path is not itself excluded, only the file would be.
+            if not is_dir and parts == ex.parts:
                 return True
             continue
         # Directory patterns.  The pattern matches the directory itself and

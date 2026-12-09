@@ -1,24 +1,130 @@
 {
   "schema_version": 1,
-  "default_model": "deepseek-v4.1-flash-1017",
+  "default_route": "flash-t1",
   "max_sessions": {"qwencloud": 3},
   "providers": {
     "qwencloud": {
       "base_url": "https://token-plan.maas.qwencloudapi.com/apps/anthropic",
       "key_env": "QWENCLOUD_API_KEY",
-      "profile": "~/.claude-qwen",
-      "models": {
-        "deepseek-v4.1-flash-1017": "default; bounded fixes, regression tests, routine refactoring, repository exploration",
-        "qwen4-max": "difficult, well-specified implementation that spans multiple files",
-        "glm-5.4": "independent review, a second diagnosis, or a fresh attempt when the first model stalls"
-      }
+      "profile": "~/.claude-qwen"
+    },
+    "openai": {
+      "native": true
+    },
+    "google": {
+      "native": true
     },
     "claude": {
-      "native": true,
-      "models": {
-        "opus": "architecture, and review of work by other models; uses the Claude subscription",
-        "sonnet": "cheaper review and implementation; uses the Claude subscription"
-      }
+      "native": true
+    }
+  },
+  "routes": {
+    "flash-t1": {
+      "provider": "qwencloud",
+      "runner": "claude",
+      "model": "deepseek-v4.1-flash-1017",
+      "tier": 1,
+      "effort": "max",
+      "available": true,
+      "tasks": "Command-line operations, fast inline/high-volume loops, unit tests, lint fixes, bounded exploration"
+    },
+    "qwen-t2": {
+      "provider": "qwencloud",
+      "runner": "claude",
+      "model": "qwen4-max",
+      "tier": 2,
+      "effort": "high",
+      "available": true,
+      "tasks": "Well-specified multi-file implementation, standard feature work, quota-overflow fallback"
+    },
+    "glm-review": {
+      "provider": "qwencloud",
+      "runner": "claude",
+      "model": "glm-5.4",
+      "tier": 2,
+      "effort": "max",
+      "available": false,
+      "tasks": "Independent code review, second diagnosis, or fresh attempt when another Tier 1-2 route stalls (text-only)"
+    },
+    "sol-t2": {
+      "provider": "openai",
+      "runner": "codex",
+      "model": "gpt-6.2-sol",
+      "tier": 2,
+      "effort": "medium",
+      "available": false,
+      "unavailable_reason": "Runner 'codex' not yet wired in delegate",
+      "tasks": "Standard single-service features, scaffolding, ML data pipelines"
+    },
+    "hydrogen-t2": {
+      "provider": "google",
+      "runner": "agy",
+      "model": "gemini-4-hydrogen",
+      "tier": 2,
+      "effort": "high",
+      "available": false,
+      "unavailable_reason": "Runner 'agy' not yet wired in delegate",
+      "tasks": "Multimodal feature work, UI/notebook tasks, Tier 2 overflow"
+    },
+    "neon-t3": {
+      "provider": "google",
+      "runner": "agy",
+      "model": "gemini-4-neon",
+      "tier": 3,
+      "effort": "high",
+      "available": false,
+      "unavailable_reason": "Runner 'agy' not yet wired in delegate",
+      "tasks": "Complex multi-file refactors, repository architecture, tricky debugging, CI/CD"
+    },
+    "sol-t3": {
+      "provider": "openai",
+      "runner": "codex",
+      "model": "gpt-6.2-sol",
+      "tier": 3,
+      "effort": "max",
+      "available": false,
+      "unavailable_reason": "Runner 'codex' not yet wired in delegate",
+      "tasks": "Deep multi-file code refactors and complex debugging"
+    },
+    "neon-t4": {
+      "provider": "google",
+      "runner": "agy",
+      "model": "gemini-4-neon",
+      "tier": 4,
+      "effort": "xhigh",
+      "available": false,
+      "unavailable_reason": "Runner 'agy' not yet wired in delegate",
+      "tasks": "Frontier 100K-1M context synthesis, science/ML theory, cross-repo architecture"
+    },
+    "astra-t4": {
+      "provider": "openai",
+      "runner": "codex",
+      "model": "gpt-6.2-astra",
+      "tier": 4,
+      "effort": "max",
+      "available": false,
+      "unavailable_reason": "Runner 'codex' not yet wired in delegate",
+      "tasks": "Frontier escalation and deadlock breaker after >3 failed retries"
+    },
+    "opus-t3": {
+      "provider": "claude",
+      "runner": "claude",
+      "model": "opus",
+      "tier": 3,
+      "effort": "high",
+      "available": false,
+      "unavailable_reason": "Transitional Claude Pro subscription; disabled by default",
+      "tasks": "Transitional architecture review; enable in ~/.agent-sync/providers.json only when draining quota"
+    },
+    "sonnet-t2": {
+      "provider": "claude",
+      "runner": "claude",
+      "model": "sonnet",
+      "tier": 2,
+      "effort": "medium",
+      "available": false,
+      "unavailable_reason": "Transitional Claude Pro subscription; disabled by default",
+      "tasks": "Transitional Tier 2 implementation; enable in ~/.agent-sync/providers.json only when draining quota"
     }
   }
 }

@@ -249,16 +249,25 @@ def write_trust(home, folder, *, profile=".claude-qwen", trusted=True, sig=False
 
 
 class TestProviderValidation:
-    def test_shipped_loads_with_three_models(self, home):
+    def test_shipped_loads_with_tiered_routes(self, home):
         config = delegate.load_providers()
         assert config["default_model"] == DEFAULT_MODEL
-        assert config["model_provider"] == {
-            **{m: "qwencloud" for m in MODELS}, "opus": "claude", "sonnet": "claude",
-        }
+        assert config["default_route"] == "flash-t1"
+        assert set(config["providers"]) == {"qwencloud", "openai", "google", "claude"}
         assert config["max_sessions"] == {"qwencloud": 3}
         prov = config["providers"]["qwencloud"]
         assert prov["base_url"] == BASE_URL
-        assert prov["models"] == MODELS
+        assert set(prov["models"]) == set(MODELS)
+        routes = config["routes"]
+        avail = {rid for rid, r in routes.items() if r["available"]}
+        assert avail == {"flash-t1", "qwen-t2"}
+        unavail = {rid for rid, r in routes.items() if not r["available"]}
+        assert unavail == {
+            "glm-review", "sol-t2", "hydrogen-t2", "neon-t3", "sol-t3",
+            "neon-t4", "astra-t4", "opus-t3", "sonnet-t2",
+        }
+        for rid in unavail - {"glm-review"}:  # switched off without a reason
+            assert routes[rid]["unavailable_reason"]
 
     @pytest.mark.parametrize("mutate,field", [
         (lambda c: c.update(schema_version=2), "schema_version"),
@@ -393,7 +402,7 @@ class TestProviderOverrides:
         monkeypatch.chdir(proj)
         loaded = delegate.load_providers()
         assert loaded["default_model"] == DEFAULT_MODEL
-        assert set(loaded["providers"]) == {"qwencloud", "claude"}
+        assert set(loaded["providers"]) == {"qwencloud", "openai", "google", "claude"}
 
 
 class TestKeyLookup:
@@ -906,7 +915,8 @@ class TestWindowLaunch:
         assert argv[1:4] == ["-P", "-m", "agent_sync"]
         assert argv[4] == "delegate" and "--here" in argv
         assert argv[argv.index("--task") + 1] == str(task.resolve())
-        assert argv[argv.index("--model") + 1] == "qwen4-max"
+        assert argv[argv.index("--model") + 1] == "qwen-t2"  # the route ID
+        assert argv[argv.index("--effort") + 1] == "high"
         assert argv[argv.index("--project") + 1] == str(proj.resolve())
         kwargs = captured["kwargs"]
         assert kwargs["creationflags"] == subprocess.CREATE_NEW_CONSOLE
@@ -942,9 +952,13 @@ class TestListCLI:
         proc = dcli("delegate", "--list", cwd=proj)
         assert proc.returncode == 0, err_text(proc)
         text = out_text(proc)
-        for model, role in MODELS.items():
-            assert model in text and role in text
-        assert f"{DEFAULT_MODEL} (default)" in text
+        for model in MODELS:
+            assert model in text
+        for rid in ("flash-t1", "qwen-t2", "glm-review", "sol-t2", "neon-t3", "astra-t4"):
+            assert rid in text
+        assert f"flash-t1 ({DEFAULT_MODEL}) (default)" in text
+        assert "[T1]" in text and "[T2]" in text and "[T3]" in text and "[T4]" in text
+        assert "[UNAVAILABLE:" in text
         assert "QWENCLOUD_API_KEY: set" in text
         assert_no_key_plaintext(text, err_text(proc))
 
@@ -953,16 +967,27 @@ class TestListCLI:
         assert proc.returncode == 0, err_text(proc)
         data = json.loads(out_text(proc))
         assert data["default_model"] == DEFAULT_MODEL
-        entries = {e["model"]: e for e in data["models"]}
-        assert entries.pop("opus")["key_env"] is None
-        assert entries.pop("sonnet")["key_set"] is None
-        assert set(entries) == set(MODELS)
-        for model, entry in entries.items():
-            assert entry["role"] == MODELS[model]
+        assert data["default_route"] == "flash-t1"
+        by_route = {e["route"]: e for e in data["models"]}
+        assert set(by_route) == {
+            "flash-t1", "qwen-t2", "glm-review",
+            "sol-t2", "hydrogen-t2", "neon-t3", "sol-t3",
+            "neon-t4", "astra-t4", "opus-t3", "sonnet-t2",
+        }
+        assert by_route["glm-review"]["available"] is False
+        for rid in ("flash-t1", "qwen-t2"):
+            entry = by_route[rid]
+            assert entry["available"] is True
+            assert entry["unavailable_reason"] is None
             assert entry["provider"] == "qwencloud"
+            assert entry["runner"] == "claude"
             assert entry["key_env"] == "QWENCLOUD_API_KEY"
             assert entry["key_set"] is True
-            assert entry["default"] == (model == DEFAULT_MODEL)
+            assert entry["tasks"] == entry["role"]
+            assert entry["default"] == (rid == "flash-t1")
+        for rid in ("sol-t2", "hydrogen-t2", "neon-t3", "astra-t4", "opus-t3", "sonnet-t2"):
+            assert by_route[rid]["available"] is False
+            assert by_route[rid]["unavailable_reason"]
         assert_no_key_plaintext(out_text(proc))
 
     def test_list_key_not_set(self, dcli, home, proj):
@@ -1028,7 +1053,7 @@ class TestDelegateHereCLI:
             + delegate.FINISH_PROMPT
         )
         assert rec["argv"] == [
-            "--model", "qwen4-max", prompt,
+            "--model", "qwen4-max", "--effort", "high", prompt,
             *delegate.web_search_args({}),
             "--allowedTools", delegate.FINISH_TOOLS,
         ]
@@ -1467,7 +1492,7 @@ class TestInstalledPackage:
         )
         assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
         data = json.loads(proc.stdout.decode("utf-8"))
-        assert {e["model"] for e in data["models"]} == {*MODELS, "opus", "sonnet"}
+        assert {e["model"] for e in data["models"]} >= {*MODELS, "opus", "sonnet", "gpt-6.2-sol", "gemini-4-neon"}
         assert data["default_model"] == DEFAULT_MODEL
 
     def test_skill_and_delegate_from_installed_package(
@@ -2093,7 +2118,7 @@ class TestUnattendedRunHere:
         prompt = argv[4]
         assert prompt.startswith("You are an external development agent.")
         assert "agent-sync finish" in prompt  # the finish instruction is kept
-        assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+        assert argv[argv.index("--permission-mode") + 1] == "auto"
         assert argv[argv.index("--permission-prompts") + 1] == "none"
         # The narrow finish pre-approval stays last and alone.
         assert argv[-2:] == ["--allowedTools", delegate.FINISH_TOOLS]
@@ -2107,6 +2132,16 @@ class TestUnattendedRunHere:
         assert env["ANTHROPIC_AUTH_TOKEN"] == FAKE_KEY
         assert delegate.UNATTENDED_ENV not in env  # stripped from claude's env
 
+    def test_strict_allows_only_pre_approved_actions(self, home, proj, monkeypatch,
+                                                     fake_popen):
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", False)
+        write_trust(home, proj)
+        assert self.run(proj, strict=True) == 0
+        argv = fake_popen[0].args
+        assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+        assert argv[argv.index("--permission-prompts") + 1] == "none"
+        assert argv[-2:] == ["--allowedTools", delegate.FINISH_TOOLS]
+
     def test_without_delegation_no_pre_approval(self, home, proj, monkeypatch,
                                                 fake_popen):
         monkeypatch.setattr(delegate, "_IS_WINDOWS", False)
@@ -2116,7 +2151,7 @@ class TestUnattendedRunHere:
         assert argv[3] == "-p"
         assert "--allowedTools" not in argv
         assert "agent-sync finish" not in argv[4]
-        assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+        assert argv[argv.index("--permission-mode") + 1] == "auto"
         assert completion.ID_ENV not in fake_popen[0].kwargs["env"]
 
     def test_interactive_default_has_no_print_or_permission_flags(
@@ -2324,6 +2359,38 @@ class TestUnattendedPropagation:
 
 
 class TestUnattendedCLI:
+    @pytest.mark.parametrize("flags,env,mode", [
+        (["--strict"], {}, "dontAsk"),
+        (["--strict"], {delegate.INTERACTIVE_ENV: "1"}, "dontAsk"),
+        ([], {delegate.STRICT_ENV: "1"}, "dontAsk"),
+        ([], {delegate.STRICT_ENV: "0"}, "auto"),
+        (["--interactive"], {delegate.STRICT_ENV: "1"}, None),
+    ])
+    def test_strict_selection(
+        self, dcli, proj, home, record_path, flags, env, mode
+    ):
+        write_trust(home, proj)
+        proc = dcli(
+            "delegate", "--task", "Docs/Tasks/TASK-TEST.md", "--here", *flags,
+            cwd=proj, env_extra=env,
+        )
+        assert proc.returncode == 0, err_text(proc)
+        record = read_record(record_path)
+        argv = record["argv"]
+        assert ("-p" in argv) == (mode is not None)
+        if mode:
+            assert argv[argv.index("--permission-mode") + 1] == mode
+        else:
+            assert "--permission-mode" not in argv
+        assert delegate.STRICT_ENV not in record["env"]
+
+    def test_strict_and_interactive_is_usage_error(self, dcli, proj):
+        proc = dcli(
+            "delegate", "--task", "Docs/Tasks/TASK-TEST.md",
+            "--strict", "--interactive", cwd=proj,
+        )
+        assert proc.returncode == 2
+
     def test_here_unattended_records_print_argv(self, dcli, proj, home, record_path):
         write_trust(home, proj)
         publish_report(proj)
@@ -2336,7 +2403,7 @@ class TestUnattendedCLI:
         record = read_record(record_path)
         argv = record["argv"]
         assert "-p" in argv
-        assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+        assert argv[argv.index("--permission-mode") + 1] == "auto"
         assert argv[argv.index("--permission-prompts") + 1] == "none"
         assert argv[-2:] == ["--allowedTools", delegate.FINISH_TOOLS]
         assert not any("bypass" in a.lower() or "dangerously" in a.lower() for a in argv)
@@ -2465,7 +2532,7 @@ def test_unattended_window_runs_print_mode(home, bin_dir, proj, record_path, mon
         record = read_record(record_path)
         argv = record["argv"]
         assert "-p" in argv
-        assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+        assert argv[argv.index("--permission-mode") + 1] == "auto"
         assert argv[argv.index("--permission-prompts") + 1] == "none"
         assert argv[-2:] == ["--allowedTools", delegate.FINISH_TOOLS]
         assert record["console"] == [True, True, True]
@@ -2775,3 +2842,142 @@ class TestSkillAndTemplateSync:
 
         text = (REPO / "Docs/Tasks/TEMPLATE.md").read_text(encoding="utf-8")
         assert hooks._review_declaration(text) is None
+
+
+class TestTieredRoutesAndAntiPatterns:
+    """TASK-035 Phase 1: route resolution, effort override, anti-pattern
+    blocking, and unavailable-route preflight rejection."""
+
+    def test_route_id_and_effort_forwarded_to_claude(
+        self, dcli, home, proj, record_path
+    ):
+        write_trust(home, proj)
+        proc = dcli(
+            "delegate", "--task", "Docs/Tasks/TASK-TEST.md",
+            "--route", "qwen-t2", "--effort", "medium", "--here",
+            cwd=proj,
+        )
+        assert proc.returncode == 0, err_text(proc)
+        rec = read_record(record_path)
+        argv = rec["argv"]
+        assert argv[:4] == ["--model", "qwen4-max", "--effort", "medium"]
+        assert rec["env"][delegate.ROUTE_ENV] == "qwen-t2"
+
+    @pytest.mark.parametrize("selector,expected_reason", [
+        ("sol-t2", "codex"),
+        ("neon-t3", "agy"),
+        ("opus-t3", "Transitional"),
+        ("gpt-6.2-astra", "codex"),
+        ("gemini-4-hydrogen", "agy"),
+    ])
+    def test_unavailable_routes_fail_closed_before_launch(
+        self, dcli, home, proj, record_path, selector, expected_reason
+    ):
+        write_trust(home, proj)
+        proc = dcli(
+            "delegate", "--task", "Docs/Tasks/TASK-TEST.md",
+            "--model", selector, "--here", cwd=proj,
+        )
+        assert proc.returncode == 1
+        err = err_text(proc)
+        assert "unavailable" in err and expected_reason in err
+        assert not record_path.exists()
+
+    @pytest.mark.parametrize("model,effort", [
+        ("sonnet", "xhigh"),
+        ("claude-sonnet-5-5", "xhigh"),
+        ("gemini-4-hydrogen", "low"),
+    ])
+    def test_hard_anti_patterns_rejected_in_config_and_override(
+        self, home, model, effort
+    ):
+        with pytest.raises(ValidationError, match="anti-pattern"):
+            delegate.validate_model_effort(model, effort, "effort")
+        bad = {
+            "schema_version": 1,
+            "default_route": "bad-route",
+            "providers": {"p": {"native": True}},
+            "routes": {
+                "bad-route": {
+                    "provider": "p",
+                    "runner": "claude",
+                    "model": model,
+                    "tier": 2,
+                    "effort": effort,
+                    "tasks": "should fail",
+                    "available": True,
+                }
+            },
+        }
+        write_user_providers(home, bad)
+        with pytest.raises(ValidationError, match="anti-pattern"):
+            delegate.load_providers()
+
+    @pytest.mark.parametrize("extra,expected", [
+        ([], {"pair-a": "medium", "pair-b": "max"}),
+        (["--effort", "low"], {"pair-a": "low", "pair-b": "low"}),
+    ])
+    def test_routes_sharing_a_model_keep_route_and_effort_through_launch(
+        self, dcli, home, proj, record_path, monkeypatch, extra, expected
+    ):
+        """The command launch() builds for the new window, then run for real."""
+        write_trust(home, proj)
+        route = {
+            "provider": "qwencloud", "runner": "claude", "model": "shared-model",
+            "tasks": "t", "available": True,
+        }
+        write_user_providers(home, {"schema_version": 1, "routes": {
+            "pair-a": {**route, "tier": 2, "effort": "medium"},
+            "pair-b": {**route, "tier": 3, "effort": "max"},
+        }})
+        launched = []
+
+        class FakeProc:
+            pid = 1
+
+            def __init__(self, args, **kwargs):
+                launched.append(args)
+
+        for route_id, effort in expected.items():
+            with monkeypatch.context() as patch:
+                patch.setattr(delegate, "_IS_WINDOWS", True)
+                patch.setattr(
+                    delegate.subprocess, "CREATE_NEW_CONSOLE", 16, raising=False
+                )
+                patch.setattr(delegate.subprocess, "Popen", FakeProc)
+                config = delegate.load_providers()
+                resolved = config["routes"][route_id]
+                plan = delegate.Plan(
+                    config, "shared-model", "qwencloud",
+                    config["providers"]["qwencloud"], None, Path("claude"), proj,
+                    proj / "Docs/Tasks/TASK-TEST.md", "Docs/Tasks/TASK-TEST.md",
+                    None, True, route=route_id, tier=resolved["tier"],
+                    effort=extra[1] if extra else resolved["effort"],
+                )
+                result = delegate.launch(plan)
+            assert (result["route"], result["effort"]) == (route_id, effort)
+            argv = launched.pop()
+            assert argv[argv.index("--model") + 1] == route_id
+            proc = dcli(*argv[argv.index("delegate"):], cwd=proj)
+            assert proc.returncode == 0, err_text(proc)
+            rec = read_record(record_path)
+            assert rec["argv"][:4] == ["--model", "shared-model", "--effort", effort]
+
+    def test_here_applies_the_route_effort(self, dcli, home, proj, record_path):
+        write_trust(home, proj)
+        proc = dcli(
+            "delegate", "--task", "Docs/Tasks/TASK-TEST.md",
+            "--model", "qwen4-max", "--here", cwd=proj,
+        )
+        assert proc.returncode == 0, err_text(proc)
+        assert read_record(record_path)["argv"][:4] == [
+            "--model", "qwen4-max", "--effort", "high",
+        ]
+
+    def test_conflicting_model_and_route_is_usage_error(self, dcli, proj):
+        proc = dcli(
+            "delegate", "--task", "Docs/Tasks/TASK-TEST.md",
+            "--model", "qwen4-max", "--route", "flash-t1", cwd=proj,
+        )
+        assert proc.returncode == 2
+        assert "--route" in err_text(proc)

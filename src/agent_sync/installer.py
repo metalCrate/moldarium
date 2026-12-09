@@ -5,6 +5,10 @@ all other settings and hooks. Writes are atomic; a BOM is tolerated; an
 invalid file is left untouched with an error. Repeating install changes
 nothing; a changed Python path replaces the old entries. Uninstall removes
 only AgentSync's entries and the containers it leaves empty.
+
+TASK-037 adds :func:`ensure_startup_setup`: a cached, best-effort auto-setup
+of both hook configs and (when ``~/.gemini`` exists) Antigravity's global MCP
+registration, run by project-scoped CLI startup commands.
 """
 
 from __future__ import annotations
@@ -16,8 +20,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+from . import __version__
 from .errors import AgentSyncError
+from .paths import database_path
 
+HOOK_CLIENTS = ("claude", "agy")
+AGY_HOOK_NAME = "agent-sync"
 HOOK_ARGS = ["-P", "-m", "agent_sync", "hook"]
 EVENTS = (
     "SessionStart",
@@ -37,6 +45,47 @@ DEFAULT_TIMEOUT = 10
 
 def settings_path(root: Path) -> Path:
     return Path(root) / ".claude" / "settings.local.json"
+
+
+def agy_hooks_path(root: Path) -> Path:
+    return Path(root) / ".agents" / "hooks.json"
+
+
+def _agy_command(command: str) -> str:
+    return f'"{command}" -P -m agent_sync hook'
+
+
+def _agy_hook_spec(command: str) -> dict:
+    cmd = _agy_command(command)
+    return {
+        "SessionStart": [{"type": "command", "command": cmd, "timeout": 60}],
+        "PreInvocation": [{"type": "command", "command": cmd, "timeout": 30}],
+        "PreToolUse": [
+            {
+                "matcher": "run_command",
+                "hooks": [{"type": "command", "command": cmd, "timeout": 10}],
+            }
+        ],
+        "PostToolUse": [
+            {
+                "matcher": "write_file|edit_file",
+                "hooks": [{"type": "command", "command": cmd, "timeout": 10}],
+            }
+        ],
+        "Stop": [{"type": "command", "command": cmd, "timeout": 10}],
+    }
+
+
+def _merge_agy(settings: dict, command: str) -> dict:
+    merged = json.loads(json.dumps(settings))
+    merged[AGY_HOOK_NAME] = _agy_hook_spec(command)
+    return merged
+
+
+def _remove_ours_agy(settings: dict) -> dict:
+    cleaned = json.loads(json.dumps(settings))
+    cleaned.pop(AGY_HOOK_NAME, None)
+    return cleaned
 
 
 def check_importable() -> bool:
@@ -178,10 +227,16 @@ def _remove_ours(settings: dict) -> dict:
     return cleaned
 
 
-def install(root: Path) -> dict:
-    """Merge the hooks into the project's settings.local.json, then run one
-    detection so the first session does not pay for the initial scan.
-    Returns {"settings", "detection", "detection_error"}."""
+def install(root: Path, *, client: str = "claude") -> dict:
+    """Merge the hooks into the project's hook config for *client* (``claude``
+    -> ``.claude/settings.local.json``, ``agy`` -> ``.agents/hooks.json``),
+    then run one detection so the first session does not pay for the initial
+    scan. Returns ``{"settings", "detection", "detection_error"}``."""
+    if client not in HOOK_CLIENTS:
+        raise AgentSyncError(
+            f"unknown hooks client {client!r}; expected one of: "
+            + ", ".join(HOOK_CLIENTS)
+        )
     root = Path(root).resolve()
     if not check_importable():
         raise AgentSyncError(
@@ -189,12 +244,17 @@ def install(root: Path) -> dict:
             "install the package first: pip install agent-sync "
             "(or pip install -e . from the repository)"
         )
-    path = settings_path(root)
+    path = agy_hooks_path(root) if client == "agy" else settings_path(root)
     settings = _read_settings(path)
     command = os.path.abspath(sys.executable)  # resolving would leave a venv
-    merged = _merge(settings, command)
+    merged = (
+        _merge_agy(settings, command)
+        if client == "agy"
+        else _merge(settings, command)
+    )
     if merged != settings or not path.exists():
         _atomic_write(path, merged)
+    set_setup_opt_out(_hooks_opt_out_path(root), client, False)
 
     detection = None
     detection_error = None
@@ -214,13 +274,312 @@ def install(root: Path) -> dict:
     }
 
 
-def uninstall(root: Path) -> Path:
-    """Remove only AgentSync's entries; a missing file is a no-op."""
-    path = settings_path(Path(root).resolve())
+def uninstall(root: Path, *, client: str = "claude") -> Path:
+    """Remove only AgentSync's entries (a missing file is fine) and remember
+    the choice, so that startup auto-setup does not add them again."""
+    if client not in HOOK_CLIENTS:
+        raise AgentSyncError(
+            f"unknown hooks client {client!r}; expected one of: "
+            + ", ".join(HOOK_CLIENTS)
+        )
+    resolved = Path(root).resolve()
+    path = agy_hooks_path(resolved) if client == "agy" else settings_path(resolved)
     if not path.exists():
+        set_setup_opt_out(_hooks_opt_out_path(resolved), client, True)
         return path
     settings = _read_settings(path)
-    cleaned = _remove_ours(settings)
+    cleaned = (
+        _remove_ours_agy(settings)
+        if client == "agy"
+        else _remove_ours(settings)
+    )
     if cleaned != settings:
-        _atomic_write(path, cleaned)
+        if client == "agy" and not cleaned:
+            path.unlink()
+            try:
+                path.parent.rmdir()
+            except OSError:
+                pass
+        else:
+            _atomic_write(path, cleaned)
+    set_setup_opt_out(_hooks_opt_out_path(resolved), client, True)
     return path
+
+
+# ---------------------------------------------------------------------------
+# Cached startup auto-setup (TASK-037)
+# ---------------------------------------------------------------------------
+
+SETUP_CACHE_NAME = "setup_cache.json"
+SETUP_OPT_OUT_NAME = "setup_opt_out.json"
+_SETUP_CACHE_FORMAT = 1
+
+
+def _auto_setup_enabled() -> bool:
+    """Test isolation: under pytest (or with the explicit opt-out) auto-setup
+    is a no-op, so suites never touch the real ``~/.gemini`` or inject files
+    into fixtures. ``AGENT_SYNC_AUTO_SETUP=1`` overrides both for tests that
+    exercise the real path."""
+    if os.environ.get("AGENT_SYNC_AUTO_SETUP") == "1":
+        return True
+    if os.environ.get("AGENT_SYNC_NO_AUTO_SETUP") == "1":
+        return False
+    return "PYTEST_CURRENT_TEST" not in os.environ
+
+
+def _setup_cache_path(root: Path) -> Path:
+    """``database_path(root).parent / setup_cache.json`` (D2), computed
+    without a git subprocess in the common case so a cache hit stays fast.
+
+    Mirrors ``paths.database_path``: with ``AGENT_SYNC_DB`` the cache sits
+    next to the override; otherwise the database is
+    ``<root>/.agent-sync/runtime/state.db`` unless a ``.git`` *file* (linked
+    worktree / submodule) at or above the root remaps it -- a ``.git``
+    *directory* always maps back to the root itself. Only the ``.git``-file
+    case pays for the real git query via ``database_path``.
+    """
+    override = os.environ.get("AGENT_SYNC_DB")
+    if override:
+        path = Path(override)
+        if not path.is_absolute():
+            raise AgentSyncError("AGENT_SYNC_DB must be an absolute file path")
+        return path.parent / SETUP_CACHE_NAME
+    root = Path(root).resolve()
+    cur = root
+    while True:
+        git = cur / ".git"
+        if git.is_file():
+            return database_path(root).parent / SETUP_CACHE_NAME
+        if git.is_dir():
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return root / ".agent-sync" / "runtime" / SETUP_CACHE_NAME
+
+
+def _hooks_opt_out_path(root: Path) -> Path:
+    """Hook opt-outs are local to this project: beside the setup cache."""
+    return _setup_cache_path(root).with_name(SETUP_OPT_OUT_NAME)
+
+
+def mcp_opt_out_path() -> Path:
+    """The Antigravity MCP entry is user-level, and so is its opt-out."""
+    return Path(os.path.expanduser("~")) / ".agent-sync" / SETUP_OPT_OUT_NAME
+
+
+def _read_opt_out(path: Path) -> set[str]:
+    """What an uninstall switched off. An unreadable file raises, so that
+    startup warns and installs nothing rather than ignoring the choice."""
+    try:
+        data = json.loads(path.read_bytes().decode("utf-8-sig"))
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError) as exc:
+        raise AgentSyncError(f"cannot read {path}; fix or delete it: {exc}") from exc
+    names = data.get("disabled") if isinstance(data, dict) else None
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        raise AgentSyncError(f"{path} needs a 'disabled' list; fix or delete it")
+    return set(names)
+
+
+def set_setup_opt_out(path: Path, name: str, disabled: bool) -> None:
+    """Remember an uninstall, or forget it after an explicit install."""
+    names = _read_opt_out(path)
+    if (name in names) == disabled:
+        return
+    names ^= {name}
+    if names:
+        _atomic_write(path, {"disabled": sorted(names)})
+    else:
+        path.unlink()
+
+
+def _setup_opt_outs(root: Path) -> set[str]:
+    """Opted-out hook clients, plus ``mcp``."""
+    return (_read_opt_out(_hooks_opt_out_path(root)) & set(HOOK_CLIENTS)) | (
+        _read_opt_out(mcp_opt_out_path()) & {"mcp"}
+    )
+
+
+def _setup_tracked_files(root: Path, opted_out: set[str]) -> dict[str, int | None]:
+    """Tracked absolute path -> ``mtime_ns`` (``None`` when absent).
+
+    Opted-out files are not tracked, so changing an opt-out is a cache miss.
+    The Antigravity config is tracked only while ``~/.gemini`` exists. The
+    home and config paths mirror ``delegate._home()`` and
+    ``mcp_server.agy_mcp_config_path()`` without importing those modules, so
+    the cache-hit path stays import-free and fast.
+    """
+    home = Path(os.path.expanduser("~"))
+    paths = []
+    if "claude" not in opted_out:
+        paths.append(settings_path(root))
+    if "agy" not in opted_out:
+        paths.append(agy_hooks_path(root))
+    gemini = home / ".gemini"
+    if "mcp" not in opted_out and gemini.is_dir():
+        paths.append(gemini / "config" / "mcp_config.json")
+    tracked: dict[str, int | None] = {}
+    for path in paths:
+        try:
+            tracked[str(path)] = path.stat().st_mtime_ns
+        except OSError:
+            tracked[str(path)] = None
+    return tracked
+
+
+def _setup_cache_hit(cache_path: Path, tracked: dict[str, int | None]) -> bool:
+    """True only when every tracked file still exists with the recorded
+    mtime, under the same Python path and package version."""
+    if any(mtime is None for mtime in tracked.values()):
+        return False
+    try:
+        data = json.loads(cache_path.read_bytes().decode("utf-8-sig"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    return (
+        isinstance(data, dict)
+        and data.get("format") == _SETUP_CACHE_FORMAT
+        and data.get("version") == __version__
+        and data.get("python") == os.path.abspath(sys.executable)
+        and data.get("files") == tracked
+    )
+
+
+def _setup_warn(result: dict, message: object) -> None:
+    """One concise stderr line; never stdout, never raises."""
+    text = "agent-sync auto-setup: " + " ".join(str(message).split())
+    result["warnings"].append(text)
+    try:
+        print(text, file=sys.stderr)
+    except Exception:
+        pass
+
+
+def ensure_startup_setup(root: Path) -> dict:
+    """Ensure both hook configs and (when ``~/.gemini`` exists) Antigravity's
+    global MCP entry are installed, backed by ``setup_cache.json`` (TASK-037).
+
+    On a cache hit this returns immediately without spawning
+    ``check_importable()`` or rewriting anything. On a miss it checks
+    importability once, idempotently merges the hook configs (no detection
+    scan: the first hook session detects anyway) and installs the MCP entry.
+    The cache is written atomically only after everything applicable
+    succeeded, so a failure is retried on the next startup. Whatever an
+    explicit uninstall removed stays off until an explicit install.
+
+    Never raises and never prints to stdout: failures log one concise
+    ``stderr`` warning when actionable, otherwise they skip silently.
+    Returns ``{"status", "cache", "changed", "warnings"}`` where status is
+    one of ``disabled``, ``cache_hit``, ``setup``, ``skipped``, ``failed``.
+    """
+    result: dict = {"status": "skipped", "cache": None, "changed": [], "warnings": []}
+    if not _auto_setup_enabled():
+        result["status"] = "disabled"
+        return result
+    try:
+        root = Path(root).resolve()
+        if not root.is_dir():
+            return result
+        cache_path = _setup_cache_path(root)
+        result["cache"] = str(cache_path)
+        opted_out = _setup_opt_outs(root)
+        if _setup_cache_hit(cache_path, _setup_tracked_files(root, opted_out)):
+            result["status"] = "cache_hit"
+            return result
+        return _run_startup_setup(root, cache_path, result, opted_out)
+    except Exception as exc:  # never break a CLI command (D20 spirit)
+        result["status"] = "failed"
+        _setup_warn(result, exc)
+        return result
+
+
+def _agy_long_wait_opted_in(mcp_server) -> bool:
+    """True when the installed ``agent-sync`` entry already carries the
+    wait-cap env (the user's ``mcp --install --long-wait`` opt-in).
+
+    TASK-040 M1: startup preserves that opt-in instead of silently reverting
+    it; only an explicit ``mcp --install`` without ``--long-wait`` removes the
+    cap. Reads through the same helpers ``install_agy_config`` uses, so a
+    malformed or unreadable config raises here into the caller's existing
+    warning path rather than being mistaken for "no opt-in".
+    """
+    config = mcp_server._read_agy_config(mcp_server.agy_mcp_config_path())
+    servers = config.get("mcpServers")
+    entry = servers.get("agent-sync") if isinstance(servers, dict) else None
+    env = entry.get("env") if isinstance(entry, dict) else None
+    return isinstance(env, dict) and mcp_server.WAIT_LIMIT_ENV in env
+
+
+def _run_startup_setup(
+    root: Path, cache_path: Path, result: dict, opted_out: set[str]
+) -> dict:
+    if not check_importable():
+        result["status"] = "skipped"
+        _setup_warn(
+            result,
+            f"{sys.executable} cannot import agent_sync without PYTHONPATH; "
+            "hooks were not auto-installed (pip install agent-sync)",
+        )
+        return result
+    command = os.path.abspath(sys.executable)  # resolving would leave a venv
+    ok = True
+    for client in HOOK_CLIENTS:
+        if client in opted_out:
+            continue
+        path = agy_hooks_path(root) if client == "agy" else settings_path(root)
+        try:
+            settings = _read_settings(path)
+            merged = (
+                _merge_agy(settings, command)
+                if client == "agy"
+                else _merge(settings, command)
+            )
+            if merged != settings or not path.exists():
+                _atomic_write(path, merged)
+                result["changed"].append(str(path))
+        except (AgentSyncError, OSError) as exc:
+            ok = False
+            _setup_warn(result, f"{path}: {exc}")
+    if "mcp" not in opted_out and (
+        Path(os.path.expanduser("~")) / ".gemini"
+    ).is_dir():
+        try:
+            from . import mcp_server
+
+            install = mcp_server.install_agy_config
+        except (ImportError, AttributeError):
+            install = None  # TASK-036 not merged: retry on a later startup
+        if install is None:
+            ok = False
+        else:
+            try:
+                path, changed = install(
+                    long_wait=_agy_long_wait_opted_in(mcp_server)
+                )
+                if changed:
+                    result["changed"].append(str(path))
+            except Exception as exc:
+                ok = False
+                _setup_warn(result, f"Antigravity MCP config: {exc}")
+    if not ok:
+        result["status"] = "failed"
+        return result
+    try:
+        _atomic_write(
+            cache_path,
+            {
+                "format": _SETUP_CACHE_FORMAT,
+                "version": __version__,
+                "python": command,
+                "files": _setup_tracked_files(root, opted_out),
+            },
+        )
+    except OSError as exc:
+        result["status"] = "failed"
+        _setup_warn(result, f"{cache_path}: {exc}")
+        return result
+    result["status"] = "setup"
+    return result

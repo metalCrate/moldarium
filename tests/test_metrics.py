@@ -306,3 +306,73 @@ def test_offline_eval_suite_passes():
         "timeout": 1,
         "unknown": 1,
     }
+
+
+def test_route_tier_and_rolling_windows_aggregation(sync):
+    s_t1 = sync.register_session(
+        "flash-t1", provider="qwencloud", model="deepseek-v4.1-flash-1017"
+    )
+    s_t2 = sync.register_session(
+        "qwen4-max", provider="qwencloud", model="qwen4-max"
+    )
+    s_agy = sync.register_session(
+        "antigravity", provider="google", model="gemini-4-neon"
+    )
+
+    with sync._conn:
+        sync._conn.execute(
+            "INSERT INTO events (schema_version, type, timestamp, author_kind, "
+            "author_provider, author_model, author_session_id, summary, "
+            "changed_files, invalidates, \"references\", priority, content_json) "
+            "VALUES (1, 'task_completed', ?, 'agent', ?, ?, ?, 'done', "
+            "'[]', '[]', '[]', 'normal', '{}')",
+            ("2026-12-08T18:00:00Z", "qwencloud", "deepseek-v4.1-flash-1017", s_t1.session_id),
+        )
+        sync._conn.execute(
+            "INSERT INTO events (schema_version, type, timestamp, author_kind, "
+            "author_provider, author_model, author_session_id, summary, "
+            "changed_files, invalidates, \"references\", priority, content_json) "
+            "VALUES (1, 'task_completed', ?, 'agent', ?, ?, ?, 'done 2d ago', "
+            "'[]', '[]', '[]', 'normal', '{}')",
+            ("2026-12-06T12:00:00Z", "qwencloud", "qwen4-max", s_t2.session_id),
+        )
+        sync._conn.execute(
+            "INSERT INTO events (schema_version, type, timestamp, author_kind, "
+            "author_provider, author_model, author_session_id, summary, "
+            "changed_files, invalidates, \"references\", priority, content_json) "
+            "VALUES (1, 'task_completed', ?, 'agent', ?, ?, ?, 'done 10d ago', "
+            "'[]', '[]', '[]', 'normal', '{}')",
+            ("2026-11-25T12:00:00Z", "google", "gemini-4-neon", s_agy.session_id),
+        )
+
+    without_now = metrics.compute_metrics(sync)
+    assert without_now["routing"]["rolling_windows"] is None
+    assert without_now["sessions"]["by_route"] == {
+        "flash-t1": 1,
+        "neon-t3": 1,
+        "qwen-t2": 1,
+    }
+    assert without_now["sessions"]["by_tier"] == {
+        "tier_1": 1,
+        "tier_2": 1,
+        "tier_3": 1,
+    }
+
+    anchored = metrics.compute_metrics(sync, now="2026-12-08T20:00:00Z")
+    windows = anchored["routing"]["rolling_windows"]
+    assert windows["last_5h"] == {
+        "total_completed": 1,
+        "by_route": {"flash-t1": 1},
+        "by_tier": {"tier_1": 1},
+        "by_provider": {"qwencloud": 1},
+    }
+    assert windows["last_7d"] == {
+        "total_completed": 2,
+        "by_route": {"flash-t1": 1, "qwen-t2": 1},
+        "by_tier": {"tier_1": 1, "tier_2": 1},
+        "by_provider": {"qwencloud": 2},
+    }
+    assert not any(
+        "token" in key.lower() or "cost" in key.lower()
+        for key in all_keys(anchored)
+    )

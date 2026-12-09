@@ -24,6 +24,7 @@ import pytest
 
 from agent_sync import completion, delegate, mcp_server
 from agent_sync.core import AgentSync
+from agent_sync.errors import DelegationError
 from test_delegate import (  # noqa: F401  (fixtures; no_real_secrets is autouse)
     DEFAULT_MODEL,
     FAKE_KEY,
@@ -757,15 +758,47 @@ class TestDelegateResult:
         monkeypatch.setattr(
             delegate, "find_claude", lambda p, c: Path("/fake/claude")
         )
+        monkeypatch.setenv("QWENCLOUD_API_KEY", FAKE_KEY)
         bare = tmp_path / "bare"
         bare.mkdir()
-        write_trust(home, bare, profile=None)
+        write_trust(home, bare)
         (bare / "t.md").write_text("x", encoding="utf-8")
         result = document(talk(call("delegate", {
-            "project": str(bare), "task": "t.md", "model": "opus",
+            "project": str(bare), "task": "t.md", "model": "qwen-t2",
         }))[0])
         assert result["delegation"] is None
+        assert result["route"] == "qwen-t2"
+        assert result["model"] == "qwen4-max"
+        assert result["tier"] == 2
         assert "agent-sync init" in result["note"]
+
+    def test_unavailable_route_rejected_over_mcp(self, monkeypatch, home, proj):
+        monkeypatch.setattr(
+            delegate, "find_claude", lambda p, c: Path("/fake/claude")
+        )
+        monkeypatch.setattr(delegate.subprocess, "Popen", pytest.fail)
+        for route_name in ("sol-t2", "neon-t3", "opus-t3"):
+            reply = talk(call("delegate", {
+                "project": str(proj), "task": TASK, "model": route_name,
+            }))[0]
+            assert "unavailable" in failure(reply)
+
+    def test_effort_override_and_enum_validation(self, monkeypatch, home, proj):
+        write_trust(home, proj)
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", False)
+        monkeypatch.setattr(
+            delegate, "find_claude", lambda p, c: Path("/fake/claude")
+        )
+        monkeypatch.setenv("QWENCLOUD_API_KEY", FAKE_KEY)
+        result = document(talk(call("delegate", {
+            "project": str(proj), "task": TASK, "model": "flash-t1", "effort": "medium",
+        }))[0])
+        assert result["effort"] == "medium"
+        assert "--effort" in result["command"]
+        bad = talk(call("delegate", {
+            "project": str(proj), "task": TASK, "model": "flash-t1", "effort": "ultra",
+        }))[0]
+        assert bad["error"]["code"] == mcp_server.INVALID_PARAMS
 
 
 class TestUnattendedMcp:
@@ -806,7 +839,7 @@ class TestUnattendedMcp:
         assert result["launched"] is True
         assert result["unattended"] is True
         assert "--unattended" in captured["args"]
-        assert "Unattended" in result["note"]
+        assert "unattended, auto" in result["note"]
         assert_no_key_plaintext(json.dumps(result, ensure_ascii=False))
 
     @pytest.mark.parametrize("env_name,value", [
@@ -822,7 +855,7 @@ class TestUnattendedMcp:
         assert result["unattended"] is False
         assert "--interactive" in captured["args"]
         assert "--unattended" not in captured["args"]
-        assert "Unattended" not in result["note"]
+        assert "unattended" not in result["note"]
 
     @pytest.mark.parametrize("value", ["true", ""])
     def test_other_env_values_stay_unattended(self, home, proj, monkeypatch, value):
@@ -846,6 +879,25 @@ class TestUnattendedMcp:
         assert result["unattended"] is True
         assert "--unattended" in result["command"]
         assert shlex.split(result["command_line"]) == result["command"]
+
+    @pytest.mark.parametrize("strict", [True, False])
+    def test_strict_argument_reaches_the_window(self, home, proj, monkeypatch, strict):
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", True)
+        self._ready(home, proj, monkeypatch)
+        captured = self._capture_launch(monkeypatch)
+        result = document(talk(call("delegate", {
+            "project": str(proj), "task": TASK, "model": "qwen4-max",
+            "strict": strict,
+        }))[0])
+        assert result["unattended"] is True and result["strict"] is strict
+        assert ("--strict" in captured["args"]) is strict
+        assert ("strict" in result["note"]) is strict
+
+    def test_strict_must_be_a_boolean(self, proj):
+        reply = talk(call("delegate", {
+            "project": str(proj), "task": TASK, "model": "opus", "strict": 1,
+        }))[0]
+        assert "strict must be true or false" in reply["error"]["message"]
 
     def test_unattended_is_not_a_tool_argument(self, proj):
         reply = talk(call("delegate", {
@@ -924,6 +976,7 @@ class TestConfig:
                 "QWENCLOUD_API_KEY", "SECOND_KEY", "CLAUDE_CODE_GIT_BASH_PATH",
                 "AGENT_SYNC_DELEGATED", "AGENT_SYNC_CLOSE_ON_FINISH",
                 "AGENT_SYNC_UNATTENDED", "AGENT_SYNC_INTERACTIVE",
+                "AGENT_SYNC_STRICT",
             ],
             "startup_timeout_sec": 30,
             "tool_timeout_sec": 300,
@@ -964,7 +1017,7 @@ class TestConfig:
         assert table["env_vars"] == [
             "QWENCLOUD_API_KEY", "CLAUDE_CODE_GIT_BASH_PATH", "AGENT_SYNC_DELEGATED",
             "AGENT_SYNC_CLOSE_ON_FINISH", "AGENT_SYNC_UNATTENDED",
-            "AGENT_SYNC_INTERACTIVE",
+            "AGENT_SYNC_INTERACTIVE", "AGENT_SYNC_STRICT",
         ]
         assert_no_key_plaintext(text)
         assert sorted(home.rglob("*")) == before  # nothing was changed
@@ -976,6 +1029,266 @@ class TestConfig:
         )
         assert process.returncode == 2
         assert b"--config" in process.stderr
+
+    def test_agy_client_config_json(self, server_env, home, proj):
+        process = subprocess.run(
+            [sys.executable, "-m", "agent_sync", "mcp", "--config", "--client", "agy"],
+            cwd=str(proj), env=server_env, capture_output=True, timeout=120,
+        )
+        assert process.returncode == 0, process.stderr
+        text = process.stdout.decode("utf-8")
+        doc = json.loads(text)
+        assert doc == {
+            "mcpServers": {
+                "agent-sync": {
+                    "command": os.path.abspath(sys.executable),
+                    "args": ["-P", "-m", "agent_sync", "mcp"],
+                }
+            }
+        }
+        assert_no_key_plaintext(text)
+        long_doc = json.loads(
+            mcp_server.config_snippet(long_wait=True, client="agy")
+        )
+        assert long_doc["mcpServers"]["agent-sync"]["env"] == {
+            "AGENT_SYNC_MCP_MAX_WAIT": "3540"
+        }
+        bad = subprocess.run(
+            [sys.executable, "-m", "agent_sync", "mcp", "--client", "agy"],
+            cwd=str(proj), env=server_env, capture_output=True, timeout=120,
+        )
+        assert bad.returncode == 2
+
+
+class TestAgyConfigInstall:
+    """Atomic merge/install/uninstall of ~/.gemini/config/mcp_config.json
+    (TASK-036). The home fixture puts it under a fake home with spaces."""
+
+    def expected_entry(self, *, long_wait=False):
+        entry = {
+            "command": os.path.abspath(sys.executable),
+            "args": ["-P", "-m", "agent_sync", "mcp"],
+        }
+        if long_wait:
+            entry["env"] = {"AGENT_SYNC_MCP_MAX_WAIT": "3540"}
+        return entry
+
+    def test_path_follows_home(self, home, monkeypatch):
+        assert mcp_server.agy_mcp_config_path() == (
+            home / ".gemini" / "config" / "mcp_config.json"
+        )
+        other = home.parent / "other home"
+        other.mkdir()
+        monkeypatch.setenv("USERPROFILE", str(other))
+        monkeypatch.setenv("HOME", str(other))
+        assert mcp_server.agy_mcp_config_path() == (
+            other / ".gemini" / "config" / "mcp_config.json"
+        )
+
+    def test_install_creates_the_document(self, home):
+        path, changed = mcp_server.install_agy_config()
+        assert path == home / ".gemini" / "config" / "mcp_config.json"
+        assert changed is True
+        raw = path.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf") and b"\r" not in raw
+        assert raw.endswith(b"\n")
+        assert json.loads(raw.decode("utf-8")) == {
+            "mcpServers": {"agent-sync": self.expected_entry()}
+        }
+
+    def test_long_wait_pairs_the_env_value(self, home):
+        path, changed = mcp_server.install_agy_config(long_wait=True)
+        assert changed is True
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+        assert doc["mcpServers"]["agent-sync"] == self.expected_entry(long_wait=True)
+        assert doc["mcpServers"]["agent-sync"]["env"] == {
+            "AGENT_SYNC_MCP_MAX_WAIT": "3540"
+        }
+
+    @pytest.mark.parametrize("raw", [
+        b"", b"   ", b"\r\n\t ", b"\xef\xbb\xbf", b"\xef\xbb\xbf \r\n",
+    ])
+    def test_missing_or_blank_file_is_empty(self, home, raw):
+        path = mcp_server.agy_mcp_config_path()
+        if raw:
+            path.parent.mkdir(parents=True)
+            path.write_bytes(raw)
+        result, changed = mcp_server.install_agy_config()
+        assert result == path and changed is True
+        assert json.loads(path.read_text(encoding="utf-8")) == {
+            "mcpServers": {"agent-sync": self.expected_entry()}
+        }
+
+    def test_bom_and_other_entries_are_preserved(self, home):
+        path = mcp_server.agy_mcp_config_path()
+        path.parent.mkdir(parents=True)
+        existing = {
+            "theme": "dark",
+            "mcpServers": {
+                "other": {"command": "ünicode", "args": ["测试"]},
+                "agent-sync": {"command": "stale-python"},
+            },
+            "extra": {"nested": [1, 2.5, True, None]},
+        }
+        path.write_bytes(
+            b"\xef\xbb\xbf" + json.dumps(existing, ensure_ascii=False).encode("utf-8")
+        )
+        result, changed = mcp_server.install_agy_config()
+        assert result == path and changed is True
+        raw = path.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf")  # written as plain UTF-8 (D12)
+        doc = json.loads(raw.decode("utf-8"))
+        assert doc["mcpServers"]["agent-sync"] == self.expected_entry()
+        assert doc["mcpServers"]["other"] == existing["mcpServers"]["other"]
+        assert doc["theme"] == "dark" and doc["extra"] == existing["extra"]
+        assert set(doc) == set(existing)
+
+    @pytest.mark.parametrize("raw", [
+        b"{not json",
+        b"\xff\xfe",
+        b"[1, 2]",
+        b'"a string"',
+        b"null",
+        b'{"mcpServers": []}',
+        b'{"mcpServers": "x"}',
+        b'{"mcpServers": null}',
+        b'{"mcpServers": {"agent-sync": {}}, "bad": NaN}',
+        # A short id: pytest puts it in PYTEST_CURRENT_TEST, and Windows
+        # limits an environment variable to 32767 characters.
+        pytest.param(b"[" * 100000, id="deep-nesting"),
+    ])
+    def test_invalid_file_raises_and_stays_untouched(self, home, raw):
+        path = mcp_server.agy_mcp_config_path()
+        path.parent.mkdir(parents=True)
+        path.write_bytes(raw)
+        os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+        with pytest.raises(DelegationError):
+            mcp_server.install_agy_config()
+        assert path.read_bytes() == raw
+        assert path.stat().st_mtime_ns == 1_000_000_000
+        with pytest.raises(DelegationError):
+            mcp_server.uninstall_agy_config()
+        assert path.read_bytes() == raw
+
+    @pytest.mark.parametrize("long_wait", [False, True])
+    def test_repeat_install_does_not_rewrite(self, home, long_wait):
+        path, changed = mcp_server.install_agy_config(long_wait=long_wait)
+        assert changed is True
+        before = path.read_bytes()
+        os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+        again, changed = mcp_server.install_agy_config(long_wait=long_wait)
+        assert again == path and changed is False
+        assert path.read_bytes() == before
+        assert path.stat().st_mtime_ns == 1_000_000_000
+
+    def test_switching_long_wait_rewrites(self, home):
+        path, _ = mcp_server.install_agy_config(long_wait=True)
+        result, changed = mcp_server.install_agy_config()
+        assert changed is True
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        assert "env" not in doc["mcpServers"]["agent-sync"]
+        _, changed = mcp_server.install_agy_config(long_wait=True)
+        assert changed is True
+        _, changed = mcp_server.install_agy_config(long_wait=True)
+        assert changed is False
+
+    def test_up_to_date_bom_file_is_not_rewritten(self, home):
+        path, _ = mcp_server.install_agy_config()
+        raw = b"\xef\xbb\xbf" + path.read_bytes()
+        path.write_bytes(raw)
+        os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+        result, changed = mcp_server.install_agy_config()
+        assert changed is False
+        assert path.read_bytes() == raw  # BOM tolerated, left in place
+        assert path.stat().st_mtime_ns == 1_000_000_000
+
+    def test_uninstall_removes_only_our_entry(self, home):
+        path = mcp_server.agy_mcp_config_path()
+        path.parent.mkdir(parents=True)
+        existing = {
+            "theme": "dark",
+            "mcpServers": {
+                "other": {"command": "x"},
+                "agent-sync": self.expected_entry(long_wait=True),
+            },
+        }
+        path.write_text(json.dumps(existing), encoding="utf-8")
+        result, changed = mcp_server.uninstall_agy_config()
+        assert result == path and changed is True
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        assert doc == {"theme": "dark", "mcpServers": {"other": {"command": "x"}}}
+
+    def test_uninstall_keeps_an_empty_container(self, home):
+        path, _ = mcp_server.install_agy_config()
+        result, changed = mcp_server.uninstall_agy_config()
+        assert changed is True
+        assert json.loads(path.read_text(encoding="utf-8")) == {"mcpServers": {}}
+        os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+        _, changed = mcp_server.uninstall_agy_config()
+        assert changed is False
+        assert path.stat().st_mtime_ns == 1_000_000_000
+
+    def test_uninstall_missing_file_is_a_no_op(self, home):
+        path = mcp_server.agy_mcp_config_path()
+        result, changed = mcp_server.uninstall_agy_config()
+        assert result == path and changed is False
+        assert not path.exists() and not path.parent.exists()
+
+    def test_uninstall_without_our_entry_is_a_no_op(self, home):
+        path = mcp_server.agy_mcp_config_path()
+        path.parent.mkdir(parents=True)
+        raw = b'{"mcpServers": {"other": {"command": "x"}}}'
+        path.write_bytes(raw)
+        os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+        result, changed = mcp_server.uninstall_agy_config()
+        assert changed is False
+        assert path.read_bytes() == raw
+        assert path.stat().st_mtime_ns == 1_000_000_000
+
+    def test_uninstall_blank_file_is_a_no_op(self, home):
+        path = mcp_server.agy_mcp_config_path()
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"  \n")
+        result, changed = mcp_server.uninstall_agy_config()
+        assert changed is False
+        assert path.read_bytes() == b"  \n"
+
+    def test_no_key_value_is_written(self, home, monkeypatch):
+        monkeypatch.setenv("QWENCLOUD_API_KEY", FAKE_KEY)
+        for long_wait in (False, True):
+            path, _ = mcp_server.install_agy_config(long_wait=long_wait)
+            assert_no_key_plaintext(path.read_text(encoding="utf-8"))
+        scan_files_for_key(home)
+
+    def test_failed_replace_leaves_the_file_and_no_temp(self, home, monkeypatch):
+        path, _ = mcp_server.install_agy_config()
+        before = path.read_bytes()
+
+        def broken(src, dst):
+            raise OSError("locked")
+
+        monkeypatch.setattr(mcp_server.os, "replace", broken)
+        with pytest.raises(OSError):
+            mcp_server.install_agy_config(long_wait=True)
+        assert path.read_bytes() == before
+        assert sorted(p.name for p in path.parent.iterdir()) == [path.name]
+
+    def test_round_trip(self, home):
+        path, changed = mcp_server.install_agy_config(long_wait=True)
+        assert changed is True
+        _, changed = mcp_server.uninstall_agy_config()
+        assert changed is True
+        _, changed = mcp_server.install_agy_config()
+        assert changed is True
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        assert doc == {"mcpServers": {"agent-sync": self.expected_entry()}}
+
+    def test_install_matches_the_printed_snippet(self, home):
+        for long_wait in (False, True):
+            path, _ = mcp_server.install_agy_config(long_wait=long_wait)
+            assert json.loads(path.read_text(encoding="utf-8")) == json.loads(
+                mcp_server.config_snippet(long_wait=long_wait, client="agy")
+            )
 
 
 class TestSkill:

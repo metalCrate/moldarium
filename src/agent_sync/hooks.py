@@ -125,7 +125,14 @@ def _session_id(data: dict) -> str | None:
 
 def _identity(data: dict) -> tuple[str, str, str | None]:
     """(agent label, provider, model). Most events carry no model; None keeps
-    the one a known session already has (core.ensure_session)."""
+    the one a known session already has (core.ensure_session). When launched on
+    a configured route, AGENT_SYNC_ROUTE tags ``sessions.agent`` with the route
+    ID while preserving ``sessions.model`` (TASK-035)."""
+    route = (os.environ.get("AGENT_SYNC_ROUTE") or "").strip()
+    if data.get("_client") == "agy":
+        raw = data.get("modelName") or data.get("model")
+        model = raw.strip() if isinstance(raw, str) and raw.strip() else None
+        return route or "antigravity", "google", model
     model = data.get("model")
     if not isinstance(model, str) or not model.strip():
         model = os.environ.get("ANTHROPIC_MODEL") or ""
@@ -139,7 +146,7 @@ def _identity(data: dict) -> tuple[str, str, str | None]:
             host = None
         if host:
             provider = host
-    return model or "claude-code", provider, model
+    return route or model or "claude-code", provider, model
 
 
 def _write_env_file(root: Path, sid: str) -> None:
@@ -584,6 +591,96 @@ def _session_end(data: dict) -> dict | None:
 # ---------------------------------------------------------------------------
 
 
+def _agy_inject(text: str | None) -> dict:
+    if not text:
+        return {}
+    return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
+
+
+def _handle_agy(data: dict, event: str) -> dict:
+    """Normalize an Antigravity (``.agents/hooks.json``) protojson hook event
+    into AgentSync's hook lifecycle and return strict protojson output."""
+    workspaces = data.get("workspacePaths")
+    first_ws = (
+        workspaces[0]
+        if isinstance(workspaces, list) and workspaces and isinstance(workspaces[0], str)
+        else None
+    )
+    cwd = data.get("cwd")
+    if not isinstance(cwd, str) or not cwd:
+        cwd = first_ws
+    norm = {
+        "_client": "agy",
+        "hook_event_name": event,
+        "session_id": data.get("conversationId"),
+        "cwd": cwd,
+        "modelName": data.get("modelName"),
+    }
+    try:
+        if event == "SessionStart":
+            root = _find_project(norm)
+            sid = _session_id(norm)
+            if root is None or sid is None:
+                return {}
+            res = _start_flow(norm, root, sid, "SessionStart")
+            text = (res or {}).get("hookSpecificOutput", {}).get("additionalContext")
+            return _agy_inject(text)
+        if event == "PreInvocation":
+            # PreInvocation runs before every model call in a turn; gate turn
+            # updates on invocationNum == 0 so tool-loop steps stay zero-cost.
+            if data.get("invocationNum", 0) != 0:
+                return {}
+            res = _user_prompt_submit(norm)
+            text = (res or {}).get("hookSpecificOutput", {}).get("additionalContext")
+            return _agy_inject(text)
+        if event == "PreToolUse":
+            tc = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
+            targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+            cmd = targs.get("CommandLine") or targs.get("command")
+            if (
+                tc.get("name") == "run_command"
+                and isinstance(cmd, str)
+                and "--as-user" in cmd
+                and _find_project(norm) is not None
+            ):
+                return {
+                    "decision": "force_ask",
+                    "reason": (
+                        "--as-user speaks for the user: confirm with the user "
+                        "before running this command."
+                    ),
+                }
+            return {"decision": "allow"}
+        if event == "PostToolUse":
+            if data.get("error"):
+                return {}
+            tc = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
+            tname = tc.get("name")
+            targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+            if tname in ("write_file", "edit_file"):
+                path = targs.get("Path") or targs.get("file_path")
+                _post_tool_use({
+                    **norm,
+                    "tool_name": "Write",
+                    "tool_input": {"file_path": path},
+                })
+            return {}
+        if event == "Stop":
+            if data.get("continuationActive"):
+                return {}
+            res = _stop({**norm, "stop_hook_active": False})
+            if isinstance(res, dict) and res.get("decision") == "block":
+                return {
+                    "decision": "continue",
+                    "reason": res.get("reason", ""),
+                }
+            return {}
+        return {}
+    except Exception as exc:
+        _log_failure(norm, exc)
+        return {"decision": "allow"} if event == "PreToolUse" else {}
+
+
 def handle(raw: bytes) -> dict | None:
     """Parse one hook event and return its output document, or None."""
     try:
@@ -592,6 +689,8 @@ def handle(raw: bytes) -> dict | None:
         return None  # invalid JSON: nothing (D20)
     if not isinstance(data, dict):
         return None
+    if "hook_event_name" not in data and isinstance(data.get("hookEventName"), str):
+        return _handle_agy(data, data["hookEventName"])
     event = data.get("hook_event_name")
     if not isinstance(event, str):
         return None

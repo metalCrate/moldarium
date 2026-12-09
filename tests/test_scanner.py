@@ -14,11 +14,13 @@ import pytest
 
 from agent_sync.scanner import (
     DEFAULT_EXCLUDE,
+    ChangeSet,
     IncompatibleSnapshots,
     ScanConfig,
     ScanError,
     Snapshot,
     diff,
+    is_excluded,
     scan,
 )
 
@@ -595,3 +597,96 @@ def test_symlinks_not_recorded(tmp_path):
     snap = scan(root)
     assert "target.txt" in snap.files
     assert "link.txt" not in snap.files
+
+
+# ---------------------------------------------------------------------------
+# TASK-037: root-anchored file excludes (auto-installed Antigravity hooks)
+# ---------------------------------------------------------------------------
+
+
+def test_default_exclude_contains_anchored_agy_hooks():
+    assert "/.agents/hooks.json" in DEFAULT_EXCLUDE
+
+
+@pytest.mark.parametrize("use_git", [False, True])
+def test_agy_hooks_excluded_in_both_modes(tmp_path, use_git):
+    root = tmp_path / "root"
+    if use_git:
+        root = init_repo(root)
+    else:
+        root.mkdir()
+    write(root, Path(".agents") / "hooks.json", "{}")
+    write(root, Path(".agents") / "other.json", "{}")
+    # Anchored at the root only: a nested lookalike stays visible.
+    write(root, Path("sub") / ".agents" / "hooks.json", "{}")
+    write(root, "keep.txt", "k")
+
+    snap = scan(root)
+    assert snap.mode == ("git" if use_git else "walk")
+    assert ".agents/hooks.json" not in snap.files
+    assert ".agents/other.json" in snap.files
+    assert "sub/.agents/hooks.json" in snap.files
+    assert "keep.txt" in snap.files
+
+
+@pytest.mark.parametrize("use_git", [False, True])
+def test_auto_installed_hooks_do_not_surface_as_changes(tmp_path, use_git):
+    root = tmp_path / "root"
+    if use_git:
+        root = init_repo(root)
+        write(root, "a.txt", "a")
+        git(root, "add", "-A")
+        git(root, "commit", "-qm", "init")
+    else:
+        root.mkdir()
+        write(root, "a.txt", "a")
+
+    old = scan(root)
+    write(root, Path(".agents") / "hooks.json", '{"agent-sync": {}}')
+    new = scan(root, previous=old)
+    assert diff(old, new) == ChangeSet((), (), ())
+
+
+def test_anchored_file_pattern_is_case_insensitive_and_exact(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    write(root, Path(".AGENTS") / "HOOKS.JSON", "{}")
+    write(root, Path(".agents") / "hooks.json.bak", "{}")
+    snap = scan(root, ScanConfig(exclude=("/.agents/hooks.json",)))
+    # Windows keeps the directory's original casing, so compare lowercased.
+    assert {p.lower() for p in snap.files} == {".agents/hooks.json.bak"}
+
+
+def test_anchored_file_single_segment_matches_root_only(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    write(root, "hooks.json", "{}")
+    write(root, Path("sub") / "hooks.json", "{}")
+    snap = scan(root, ScanConfig(exclude=("/hooks.json",)))
+    assert set(snap.files) == {"sub/hooks.json"}
+
+
+def test_anchored_file_invalid_forms_raise(tmp_path):
+    bad = [
+        "//a.json",     # empty first segment
+        "/a//b.json",   # empty middle segment
+        "/./a.json",    # relative segment
+        "/../a.json",   # relative segment
+        "/a/./b.json",
+        "/a/../b.json",
+        "/.",
+        "/..",
+        "a/b.json",     # not anchored: still rejected (TASK-002 form)
+    ]
+    for pattern in bad:
+        with pytest.raises(ValueError):
+            scan(tmp_path, ScanConfig(exclude=(pattern,)))
+
+
+def test_is_excluded_anchored_agy_hooks(tmp_path):
+    assert is_excluded(tmp_path, ".agents/hooks.json")
+    assert is_excluded(tmp_path, ".agents\\hooks.json")
+    assert is_excluded(tmp_path, ".AGENTS/HOOKS.JSON")
+    assert not is_excluded(tmp_path, "sub/.agents/hooks.json")
+    assert not is_excluded(tmp_path, ".agents/other.json")
+    assert not is_excluded(tmp_path, "")

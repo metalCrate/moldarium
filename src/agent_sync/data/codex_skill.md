@@ -146,11 +146,17 @@ Do not bypass tool permissions.
 Unattended launch is the default (D24); opt out to an interactive session with
 `--interactive` on the CLI, or `AGENT_SYNC_INTERACTIVE=1` /
 `AGENT_SYNC_UNATTENDED=0` in the environment.
-Unattended mode runs print mode with permission prompts denied, not bypassed,
-pre-approving only `agent-sync finish` and the task's declared handoff
-file, and it requires the exact project root to be trusted in the provider
-profile. Use it only when the user explicitly asks; never set the opt-in
-yourself and never launch scheduled agents.
+Unattended mode uses print mode with Claude's `auto` permissions: the agent can
+edit files and run commands, a safety checker decides what is allowed, and
+nothing prompts. With a third-party model the checker probably runs on that
+model too, so keep the task's allowed files narrow and review the diff. It
+requires the exact project root to be trusted in the provider profile.
+
+For reviews and research, use strict mode: `--strict` on the CLI, `strict: true`
+in the MCP tool, or `AGENT_SYNC_STRICT=1` in the environment. Then only
+the user's approved rules, `agent-sync finish` and writing the declared handoff
+are allowed, so the agent cannot edit source or run tests.
+Never use a mode that skips permission checks, and never launch scheduled agents.
 
 Do not delegate recursively; a delegated session cannot delegate again.
 

@@ -12,9 +12,11 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -457,3 +459,745 @@ class TestGuideAndAbbrev:
         # The full flag still works (domain error, not usage error).
         assert cli("knowledge", "accept", "x", "--expected-revision", "0",
                    "--as-user").returncode == 1
+
+
+class TestAntigravityHooksInstaller:
+    """TASK-035 Phase 3: .agents/hooks.json install/uninstall preserving other hooks."""
+
+    def test_install_preserves_other_hooks_and_uninstall_cleans_up(
+        self, project_root, cli
+    ):
+        hooks_file = project_root / ".agents" / "hooks.json"
+        hooks_file.parent.mkdir(parents=True, exist_ok=True)
+        custom = {
+            "lint-checker": {
+                "PostToolUse": [
+                    {
+                        "matcher": "run_command",
+                        "hooks": [{"type": "command", "command": "echo ok"}],
+                    }
+                ]
+            }
+        }
+        hooks_file.write_text(json.dumps(custom), encoding="utf-8")
+
+        proc = cli("hooks", "install", "--client", "agy")
+        assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+        merged = json.loads(hooks_file.read_text(encoding="utf-8"))
+        assert merged["lint-checker"] == custom["lint-checker"]
+        spec = merged["agent-sync"]
+        assert set(spec) == {
+            "SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"
+        }
+        assert spec["PostToolUse"][0]["matcher"] == "write_file|edit_file"
+
+        # Uninstall preserves lint-checker
+        proc = cli("hooks", "uninstall", "--client", "agy")
+        assert proc.returncode == 0
+        after = json.loads(hooks_file.read_text(encoding="utf-8"))
+        assert after == custom
+
+        # When agent-sync is the only hook, uninstall removes the empty hooks.json
+        hooks_file.unlink()
+        assert cli("hooks", "install", "--client", "agy").returncode == 0
+        assert hooks_file.is_file()
+        assert cli("hooks", "uninstall", "--client", "agy").returncode == 0
+        assert not hooks_file.exists()
+
+
+# ---------------------------------------------------------------------------
+# TASK-037: cached startup auto-setup
+# ---------------------------------------------------------------------------
+
+
+def cache_of(root):
+    return database_path(root).parent / "setup_cache.json"
+
+
+@pytest.fixture
+def fake_home(tmp_path, monkeypatch):
+    """A fake home with spaces; auto-setup is explicitly enabled so the
+    pytest guard is overridden, and no test touches the real ~/.gemini."""
+    home = tmp_path / "home dir"
+    home.mkdir()
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
+    monkeypatch.delenv("AGENT_SYNC_NO_AUTO_SETUP", raising=False)
+    monkeypatch.setenv("AGENT_SYNC_AUTO_SETUP", "1")
+    return home
+
+
+@pytest.fixture
+def setup_proj(proj, fake_home, monkeypatch):
+    monkeypatch.setattr(installer, "check_importable", lambda: True)
+    return proj
+
+
+class TestStartupSetup:
+    def test_disabled_under_pytest_without_override(self, proj, monkeypatch):
+        monkeypatch.delenv("AGENT_SYNC_AUTO_SETUP", raising=False)
+        monkeypatch.delenv("AGENT_SYNC_NO_AUTO_SETUP", raising=False)
+        # PYTEST_CURRENT_TEST is set by pytest itself while this runs.
+        assert "PYTEST_CURRENT_TEST" in os.environ
+        result = installer.ensure_startup_setup(proj)
+        assert result["status"] == "disabled"
+        assert not (proj / ".claude" / "settings.local.json").exists()
+        assert not (proj / ".agents" / "hooks.json").exists()
+        assert not cache_of(proj).exists()
+
+    def test_no_auto_setup_env_disables(self, proj, monkeypatch):
+        monkeypatch.delenv("AGENT_SYNC_AUTO_SETUP", raising=False)
+        monkeypatch.setenv("AGENT_SYNC_NO_AUTO_SETUP", "1")
+        assert installer.ensure_startup_setup(proj)["status"] == "disabled"
+        assert not cache_of(proj).exists()
+
+    def test_auto_setup_env_overrides_opt_out(self, setup_proj, monkeypatch):
+        monkeypatch.setenv("AGENT_SYNC_NO_AUTO_SETUP", "1")
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "setup"
+
+    def test_fresh_setup_installs_both_hook_configs(self, setup_proj):
+        root = setup_proj.resolve()
+        result = installer.ensure_startup_setup(setup_proj)
+        assert result["status"] == "setup"
+        assert result["warnings"] == []
+        settings = settings_of(root)
+        for event in installer.EVENTS:
+            assert len(our_entries(settings, event)) == 1
+        agy = json.loads(
+            (root / ".agents" / "hooks.json").read_text(encoding="utf-8")
+        )
+        assert set(agy["agent-sync"]) == {
+            "SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"
+        }
+        assert sorted(result["changed"]) == sorted([
+            str(installer.settings_path(root)), str(installer.agy_hooks_path(root))
+        ])
+        # No detection scan ran during routine startup.
+        assert rows(root, "SELECT COUNT(*) FROM baselines")[0][0] == 0
+        cache = cache_of(root)
+        assert cache.is_file()
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        assert data["version"] == installer.__version__
+        assert data["python"] == os.path.abspath(sys.executable)
+        assert set(data["files"]) == {
+            str(installer.settings_path(root)), str(installer.agy_hooks_path(root))
+        }
+        assert all(isinstance(v, int) for v in data["files"].values())
+
+    def test_cache_hit_is_fast_and_inert(self, setup_proj, monkeypatch):
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "setup"
+        paths = [
+            installer.settings_path(setup_proj),
+            installer.agy_hooks_path(setup_proj),
+            cache_of(setup_proj),
+        ]
+        before = {p: p.stat().st_mtime_ns for p in paths}
+
+        def forbidden():
+            raise AssertionError("check_importable must not run on a cache hit")
+
+        monkeypatch.setattr(installer, "check_importable", forbidden)
+        installer.ensure_startup_setup(setup_proj)  # warm filesystem caches
+        start = time.perf_counter()
+        result = installer.ensure_startup_setup(setup_proj)
+        elapsed = time.perf_counter() - start
+        assert result["status"] == "cache_hit"
+        assert result["changed"] == []
+        assert elapsed < 0.005, f"cache hit took {elapsed * 1000:.2f} ms"
+        for path, mtime in before.items():
+            assert path.stat().st_mtime_ns == mtime
+
+    def test_deleted_hook_file_is_reinstalled(self, setup_proj):
+        installer.ensure_startup_setup(setup_proj)
+        (setup_proj / ".agents" / "hooks.json").unlink()
+        result = installer.ensure_startup_setup(setup_proj)
+        assert result["status"] == "setup"
+        assert (setup_proj / ".agents" / "hooks.json").is_file()
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "cache_hit"
+
+    def test_mtime_change_rechecks_without_rewriting(self, setup_proj):
+        installer.ensure_startup_setup(setup_proj)
+        path = installer.settings_path(setup_proj)
+        raw = path.read_bytes()
+        os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+        result = installer.ensure_startup_setup(setup_proj)
+        assert result["status"] == "setup"
+        assert path.read_bytes() == raw  # idempotent merge writes nothing
+        assert str(path) not in result["changed"]
+        data = json.loads(cache_of(setup_proj).read_text(encoding="utf-8"))
+        assert data["files"][str(path)] == 1_000_000_000
+
+    def test_changed_python_replaces_entries(self, setup_proj, monkeypatch, tmp_path):
+        installer.ensure_startup_setup(setup_proj)
+        fake = str(tmp_path / "other python.exe")
+        monkeypatch.setattr(sys, "executable", fake)
+        result = installer.ensure_startup_setup(setup_proj)
+        assert result["status"] == "setup"
+        command = os.path.abspath(fake)
+        settings = settings_of(setup_proj)
+        for event in installer.EVENTS:
+            assert our_entries(settings, event)[0][1]["command"] == command
+        agy = json.loads(
+            (setup_proj / ".agents" / "hooks.json").read_text(encoding="utf-8")
+        )
+        assert command in agy["agent-sync"]["SessionStart"][0]["command"]
+        data = json.loads(cache_of(setup_proj).read_text(encoding="utf-8"))
+        assert data["python"] == command
+
+    def test_version_change_invalidates_cache(self, setup_proj):
+        installer.ensure_startup_setup(setup_proj)
+        cache = cache_of(setup_proj)
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        data["version"] = "0.0.0-other"
+        cache.write_text(json.dumps(data), encoding="utf-8")
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "setup"
+
+    def test_gemini_config_installed_and_tracked(self, setup_proj, fake_home):
+        (fake_home / ".gemini").mkdir()
+        result = installer.ensure_startup_setup(setup_proj)
+        assert result["status"] == "setup"
+        path = fake_home / ".gemini" / "config" / "mcp_config.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        entry = doc["mcpServers"]["agent-sync"]
+        assert entry["command"] == os.path.abspath(sys.executable)
+        assert entry["args"] == ["-P", "-m", "agent_sync", "mcp"]
+        assert "env" not in entry
+        assert str(path) in result["changed"]
+        data = json.loads(cache_of(setup_proj).read_text(encoding="utf-8"))
+        assert str(path) in data["files"]
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "cache_hit"
+        # Removing ~/.gemini drops the config from the tracked set.
+        shutil.rmtree(fake_home / ".gemini")
+        result = installer.ensure_startup_setup(setup_proj)
+        assert result["status"] == "setup"
+        data = json.loads(cache_of(setup_proj).read_text(encoding="utf-8"))
+        assert str(path) not in data["files"]
+
+    def test_no_gemini_dir_means_no_gemini_write(self, setup_proj, fake_home):
+        result = installer.ensure_startup_setup(setup_proj)
+        assert result["status"] == "setup"
+        assert not (fake_home / ".gemini").exists()
+        data = json.loads(cache_of(setup_proj).read_text(encoding="utf-8"))
+        assert len(data["files"]) == 2
+
+    def test_unimportable_mcp_helper_degrades_gracefully(
+        self, setup_proj, fake_home, monkeypatch
+    ):
+        # Simulate TASK-036 not merged: the module cannot be imported. Both
+        # the sys.modules entry and the parent attribute must go, or an
+        # earlier test's import would satisfy `from . import mcp_server`.
+        import agent_sync
+
+        (fake_home / ".gemini").mkdir()
+        monkeypatch.delattr(agent_sync, "mcp_server", raising=False)
+        monkeypatch.setitem(sys.modules, "agent_sync.mcp_server", None)
+        result = installer.ensure_startup_setup(setup_proj)
+        assert result["status"] == "failed"  # retried on a later startup
+        assert result["warnings"] == []  # not actionable: no warning
+        assert installer.settings_path(setup_proj).is_file()
+        assert installer.agy_hooks_path(setup_proj).is_file()
+        assert not cache_of(setup_proj).exists()
+        assert not (fake_home / ".gemini" / "config" / "mcp_config.json").exists()
+
+    def test_missing_install_attribute_degrades_gracefully(
+        self, setup_proj, fake_home, monkeypatch
+    ):
+        from agent_sync import mcp_server
+
+        (fake_home / ".gemini").mkdir()
+        monkeypatch.delattr(mcp_server, "install_agy_config")
+        result = installer.ensure_startup_setup(setup_proj)
+        assert result["status"] == "failed"
+        assert result["warnings"] == []
+        assert installer.settings_path(setup_proj).is_file()
+        assert not cache_of(setup_proj).exists()
+
+    def test_malformed_settings_warns_and_other_file_still_installs(
+        self, setup_proj, capsys
+    ):
+        path = installer.settings_path(setup_proj)
+        path.parent.mkdir(parents=True)
+        bad = b"{this is not valid JSON"
+        path.write_bytes(bad)
+        result = installer.ensure_startup_setup(setup_proj)
+        assert result["status"] == "failed"
+        assert path.read_bytes() == bad
+        assert installer.agy_hooks_path(setup_proj).is_file()
+        assert not cache_of(setup_proj).exists()  # retried next startup
+        captured = capsys.readouterr()
+        assert "settings.local.json" in captured.err
+        assert "JSON" in captured.err
+        assert captured.out == ""  # stdout purity
+        path.write_text("{}", encoding="utf-8")
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "setup"
+
+    def test_malformed_gemini_config_warns_and_is_untouched(
+        self, setup_proj, fake_home, capsys
+    ):
+        config = fake_home / ".gemini" / "config"
+        config.mkdir(parents=True)
+        path = config / "mcp_config.json"
+        bad = b"{this is not valid JSON"
+        path.write_bytes(bad)
+        result = installer.ensure_startup_setup(setup_proj)
+        assert result["status"] == "failed"
+        assert path.read_bytes() == bad
+        assert installer.settings_path(setup_proj).is_file()
+        assert not cache_of(setup_proj).exists()
+        assert "mcp_config.json" in capsys.readouterr().err
+
+    def test_unwritable_cache_warns_but_hooks_stay_installed(
+        self, setup_proj, capsys
+    ):
+        cache = cache_of(setup_proj)
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.mkdir()  # a directory where the cache file must go: replace fails
+        result = installer.ensure_startup_setup(setup_proj)
+        assert result["status"] == "failed"
+        assert installer.settings_path(setup_proj).is_file()
+        assert installer.agy_hooks_path(setup_proj).is_file()
+        assert "setup_cache.json" in capsys.readouterr().err
+        assert not list(cache.parent.glob(".settings-*.tmp"))
+
+    def test_not_importable_skips_with_actionable_warning(
+        self, proj, fake_home, monkeypatch, capsys
+    ):
+        monkeypatch.setattr(installer, "check_importable", lambda: False)
+        result = installer.ensure_startup_setup(proj)
+        assert result["status"] == "skipped"
+        assert not (proj / ".claude" / "settings.local.json").exists()
+        assert not (proj / ".agents" / "hooks.json").exists()
+        assert not cache_of(proj).exists()
+        assert "pip install" in capsys.readouterr().err
+
+    def test_missing_root_is_silent(self, tmp_path, fake_home):
+        result = installer.ensure_startup_setup(tmp_path / "does not exist")
+        assert result["status"] == "skipped"
+        assert result["warnings"] == []
+
+    def test_agent_sync_db_override_places_cache_beside_db(
+        self, proj, fake_home, monkeypatch, tmp_path
+    ):
+        db = tmp_path / "elsewhere" / "state.db"
+        monkeypatch.setenv("AGENT_SYNC_DB", str(db))
+        monkeypatch.setattr(installer, "check_importable", lambda: True)
+        result = installer.ensure_startup_setup(proj)
+        assert result["status"] == "setup"
+        assert result["cache"] == str(db.parent / "setup_cache.json")
+        assert (db.parent / "setup_cache.json").is_file()
+
+    @pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+    def test_worktree_cache_matches_database_path(
+        self, tmp_path, fake_home, monkeypatch
+    ):
+        main = tmp_path / "main repo"
+        main.mkdir()
+        for args in (
+            ["init", "-q"],
+            ["config", "user.email", "tester@example.com"],
+            ["config", "user.name", "Tester"],
+        ):
+            subprocess.run(["git", *args], cwd=main, check=True, capture_output=True)
+        (main / "a.txt").write_text("a", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=main, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "-qm", "init"], cwd=main, check=True, capture_output=True
+        )
+        wt = tmp_path / "work tree"
+        subprocess.run(
+            ["git", "worktree", "add", "-q", str(wt), "-b", "wt"],
+            cwd=main, check=True, capture_output=True,
+        )
+        with AgentSync.init(wt):
+            pass
+        monkeypatch.setattr(installer, "check_importable", lambda: True)
+        result = installer.ensure_startup_setup(wt)
+        assert result["status"] == "setup"
+        # D2: the worktree shares the main repo's database, and the cache
+        # sits beside it, exactly where database_path() says.
+        assert database_path(wt).parent == main / ".agent-sync" / "runtime"
+        assert result["cache"] == str(database_path(wt).parent / "setup_cache.json")
+        assert Path(result["cache"]).is_file()
+        assert (wt / ".agents" / "hooks.json").is_file()
+
+    def test_long_wait_survives_startup_miss(self, setup_proj, fake_home):
+        from agent_sync import mcp_server
+
+        (fake_home / ".gemini").mkdir()
+        mcp_server.install_agy_config(long_wait=True)
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "setup"
+        # Any tracked-file edit forces the next startup to miss (M1's trigger).
+        path = installer.settings_path(setup_proj)
+        os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+        result = installer.ensure_startup_setup(setup_proj)
+        assert result["status"] == "setup"
+        config = fake_home / ".gemini" / "config" / "mcp_config.json"
+        entry = json.loads(config.read_text(encoding="utf-8"))["mcpServers"]["agent-sync"]
+        assert entry["env"] == {
+            mcp_server.WAIT_LIMIT_ENV: str(mcp_server.LONG_MAX_WAIT)
+        }
+        # The preserved opt-in is cached: the next startup is a hit.
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "cache_hit"
+
+    def test_startup_without_opt_in_stays_capless(self, setup_proj, fake_home):
+        from agent_sync import mcp_server
+
+        (fake_home / ".gemini").mkdir()
+        mcp_server.install_agy_config()  # no env
+        installer.ensure_startup_setup(setup_proj)
+        os.utime(installer.settings_path(setup_proj), ns=(1_000_000_000, 1_000_000_000))
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "setup"
+        config = fake_home / ".gemini" / "config" / "mcp_config.json"
+        entry = json.loads(config.read_text(encoding="utf-8"))["mcpServers"]["agent-sync"]
+        assert "env" not in entry
+
+    def test_wait_cap_detection_shapes(self, setup_proj, fake_home):
+        from agent_sync import mcp_server
+
+        config = fake_home / ".gemini" / "config" / "mcp_config.json"
+        config.parent.mkdir(parents=True)
+        env = mcp_server.WAIT_LIMIT_ENV
+        cases = [
+            ({}, False),
+            ({"mcpServers": {}}, False),
+            ({"mcpServers": {"agent-sync": {"command": "x"}}}, False),
+            ({"mcpServers": {"agent-sync": {"env": {}}}}, False),
+            ({"mcpServers": {"agent-sync": {"env": {"OTHER": "1"}}}}, False),
+            ({"mcpServers": {"agent-sync": {"env": {env: "3540"}}}}, True),
+            ({"mcpServers": {"agent-sync": {"env": {env: "1800"}}}}, True),
+            ({"mcpServers": {"agent-sync": "not-a-dict"}}, False),
+            ({"mcpServers": {"agent-sync": {"env": "not-a-dict"}}}, False),
+        ]
+        for doc, expected in cases:
+            config.write_text(json.dumps(doc), encoding="utf-8")
+            assert installer._agy_long_wait_opted_in(mcp_server) is expected
+
+    @pytest.mark.parametrize("client", installer.HOOK_CLIENTS)
+    def test_hooks_uninstall_sticks_until_install(self, setup_proj, client):
+        paths = {
+            "claude": installer.settings_path(setup_proj.resolve()),
+            "agy": installer.agy_hooks_path(setup_proj.resolve()),
+        }
+
+        def installed(name):
+            path = paths[name]
+            return path.exists() and "agent_sync" in path.read_text(encoding="utf-8")
+
+        other = next(c for c in installer.HOOK_CLIENTS if c != client)
+        installer.ensure_startup_setup(setup_proj)
+        assert installed(client) and installed(other)
+        installer.uninstall(setup_proj, client=client)
+        installer.uninstall(setup_proj, client=client)  # repeating is fine
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "setup"
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "cache_hit"
+        assert not installed(client) and installed(other)
+        # The other client's hooks are still repaired.
+        paths[other].unlink()
+        installer.ensure_startup_setup(setup_proj)
+        assert not installed(client) and installed(other)
+        # An explicit install clears the choice, so startup repairs again.
+        installer.install(setup_proj, client=client)
+        assert not installer._hooks_opt_out_path(setup_proj).exists()
+        paths[client].unlink()
+        installer.ensure_startup_setup(setup_proj)
+        assert installed(client)
+
+    def test_hooks_uninstall_before_any_setup_sticks(self, setup_proj):
+        for client in installer.HOOK_CLIENTS:
+            installer.uninstall(setup_proj, client=client)
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "setup"
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "cache_hit"
+        assert not (setup_proj / ".claude").exists()
+        assert not (setup_proj / ".agents").exists()
+
+    def test_unreadable_opt_out_warns_and_installs_nothing(self, setup_proj, capsys):
+        path = installer._hooks_opt_out_path(setup_proj)
+        path.write_text("{broken", encoding="utf-8")
+        assert installer.ensure_startup_setup(setup_proj)["status"] == "failed"
+        out, err = capsys.readouterr()
+        assert out == "" and path.name in err
+        assert not (setup_proj / ".claude").exists()
+
+
+class TestStartupCliWiring:
+    """Real CLI subprocesses on the importable venv python (TASK-037)."""
+
+    @pytest.fixture
+    def cli_home(self, tmp_path):
+        home = tmp_path / "cli home"
+        home.mkdir()
+        return home
+
+    @pytest.fixture
+    def auto_env(self, cli_home):
+        return {
+            "AGENT_SYNC_AUTO_SETUP": "1",
+            "USERPROFILE": str(cli_home),
+            "HOME": str(cli_home),
+        }
+
+    def test_status_json_stays_pure_and_installs(self, proj, venv_cli, auto_env):
+        proc = venv_cli(["status", "--json"], proj, env=auto_env)
+        assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+        data = json.loads(proc.stdout.decode("utf-8"))
+        assert "revision" in data
+        assert proc.stderr == b""
+        assert (proj / ".claude" / "settings.local.json").is_file()
+        assert (proj / ".agents" / "hooks.json").is_file()
+        assert cache_of(proj).is_file()
+        again = venv_cli(["status", "--json"], proj, env=auto_env)
+        assert again.returncode == 0
+        json.loads(again.stdout.decode("utf-8"))
+        assert again.stderr == b""
+
+    def test_init_wires_auto_setup(self, tmp_path, venv_cli, auto_env):
+        target = tmp_path / "fresh project"
+        proc = venv_cli(["init", "--root", str(target)], tmp_path, env=auto_env)
+        assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+        assert (target / ".claude" / "settings.local.json").is_file()
+        assert (target / ".agents" / "hooks.json").is_file()
+        assert (target / ".agent-sync" / "runtime" / "setup_cache.json").is_file()
+
+    def test_no_auto_setup_env_leaves_project_untouched(
+        self, proj, venv_cli, cli_home
+    ):
+        env = {
+            "AGENT_SYNC_NO_AUTO_SETUP": "1",
+            "USERPROFILE": str(cli_home),
+            "HOME": str(cli_home),
+        }
+        proc = venv_cli(["status", "--json"], proj, env=env)
+        assert proc.returncode == 0
+        json.loads(proc.stdout.decode("utf-8"))
+        assert not (proj / ".claude").exists()
+        assert not (proj / ".agents").exists()
+        assert not cache_of(proj).exists()
+
+    def test_hub_wires_auto_setup_only_with_a_root(
+        self, proj, venv_cli, tmp_path, auto_env
+    ):
+        proc = venv_cli(["hub", "--json"], proj, env=auto_env)
+        assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+        json.loads(proc.stdout.decode("utf-8"))
+        assert (proj / ".agents" / "hooks.json").is_file()
+        bare = tmp_path / "bare"
+        (bare / ".git").mkdir(parents=True)
+        # No root around cwd: auto-setup is skipped. The default hub still
+        # fails with its own exit 3 (existing behavior), and --project shows
+        # the bare directory as a per-project error without installing anything.
+        proc = venv_cli(["hub", "--json"], bare, env=auto_env)
+        assert proc.returncode == 3
+        assert not (bare / ".claude").exists()
+        assert not (bare / ".agent-sync").exists()
+        proc = venv_cli(["hub", "--json", "--project", str(bare)], bare, env=auto_env)
+        assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+        json.loads(proc.stdout.decode("utf-8"))
+        assert not (bare / ".claude").exists()
+        assert not (bare / ".agent-sync").exists()
+
+    def test_delegate_and_start_wiring(self, proj, monkeypatch):
+        from agent_sync import delegate, main_session
+
+        calls = []
+
+        def recorder(root):
+            calls.append(Path(root))
+            return {"status": "disabled"}
+
+        monkeypatch.setattr(installer, "ensure_startup_setup", recorder)
+        monkeypatch.setattr(delegate, "run", lambda args: 0)
+        monkeypatch.setattr(main_session, "start", lambda *a, **k: 0)
+        monkeypatch.chdir(proj)
+        assert cli_module.main(["delegate", "--task", "Docs/Tasks/X.md"]) == 0
+        assert calls == [proj.resolve()]
+        calls.clear()
+        assert cli_module.main(["delegate", "--list"]) == 0
+        assert calls == []  # --list never triggers setup
+        assert cli_module.main(["start"]) == 0
+        assert calls == [proj.resolve()]
+
+    def test_status_wiring_in_process(self, proj, monkeypatch, capsys):
+        calls = []
+
+        def recorder(root):
+            calls.append(Path(root))
+            return {"status": "disabled"}
+
+        monkeypatch.setattr(installer, "ensure_startup_setup", recorder)
+        monkeypatch.chdir(proj)
+        assert cli_module.main(["status", "--json"]) == 0
+        assert calls == [proj.resolve()]
+        json.loads(capsys.readouterr().out)
+
+    def test_delegate_and_start_skip_setup_in_plain_folder(self, tmp_path, monkeypatch):
+        from agent_sync import delegate, main_session
+
+        calls = []
+        monkeypatch.setattr(
+            installer, "ensure_startup_setup",
+            lambda root: calls.append(Path(root)) or {"status": "disabled"},
+        )
+        monkeypatch.setattr(delegate, "run", lambda args: 0)
+        monkeypatch.setattr(main_session, "start", lambda *a, **k: 0)
+        bare = tmp_path / "bare"
+        (bare / ".git").mkdir(parents=True)  # bound the find_root walk
+        monkeypatch.chdir(bare)
+        assert cli_module.main(["delegate", "--task", "X.md"]) == 0
+        assert cli_module.main(["start"]) == 0
+        assert calls == []  # no project -> no setup call at all
+
+    def test_delegate_project_flag_targets_that_project(self, proj, tmp_path, monkeypatch):
+        from agent_sync import delegate
+
+        calls = []
+        monkeypatch.setattr(
+            installer, "ensure_startup_setup",
+            lambda root: calls.append(Path(root)) or {"status": "disabled"},
+        )
+        monkeypatch.setattr(delegate, "run", lambda args: 0)
+        bare = tmp_path / "bare"
+        (bare / ".git").mkdir(parents=True)  # bound the find_root walk
+        monkeypatch.chdir(bare)
+        assert cli_module.main(
+            ["delegate", "--task", "X.md", "--project", str(proj)]
+        ) == 0
+        assert calls == [proj.resolve()]
+
+    def test_start_and_delegate_leave_no_files_in_plain_folder(
+        self, tmp_path, venv_cli, auto_env
+    ):
+        bare = tmp_path / "bare"
+        (bare / ".git").mkdir(parents=True)  # bound the find_root walk
+        for argv in (
+            ["start", "--model", "no-such-model-xyz"],
+            ["delegate", "--task", "missing-task-file.md"],
+        ):
+            proc = venv_cli(argv, bare, env=auto_env)
+            assert proc.returncode != 0
+            assert not (bare / ".claude" / "settings.local.json").exists()
+            assert not (bare / ".agents" / "hooks.json").exists()
+            assert not (bare / ".agent-sync" / "runtime" / "setup_cache.json").exists()
+
+
+class TestMcpInstallCli:
+    """agent-sync mcp --install/--uninstall (TASK-037, D28 helpers)."""
+
+    @pytest.fixture
+    def mcp_home(self, tmp_path):
+        home = tmp_path / "mcp home"
+        home.mkdir()
+        return home
+
+    @pytest.fixture
+    def mcp_cli(self, venv_cli, tmp_path, mcp_home):
+        cwd = tmp_path / "not a project"
+        cwd.mkdir()
+
+        def call(*args):
+            return venv_cli(
+                ["mcp", *args], cwd,
+                env={"USERPROFILE": str(mcp_home), "HOME": str(mcp_home)},
+            )
+
+        return call
+
+    def config_path(self, home):
+        return home / ".gemini" / "config" / "mcp_config.json"
+
+    def test_install_creates_global_config(self, mcp_cli, mcp_home):
+        proc = mcp_cli("--install")
+        assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+        assert b"installed" in proc.stdout
+        path = self.config_path(mcp_home)
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        entry = doc["mcpServers"]["agent-sync"]
+        assert entry["args"] == ["-P", "-m", "agent_sync", "mcp"]
+        assert "env" not in entry
+        mtime = path.stat().st_mtime_ns
+        again = mcp_cli("--install")
+        assert again.returncode == 0
+        assert b"unchanged" in again.stdout
+        assert path.stat().st_mtime_ns == mtime
+
+    def test_install_long_wait_pairs_the_env_value(self, mcp_cli, mcp_home):
+        proc = mcp_cli("--install", "--long-wait")
+        assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+        doc = json.loads(self.config_path(mcp_home).read_text(encoding="utf-8"))
+        assert doc["mcpServers"]["agent-sync"]["env"] == {
+            "AGENT_SYNC_MCP_MAX_WAIT": "3540"
+        }
+
+    def test_explicit_install_without_long_wait_removes_the_cap(self, mcp_cli, mcp_home):
+        assert mcp_cli("--install", "--long-wait").returncode == 0
+        path = self.config_path(mcp_home)
+        assert "env" in json.loads(path.read_text(encoding="utf-8"))["mcpServers"]["agent-sync"]
+        assert mcp_cli("--install").returncode == 0
+        assert "env" not in json.loads(path.read_text(encoding="utf-8"))["mcpServers"]["agent-sync"]
+
+    def test_uninstall_removes_only_our_entry(self, mcp_cli, mcp_home):
+        path = self.config_path(mcp_home)
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"mcpServers": {
+            "other": {"command": "x"}, "agent-sync": {"command": "old"},
+        }}), encoding="utf-8")
+        proc = mcp_cli("--uninstall")
+        assert proc.returncode == 0
+        assert b"removed" in proc.stdout
+        assert json.loads(path.read_text(encoding="utf-8")) == {
+            "mcpServers": {"other": {"command": "x"}}
+        }
+        again = mcp_cli("--uninstall")
+        assert again.returncode == 0
+        assert b"unchanged" in again.stdout
+
+    def test_explicit_agy_client_accepted(self, mcp_cli, mcp_home):
+        assert mcp_cli("--install", "--client", "agy").returncode == 0
+        assert self.config_path(mcp_home).is_file()
+
+    def test_uninstall_sticks_until_install(self, proj, venv_cli, mcp_cli, mcp_home):
+        path = self.config_path(mcp_home)
+
+        def startup():
+            proc = venv_cli(["status", "--json"], proj, env={
+                "AGENT_SYNC_AUTO_SETUP": "1",
+                "USERPROFILE": str(mcp_home), "HOME": str(mcp_home),
+            })
+            assert proc.returncode == 0 and proc.stderr == b""
+            return "agent-sync" in json.loads(
+                path.read_text(encoding="utf-8")
+            )["mcpServers"]
+
+        (mcp_home / ".gemini").mkdir()
+        assert startup()
+        assert mcp_cli("--uninstall").returncode == 0  # outside any project
+        assert not startup()
+        assert not startup()
+        assert (proj / ".agents" / "hooks.json").is_file()  # hooks are separate
+        assert mcp_cli("--install").returncode == 0
+        assert not (mcp_home / ".agent-sync" / "setup_opt_out.json").exists()
+        path.write_text('{"mcpServers": {}}', encoding="utf-8")
+        assert startup()
+
+    def test_usage_errors(self, mcp_cli):
+        assert mcp_cli("--install", "--uninstall").returncode == 2
+        assert mcp_cli("--install", "--client", "codex").returncode == 2
+        assert mcp_cli("--uninstall", "--client", "codex").returncode == 2
+        assert mcp_cli("--install", "--config").returncode == 2
+        assert mcp_cli("--uninstall", "--long-wait").returncode == 2
+        proc = mcp_cli("--long-wait")
+        assert proc.returncode == 2
+        assert b"--config" in proc.stderr
+        assert mcp_cli("--client", "agy").returncode == 2
+
+    def test_invalid_config_fails_cleanly(self, mcp_cli, mcp_home):
+        path = self.config_path(mcp_home)
+        path.parent.mkdir(parents=True)
+        bad = b"{this is not valid JSON"
+        path.write_bytes(bad)
+        proc = mcp_cli("--install")
+        assert proc.returncode == 1
+        text = proc.stderr.decode("utf-8", "replace")
+        assert "JSON" in text
+        assert "Traceback" not in text
+        assert path.read_bytes() == bad
