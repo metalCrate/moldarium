@@ -42,6 +42,11 @@ _HANDOFF_DECL_RE = re.compile(r"^Expected handoff:[ \t]*(\S.*?)[ \t]*$")
 # verification status, so the reference -- not the verification object -- is
 # what the hub and metrics read as the outcome.
 BLOCKED_REFERENCE = "outcome:blocked"
+# TASK-052: optional self-reported milestones. A progress event is a
+# ``message_sent`` (never ``task_completed``), so ``wait`` and the report
+# lookups ignore it: a milestone never ends the task or wakes a waiter.
+PROGRESS_PHASES = ("exploring", "implementing", "testing", "reporting", "blocked")
+PROGRESS_LIMIT = 500
 
 
 def report_outcome(references: list[str]) -> str:
@@ -88,6 +93,7 @@ def publish_started(
     task_rel: str,
     source: str | None = None,
     claude_session: str | None = None,
+    title: str | None = None,
 ) -> Event:
     """Record one low-priority ``task_started`` event for a tracked delegation
     (TASK-042), authored without a session (D8): the launcher is not a
@@ -95,7 +101,12 @@ def publish_started(
     when given, the self-reported ``source:<label>``. ``wait``, ``finish`` and
     the review lookups only match ``task_completed``, so this never affects
     them. Any failure raises; the launcher degrades it to one stderr warning
-    and starts the agent regardless (criterion 4)."""
+    and starts the agent regardless (criterion 4).
+
+    ``title`` (TASK-052) is the deterministic task title extracted by
+    ``delegate.extract_task_title`` — already cleaned to one line of at most
+    80 characters with no provider key value — and adds ``title:<text>`` as
+    the last reference when non-empty."""
     references = [task_rel, f"delegation:{check_id(delegation)}"]
     if source:
         references.append(f"source:{source}")
@@ -103,6 +114,8 @@ def publish_started(
         if not _CLAUDE_SESSION_RE.fullmatch(claude_session):
             raise ValidationError("claude_session", "must be a lower-case UUID")
         references.append(f"claude-session:{claude_session}")
+    if title:
+        references.append(f"title:{title}")
     event = {
         "type": "task_started",
         "summary": f"Delegated agent started: {task_rel}",
@@ -248,6 +261,47 @@ def finish(
         event["changed_files"] = list(files)
     if verification is not None:
         event["verification"] = verification
+    return sync.publish_event(event, session_id=session_id).event
+
+
+def progress(
+    sync: AgentSync,
+    message: str,
+    session_id: str | None = None,
+    *,
+    phase: str | None = None,
+) -> Event:
+    """Publish one self-reported milestone for this delegated task (TASK-052).
+
+    Like ``finish`` it requires the delegation environment; unlike ``finish``
+    it publishes a low-priority ``message_sent`` (``kind:progress``), never
+    ``task_completed``, so ``wait`` does not wake early and no report lookup
+    matches it. *message* is a non-blank string of at most 500 characters;
+    *phase*, when given, must be one of ``PROGRESS_PHASES`` and adds
+    ``phase:<name>``. A milestone is a claim, not proof.
+    """
+    delegation, task = os.environ.get(ID_ENV), os.environ.get(TASK_ENV)
+    if not delegation or not task:
+        raise DelegationError("progress works only in a session started by delegate")
+    if not isinstance(message, str) or not message.strip():
+        raise ValidationError("message", "must be a non-blank string")
+    if len(message) > PROGRESS_LIMIT:
+        raise ValidationError(
+            "message", f"must be at most {PROGRESS_LIMIT} characters"
+        )
+    if phase is not None and phase not in PROGRESS_PHASES:
+        raise ValidationError(
+            "phase", "must be one of: " + ", ".join(PROGRESS_PHASES)
+        )
+    references = [task, f"delegation:{check_id(delegation)}", "kind:progress"]
+    if phase is not None:
+        references.append(f"phase:{phase}")
+    event = {
+        "type": "message_sent",
+        "summary": message,
+        "references": references,
+        "priority": "low",
+    }
     return sync.publish_event(event, session_id=session_id).event
 
 

@@ -700,3 +700,83 @@ class TestKnowledgePromote:
         text = proc.stdout.decode("utf-8")
         assert "agent-sync knowledge promote" in text
         assert "--apply" in text and "Knowledge to record" in text
+
+
+class TestProgressCommand:
+    """TASK-052: agent-sync progress MESSAGE [--phase P] [--session ID]
+    [--project DIR] [--json] — a milestone, never a completion report."""
+
+    ENV = {
+        "AGENT_SYNC_DELEGATION": "0123456789ab",
+        "AGENT_SYNC_TASK": "Docs/Tasks/T.md",
+    }
+
+    def test_progress_json(self, cli):
+        event = out_json(cli(
+            "progress", "halfway", "--phase", "testing", "--json", env=self.ENV
+        ))
+        assert event["type"] == "message_sent"
+        assert event["priority"] == "low"
+        assert event["summary"] == "halfway"
+        assert event["references"] == [
+            "Docs/Tasks/T.md", "delegation:0123456789ab",
+            "kind:progress", "phase:testing",
+        ]
+
+    def test_progress_human_output(self, cli):
+        proc = cli("progress", "milestone", env=self.ENV)
+        assert proc.returncode == 0, proc.stderr
+        assert b"progress recorded as event" in proc.stdout
+
+    def test_progress_unicode(self, cli):
+        event = out_json(cli("progress", UNICODE_SUMMARY, "--json", env=self.ENV))
+        assert event["summary"] == UNICODE_SUMMARY
+
+    def test_progress_without_delegation_exit_1(self, cli):
+        # Explicitly blank: the outer environment may itself be delegated.
+        env = {"AGENT_SYNC_DELEGATION": "", "AGENT_SYNC_TASK": ""}
+        proc = cli("progress", "x", env=env)
+        assert proc.returncode == 1
+        assert b"delegate" in proc.stderr
+
+    def test_progress_blank_message_exit_1(self, cli):
+        proc = cli("progress", "   ", env=self.ENV)
+        assert proc.returncode == 1
+        assert b"message" in proc.stderr
+
+    def test_progress_overlong_message_exit_1(self, cli):
+        proc = cli("progress", "x" * 501, env=self.ENV)
+        assert proc.returncode == 1
+        assert b"500" in proc.stderr
+
+    def test_progress_invalid_phase_exit_2(self, cli):
+        proc = cli("progress", "x", "--phase", "done", env=self.ENV)
+        assert proc.returncode == 2
+
+    def test_progress_does_not_end_the_task(self, cli):
+        assert cli("progress", "m", env=self.ENV).returncode == 0
+        proc = cli("wait", "0123456789ab", "--timeout", "0.01")
+        assert proc.returncode == 1 and b"No report yet" in proc.stdout
+
+    def test_progress_project_flag(self, cli, project_root, tmp_path):
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        event = out_json(cli(
+            "progress", "m", "--project", str(project_root), "--json",
+            env=self.ENV, cwd=elsewhere,
+        ))
+        assert event["references"][0] == "Docs/Tasks/T.md"
+
+    def test_progress_session_flag(self, cli):
+        assert cli("session", "start", "--agent", "a", "--id", "p1").returncode == 0
+        event = out_json(cli(
+            "progress", "m", "--session", "p1", "--json", env=self.ENV
+        ))
+        assert event["author"]["session_id"] == "p1"
+
+    def test_guide_documents_progress(self, cli):
+        proc = cli("guide")
+        assert proc.returncode == 0
+        text = proc.stdout.decode("utf-8")
+        assert "agent-sync progress" in text
+        assert "kind:progress" in text

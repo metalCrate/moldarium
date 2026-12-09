@@ -383,6 +383,174 @@ def test_overview_old_delegation_keeps_its_report(sync, project_root):
 
 
 # ---------------------------------------------------------------------------
+# TASK-053: title, self-reported milestone and deterministic live progress
+# ---------------------------------------------------------------------------
+
+_PROGRESS_SESSION = "0123abcd-0123-4abc-8abc-0123456789ab"
+
+
+def _publish_start(sync, did, *, title=None, session=None, task="Docs/Tasks/T.md"):
+    refs = [task, f"delegation:{did}"]
+    if session:
+        refs.append(f"claude-session:{session}")
+    if title:
+        refs.append(f"title:{title}")
+    sync.publish_event({
+        "type": "task_started",
+        "summary": f"Delegated agent started: {task}",
+        "references": refs,
+        "priority": "low",
+    }, author_kind="user")
+
+
+def _publish_progress(sync, did, message, *, phase=None, task="Docs/Tasks/T.md"):
+    refs = [task, f"delegation:{did}", "kind:progress"]
+    if phase:
+        refs.append(f"phase:{phase}")
+    sync.publish_event({
+        "type": "message_sent",
+        "summary": message,
+        "references": refs,
+        "priority": "low",
+    }, author_kind="user")
+
+
+def _progress_transcript(tmp_path, session=_PROGRESS_SESSION):
+    folder = tmp_path / "home" / ".claude" / "projects" / "p"
+    folder.mkdir(parents=True, exist_ok=True)
+    lines = [
+        {"type": "user", "timestamp": "2026-12-09T10:00:00Z",
+         "message": {"role": "user", "content": "go"}},
+        {"type": "assistant", "timestamp": "2026-12-09T10:00:01Z",
+         "message": {"id": "m1", "role": "assistant",
+                     "content": [{"type": "tool_use", "name": "Edit",
+                                  "input": {"file_path": "C:/proj/a.py"}}]}},
+        {"type": "assistant", "timestamp": "2026-12-09T10:00:02Z",
+         "message": {"id": "m2", "role": "assistant",
+                     "content": [{"type": "tool_use", "name": "Bash",
+                                  "input": {"command": "python -m pytest tests"}}]}},
+    ]
+    path = folder / f"{session}.jsonl"
+    path.write_text(
+        "\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8"
+    )
+    return path
+
+
+def test_overview_delegation_title_milestone_and_live_progress(
+    sync, project_root, tmp_path, monkeypatch
+):
+    from agent_sync.usage import UsageReader
+
+    reader = UsageReader(home=tmp_path / "home", providers={})
+    monkeypatch.setattr(hub, "_usage_reader", lambda: reader)
+    did = completion.new_id()
+    _publish_start(sync, did, title="Live progress display", session=_PROGRESS_SESSION)
+    _publish_progress(sync, did, "parser implemented", phase="implementing")
+    _publish_progress(sync, did, "tests green", phase="testing")
+    _progress_transcript(tmp_path)
+    with completion.running(project_root, did):
+        project = hub.web_overview([project_root])["projects"][0]
+    row = next(d for d in project["delegations"] if d["id"] == did)
+    assert row["title"] == "Live progress display"
+    # The newest kind:progress milestone wins; it is a claim, not proof.
+    assert row["milestone"]["summary"] == "tests green"
+    assert row["milestone"]["phase"] == "testing"
+    assert row["milestone"]["timestamp"]
+    assert isinstance(row["milestone"]["event_id"], int)
+    # Deterministic transcript stats for the running delegation.
+    assert row["live_progress"] == {
+        "turns": 3,
+        "edited_files_count": 1,
+        "last_tool": "Bash",
+        "last_detail": "python -m pytest tests",
+        "phase": "testing",
+        "clipped_tail": False,
+    }
+    # The browser never sees the session ID or a transcript path.
+    assert _PROGRESS_SESSION not in json.dumps(row)
+    # The legacy terminal snapshot keeps its exact delegation-row shape.
+    legacy = hub.snapshot([project_root])["projects"][0]
+    lrow = next(d for d in legacy["delegations"] if d["id"] == did)
+    assert set(lrow) == {"id", "state", "task", "report", "report_count", "outcome"}
+
+
+def test_overview_live_progress_none_when_not_live_or_unlinked(
+    sync, project_root, tmp_path, monkeypatch
+):
+    from agent_sync.usage import UsageReader
+
+    reader = UsageReader(home=tmp_path / "home", providers={})
+    monkeypatch.setattr(hub, "_usage_reader", lambda: reader)
+    did = completion.new_id()
+    _publish_start(sync, did, session=_PROGRESS_SESSION)
+    # No transcript yet: a running delegation reports None, never zeros.
+    with completion.running(project_root, did):
+        project = hub.web_overview([project_root])["projects"][0]
+        row = next(d for d in project["delegations"] if d["id"] == did)
+        assert row["state"] == "started_lock_held"
+        assert row["live_progress"] is None
+    # Lock released: no longer running, so no live progress either.
+    _progress_transcript(tmp_path)
+    project = hub.web_overview([project_root])["projects"][0]
+    row = next(d for d in project["delegations"] if d["id"] == did)
+    assert row["state"] == "ended"
+    assert row["live_progress"] is None
+    # A reported delegation is not live, even while its lock is still held.
+    other = completion.new_id()
+    _publish_start(sync, other, session=_PROGRESS_SESSION)
+    sync.publish_event({
+        "type": "task_completed", "summary": "done",
+        "references": [f"delegation:{other}"],
+    }, author_kind="user")
+    with completion.running(project_root, other):
+        project = hub.web_overview([project_root])["projects"][0]
+        row = next(d for d in project["delegations"] if d["id"] == other)
+        assert row["report"] is not None
+        assert row["live_progress"] is None
+    # No launch-time session link: nothing to resolve, no fabricated stats.
+    third = completion.new_id()
+    _publish_start(sync, third)
+    with completion.running(project_root, third):
+        project = hub.web_overview([project_root])["projects"][0]
+        row = next(d for d in project["delegations"] if d["id"] == third)
+        assert row["live_progress"] is None
+        assert row["title"] is None
+        assert row["milestone"] is None
+
+
+def test_overview_milestone_ignores_non_progress_messages(sync, project_root):
+    did = completion.new_id()
+    _publish_start(sync, did)
+    _publish_progress(sync, did, "real milestone", phase="exploring")
+    # A newer message_sent without kind:progress is not a milestone.
+    sync.publish_event({
+        "type": "message_sent", "summary": "not a milestone",
+        "references": [f"delegation:{did}"],
+    }, author_kind="user")
+    # Another delegation's progress never leaks into this row.
+    other = completion.new_id()
+    _publish_progress(sync, other, "other delegation milestone")
+    with completion.running(project_root, did):
+        project = hub.web_overview([project_root])["projects"][0]
+    row = next(d for d in project["delegations"] if d["id"] == did)
+    assert row["milestone"]["summary"] == "real milestone"
+    assert row["milestone"]["phase"] == "exploring"
+
+
+def test_overview_milestone_and_title_are_terminal_safe(sync, project_root):
+    did = completion.new_id()
+    _publish_start(sync, did, title="bad\x1btitle")
+    _publish_progress(sync, did, "claim\x00 with\ncontrol chars", phase="testing")
+    with completion.running(project_root, did):
+        project = hub.web_overview([project_root])["projects"][0]
+    row = next(d for d in project["delegations"] if d["id"] == did)
+    assert row["title"] == "bad title"
+    assert row["milestone"]["summary"] == "claim with control chars"
+    assert "\x1b" not in json.dumps(row) and "\x00" not in json.dumps(row)
+
+
+# ---------------------------------------------------------------------------
 # History pages: tasks/sessions/events, search, reviews, keyset cursors
 # ---------------------------------------------------------------------------
 
@@ -1404,6 +1572,328 @@ def test_app_js_keeps_rows_open_across_polls_in_node(tmp_path):
     _run_node_hub_script(tmp_path, "hub_row_behavior.js", HUB_ROW_BEHAVIOR_TEST)
 
 
+LIVE_PROGRESS_RENDER_TEST = r'''
+"use strict";
+/* TASK-053 rendering behavior: runs the real app.js in a small DOM fake and
+ * checks the delegation head ("<Title> · <id>"), the compact live-progress
+ * and milestone lines, and that untrusted strings stay text, never markup.
+ * Node built-ins only. */
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const appPath = process.argv[2];
+assert(appPath, "usage: node live_render.js /path/to/app.js");
+const source = fs.readFileSync(appPath, "utf8");
+
+let activeElement = null;
+
+function allDescendants(node, out) {
+  for (const child of node.children) {
+    if (child.nodeType === 1) { out.push(child); allDescendants(child, out); }
+  }
+  return out;
+}
+function allText(node) {
+  let text = node._text || "";
+  for (const child of node.children) text += allText(child);
+  return text;
+}
+function hasClass(el, name) {
+  return String(el.className || "").split(/\s+/).indexOf(name) >= 0;
+}
+
+class FakeText {
+  constructor(text) {
+    this.nodeType = 3; this._text = String(text); this.parentNode = null;
+  }
+}
+
+class FakeElement {
+  constructor(tagName) {
+    this.nodeType = 1;
+    this.tagName = String(tagName).toUpperCase();
+    this.children = [];
+    this.parentNode = null;
+    this.attributes = Object.create(null);
+    this.dataset = {};
+    this.listeners = Object.create(null);
+    this.className = "";
+    this._text = "";
+    this.disabled = false;
+    this.hidden = false;
+    this.tabIndex = -1;
+    this.value = "";
+    this._open = false;
+  }
+  get textContent() { return this._text; }
+  set textContent(value) {
+    this._text = value == null ? "" : String(value);
+    this.children = [];
+  }
+  get firstChild() { return this.children.length ? this.children[0] : null; }
+  append() {
+    for (const raw of arguments) {
+      if (raw == null) continue;
+      const node = typeof raw === "string" || typeof raw === "number" ? new FakeText(raw) : raw;
+      if (node.parentNode) {
+        const siblings = node.parentNode.children;
+        const index = siblings.indexOf(node);
+        if (index >= 0) siblings.splice(index, 1);
+      }
+      node.parentNode = this;
+      this.children.push(node);
+    }
+  }
+  replaceChildren() {
+    const old = allDescendants(this, []);
+    this._text = "";
+    this.children = [];
+    if (activeElement && old.includes(activeElement)) activeElement = null;
+    for (const node of old) node.parentNode = null;
+    this.append.apply(this, arguments);
+  }
+  setAttribute(name, value) { this.attributes[String(name)] = String(value); }
+  getAttribute(name) {
+    return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null;
+  }
+  addEventListener(type, listener) {
+    (this.listeners[type] || (this.listeners[type] = [])).push(listener);
+  }
+  dispatchEvent(event) {
+    (this.listeners[event.type] || []).forEach((listener) => listener.call(this, event));
+    return true;
+  }
+  dispatch(type) {
+    this.dispatchEvent({ type, target: this, preventDefault() {}, stopPropagation() {} });
+  }
+  focus() { activeElement = this; }
+  contains(node) {
+    if (!node) return false;
+    if (node === this) return true;
+    return this.children.some((child) => child.nodeType === 1 && child.contains(node));
+  }
+  get open() { return this._open; }
+  set open(value) {
+    value = !!value;
+    if (value === this._open) return;
+    this._open = value;
+    this.dispatch("toggle");
+  }
+}
+
+// ---- The fixed elements index.html gives app.js ----
+const byId = {};
+function element(tag, id) {
+  const el = new FakeElement(tag);
+  if (id) byId[id] = el;
+  return el;
+}
+const document = new FakeElement("#document");
+element("div", "conn-badge");
+element("div", "conn-detail");
+element("select", "project-select");
+element("p", "project-meta");
+element("div", "overview");
+element("p", "overview-note");
+element("div", "history-panel");
+element("form", "search-form");
+element("input", "search-input");
+element("button", "search-button");
+element("button", "search-clear");
+element("nav", "pager");
+element("button", "page-prev");
+element("button", "page-next");
+element("span", "pager-status");
+element("div", "announcer");
+const tabs = ["tasks", "sessions", "events"].map((kind) => {
+  const tab = element("button", "tab-" + kind);
+  tab.dataset.kind = kind;
+  return tab;
+});
+document.readyState = "complete";
+document.hidden = false;
+Object.defineProperty(document, "activeElement", { get() { return activeElement; } });
+document.createElement = (tag) => new FakeElement(tag);
+document.getElementById = (id) => byId[id] || null;
+document.querySelectorAll = (selector) =>
+  String(selector).indexOf("history-tabs") >= 0 ? tabs : [];
+const window = {
+  location: { hash: "" },
+  listeners: Object.create(null),
+  addEventListener(type, listener) {
+    (this.listeners[type] || (this.listeners[type] = [])).push(listener);
+  },
+  dispatch(type) {
+    (this.listeners[type] || []).forEach((listener) => listener({ type }));
+  },
+  pageXOffset: 0, pageYOffset: 0,
+  scrollTo(x, y) { this.pageXOffset = x; this.pageYOffset = y; },
+};
+
+// ---- Fake API: one project, four delegations ----
+function clone(value) { return JSON.parse(JSON.stringify(value)); }
+function delegation(extra) {
+  return Object.assign({
+    id: "d1", state: "started_lock_held", task: "Docs/Tasks/T.md",
+    report: null, review: null, title: null, milestone: null, live_progress: null,
+  }, extra);
+}
+const overviewDoc = { projects: [{
+  id: "p1", root: "C:/one", roots: ["C:/one"], db_status: "ok", error: null,
+  revision: 1, sessions: [], activity: [],
+  delegations: [
+    delegation({
+      id: "d1", title: "Live progress display",
+      live_progress: {
+        turns: 7, edited_files_count: 3, last_tool: "Bash",
+        last_detail: "python -m pytest tests", phase: "testing", clipped_tail: false,
+      },
+      milestone: {
+        summary: "parser done", phase: "implementing",
+        timestamp: "2026-12-09T10:00:00Z", event_id: 5,
+      },
+    }),
+    delegation({ id: "d2", state: "ended", task: "Docs/Tasks/U.md" }),
+    delegation({
+      id: "d3", title: "<img src=x onerror=alert(1)>",
+      live_progress: {
+        turns: 2, edited_files_count: 0, last_tool: "Read",
+        last_detail: "<script>alert(1)</script>", phase: "exploring", clipped_tail: true,
+      },
+      milestone: { summary: "<b>bold</b> claim", phase: null,
+                   timestamp: "2026-12-09T10:00:00Z", event_id: 6 },
+    }),
+    delegation({
+      id: "d4",
+      live_progress: {
+        turns: 1, edited_files_count: 1, last_tool: "Read",
+        last_detail: "a.py", phase: "exploring", clipped_tail: true,
+      },
+    }),
+  ],
+}] };
+function fakeFetch(url) {
+  const target = String(url);
+  if (target.indexOf("/api/overview") === 0) {
+    return Promise.resolve({
+      ok: true, status: 200, json: () => Promise.resolve(clone(overviewDoc)),
+    });
+  }
+  if (target.indexOf("/api/history") === 0) {
+    return Promise.resolve({
+      ok: true, status: 200, json: () => Promise.resolve({ items: [], next_cursor: null }),
+    });
+  }
+  return Promise.reject(new Error("unexpected fetch: " + target));
+}
+
+const sandbox = {
+  window, document, fetch: fakeFetch,
+  setInterval: () => 1, clearInterval: () => {},
+  setTimeout, clearTimeout, URLSearchParams, console,
+};
+vm.createContext(sandbox);
+vm.runInContext(source, sandbox, { filename: appPath });
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+async function settle() { await tick(); await tick(); }
+function key(projectId, section, recordId) {
+  return JSON.stringify([String(projectId), section, String(recordId)]);
+}
+function mustRow(container, rowKey) {
+  const row = allDescendants(container, []).find(
+    (el) => el.tagName === "DETAILS" && el.dataset.rowKey === rowKey
+  );
+  assert(row, "missing row " + rowKey);
+  return row;
+}
+function summaryOf(row) {
+  return row.children.find(
+    (child) => child.nodeType === 1 && child.tagName === "SUMMARY"
+  );
+}
+function liveLines(row) {
+  return allDescendants(row, []).filter((el) => hasClass(el, "row-live"));
+}
+
+async function main() {
+  await settle();
+  const overview = byId.overview;
+
+  // Titled head: "<Title> · <id>", id still visible for wait/review.
+  const d1 = mustRow(overview, key("p1", "overview/delegations", "d1"));
+  const head1 = allText(summaryOf(d1));
+  assert(head1.indexOf("Live progress display · d1") >= 0,
+    "titled head must read '<Title> · <id>': " + head1);
+  const lines1 = liveLines(d1);
+  assert.strictEqual(lines1.length, 2, "progress line plus milestone line");
+  assert.strictEqual(lines1[0].textContent,
+    "testing · 7 turns · 3 edits · last: Bash python -m pytest tests");
+  assert(lines1[1].textContent.indexOf("milestone (self-reported): parser done") >= 0);
+  assert(lines1[1].textContent.indexOf("[implementing]") >= 0);
+  assert(hasClass(lines1[1], "row-live--milestone"));
+
+  // Untitled, ended delegation: plain id head, no live lines at all.
+  const d2 = mustRow(overview, key("p1", "overview/delegations", "d2"));
+  const head2 = allText(summaryOf(d2));
+  assert(head2.indexOf("d2") >= 0, "id must stay visible without a title");
+  assert(head2.indexOf("·") < 0, "no title separator without a title");
+  assert.strictEqual(liveLines(d2).length, 0, "ended rows show no live lines");
+
+  // Hostile strings stay text: rendered literally, never as elements.
+  const d3 = mustRow(overview, key("p1", "overview/delegations", "d3"));
+  const text3 = allText(d3);
+  assert(text3.indexOf("<img src=x onerror=alert(1)>") >= 0, "title rendered as text");
+  assert(text3.indexOf("<script>alert(1)</script>") >= 0, "detail rendered as text");
+  assert(text3.indexOf("<b>bold</b> claim") >= 0, "milestone rendered as text");
+  assert(text3.indexOf("d3") >= 0, "id visible even with a hostile title");
+  assert(allDescendants(overview, []).every(
+    (el) => el.tagName !== "IMG" && el.tagName !== "SCRIPT" && el.tagName !== "B"
+  ), "untrusted text must never become markup");
+  assert(liveLines(d3)[0].textContent.indexOf("tail only") >= 0,
+    "a clipped tail is labelled");
+
+  // Singular counts and no milestone line when there is no milestone.
+  const d4 = mustRow(overview, key("p1", "overview/delegations", "d4"));
+  const lines4 = liveLines(d4);
+  assert.strictEqual(lines4.length, 1);
+  assert.strictEqual(lines4[0].textContent,
+    "exploring · 1 turn · 1 edit · last: Read a.py · tail only");
+  const headSpan = summaryOf(d4).children.find(
+    (child) => child.nodeType === 1 && hasClass(child, "row-id")
+  );
+  assert.strictEqual(headSpan.textContent, "d4", "untitled head is the plain id");
+  assert(!hasClass(headSpan, "row-id--titled"));
+
+  console.log("live progress rendering ok");
+}
+
+main().catch((error) => {
+  console.error(error && error.stack ? error.stack : error);
+  process.exit(1);
+});
+'''
+
+
+@pytest.mark.skipif(NODE is None, reason="Node.js is not installed")
+def test_app_js_renders_title_and_live_progress_in_node(tmp_path):
+    """TASK-053: <Title> · <id>, compact progress/milestone lines, text-only."""
+    _run_node_hub_script(tmp_path, "live_progress_render.js", LIVE_PROGRESS_RENDER_TEST)
+
+
+def test_app_js_live_progress_is_text_only():
+    """TASK-053: the new head/progress rendering exists and stays text-only."""
+    source = hub_web._asset_bytes("app.js").decode("utf-8")
+    assert "delegationHead" in source
+    assert "liveProgressLines" in source
+    assert "row-live" in source
+    assert ".innerHTML" not in source
+    css = hub_web._asset_bytes("app.css").decode("utf-8")
+    assert ".row-live" in css
+    assert ".row-id--titled" in css
+
+
 def test_app_js_keeps_open_state_in_memory_only():
     source = hub_web._asset_bytes("app.js").decode("utf-8")
     assert "BEGIN OPEN-ROWS-STATE" in source
@@ -1695,8 +2185,26 @@ def test_task_starts_keeps_newest_start_and_source():
             "started_at": "2026-12-09T10:05:00Z",
             "source": "flash-t1",
             "claude_session": None,
+            "title": None,
         }
     }
+
+
+def test_task_starts_extracts_title():
+    """TASK-053: the deterministic title reference is sanitized, blank is None."""
+    events = [
+        _FakeEvent("2026-12-09T10:05:00Z",
+                   ["delegation:aaaaaaaaaaaa", "title:Live progress and hub display"]),
+        _FakeEvent("2026-12-09T10:06:00Z", ["delegation:bbbbbbbbbbbb", "title:   "]),
+        _FakeEvent("2026-12-09T10:07:00Z",
+                   ["delegation:cccccccccccc", "title:bad\x1btitle\nnext"]),
+        _FakeEvent("2026-12-09T10:08:00Z", ["delegation:dddddddddddd"]),
+    ]
+    starts = hub._task_starts(events)
+    assert starts["aaaaaaaaaaaa"]["title"] == "Live progress and hub display"
+    assert starts["bbbbbbbbbbbb"]["title"] is None
+    assert starts["cccccccccccc"]["title"] == "bad title next"
+    assert starts["dddddddddddd"]["title"] is None
 
 
 def test_task_starts_reads_valid_claude_session_only():

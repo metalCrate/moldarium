@@ -3427,9 +3427,11 @@ class TestSourcePropagation:
         seen = []
         real = completion.publish_started
 
-        def spy(root, delegation, task_rel, source=None, claude_session=None):
+        def spy(root, delegation, task_rel, source=None, claude_session=None,
+                title=None):
             seen.append(held[-1])
-            return real(root, delegation, task_rel, source, claude_session)
+            return real(root, delegation, task_rel, source, claude_session,
+                        title=title)
 
         monkeypatch.setattr(completion, "publish_started", spy)
         code = delegate.run_here(
@@ -3449,10 +3451,45 @@ class TestSourcePropagation:
         ]
         # TASK-045: the launch-time Claude session is recorded and is the very
         # ID passed to claude, so the hub can link a running delegation.
-        assert len(event.references) == 4
         recorded = event.references[3].removeprefix("claude-session:")
         passed = fake_claude[0].args
         assert passed[passed.index("--session-id") + 1] == recorded
+        # TASK-052: the deterministic title of the task file ("# task") is
+        # the last reference.
+        assert len(event.references) == 5
+        assert event.references[4] == "title:task"
+
+    def test_task_started_carries_declared_title(self, home, proj, monkeypatch, fake_claude):
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", False)
+        (proj / "Docs" / "Tasks" / "TASK-TEST.md").write_text(
+            "Title: Declared ‮ title\n# TASK-TEST Heading\n", encoding="utf-8"
+        )
+        code = delegate.run_here(
+            "Docs/Tasks/TASK-TEST.md", "qwen4-max", self.provider(), FAKE_KEY,
+            Path("/bin/claude"), proj, False, SOURCE_ID, None,
+        )
+        assert code == 0
+        with AgentSync.open(proj) as sync:
+            events = sync.events_of_type("task_started")
+        assert len(events) == 1
+        assert events[0].references[-1] == "title:Declared title"
+
+    def test_title_failure_drops_only_the_title(self, home, proj, monkeypatch, fake_claude):
+        monkeypatch.setattr(delegate, "_IS_WINDOWS", False)
+
+        def boom(path):
+            raise OSError("task file locked")
+
+        monkeypatch.setattr(delegate, "extract_task_title", boom)
+        code = delegate.run_here(
+            "Docs/Tasks/TASK-TEST.md", "qwen4-max", self.provider(), FAKE_KEY,
+            Path("/bin/claude"), proj, False, SOURCE_ID, None,
+        )
+        assert code == 0
+        with AgentSync.open(proj) as sync:
+            events = sync.events_of_type("task_started")
+        assert len(events) == 1
+        assert not any(r.startswith("title:") for r in events[0].references)
 
     def test_untracked_delegation_publishes_nothing(self, home, proj, monkeypatch, fake_claude):
         monkeypatch.setattr(delegate, "_IS_WINDOWS", False)
@@ -3514,3 +3551,133 @@ class TestSourceCLI:
     def test_list_with_source_is_usage_error(self, dcli, proj):
         proc = dcli("delegate", "--list", "--source", "x", cwd=proj)
         assert proc.returncode == 2
+
+
+# ---------------------------------------------------------------------------
+# TASK-052: deterministic task title and progress pre-approval
+# ---------------------------------------------------------------------------
+
+
+class TestExtractTaskTitle:
+    """Criterion 1: Title: or first H1, BOM-safe, fence-aware, cleaned to one
+    line of at most 80 characters, stem fallback, provider key values refused."""
+
+    def write(self, tmp_path, text, name="TASK-052.md", bom=False):
+        path = tmp_path / name
+        data = text.encode("utf-8")
+        if bom:
+            data = b"\xef\xbb\xbf" + data
+        path.write_bytes(data)
+        return path
+
+    def test_title_declaration_wins_over_h1(self, tmp_path):
+        path = self.write(tmp_path, "# Heading title\n\nTitle: Declared title\n")
+        assert delegate.extract_task_title(path) == "Declared title"
+
+    def test_first_title_declaration_wins(self, tmp_path):
+        path = self.write(tmp_path, "Title: First\nTitle: Second\n")
+        assert delegate.extract_task_title(path) == "First"
+
+    @pytest.mark.parametrize("prefix", ["TASK", "SEARCH", "AUDIT", "PLAN", "FIX"])
+    def test_h1_strips_id_prefix(self, tmp_path, prefix):
+        path = self.write(tmp_path, f"# {prefix}-052 The real title\n")
+        assert delegate.extract_task_title(path) == "The real title"
+
+    def test_h1_without_prefix_kept(self, tmp_path):
+        path = self.write(tmp_path, "# Plain heading\n")
+        assert delegate.extract_task_title(path) == "Plain heading"
+
+    def test_bare_id_heading_keeps_whole_text(self, tmp_path):
+        path = self.write(tmp_path, "# TASK-052\n")
+        assert delegate.extract_task_title(path) == "TASK-052"
+
+    def test_first_h1_wins(self, tmp_path):
+        path = self.write(tmp_path, "# First\n\n# Second\n")
+        assert delegate.extract_task_title(path) == "First"
+
+    def test_bom_and_crlf(self, tmp_path):
+        path = self.write(
+            tmp_path, "# TASK-052 BOM title\r\n\r\nBody\r\n", bom=True
+        )
+        assert delegate.extract_task_title(path) == "BOM title"
+
+    def test_fenced_lines_ignored(self, tmp_path):
+        text = (
+            "```\nTitle: Fenced\n# Fenced heading\n```\n"
+            "~~~\n# Also fenced\n~~~\n"
+            "# Real heading\n"
+        )
+        path = self.write(tmp_path, text)
+        assert delegate.extract_task_title(path) == "Real heading"
+
+    def test_indented_declaration_is_not_top_level(self, tmp_path):
+        path = self.write(tmp_path, "  Title: Indented\n")
+        assert delegate.extract_task_title(path) == "TASK-052"  # stem
+
+    def test_second_level_heading_is_not_h1(self, tmp_path):
+        path = self.write(tmp_path, "## Sub heading\n")
+        assert delegate.extract_task_title(path) == "TASK-052"  # stem
+
+    def test_stem_fallback_without_heading(self, tmp_path):
+        path = self.write(tmp_path, "Only prose, no heading.\n", name="My Task.md")
+        assert delegate.extract_task_title(path) == "My Task"
+
+    def test_missing_file_falls_back_to_stem(self, tmp_path):
+        assert delegate.extract_task_title(tmp_path / "absent.md") == "absent"
+
+    def test_non_utf8_file_falls_back_to_stem(self, tmp_path):
+        path = tmp_path / "bad.md"
+        path.write_bytes(b"# \xff\xfe invalid utf-8")
+        assert delegate.extract_task_title(path) == "bad"
+
+    def test_control_and_bidi_characters_cleaned(self, tmp_path):
+        path = self.write(tmp_path, "# A\x00B‮C   D\n")
+        assert delegate.extract_task_title(path) == "A BC D"
+
+    def test_limited_to_80_characters_single_line(self, tmp_path):
+        path = self.write(tmp_path, "# " + "x" * 200 + "\n")
+        title = delegate.extract_task_title(path)
+        assert title == "x" * 80
+        assert "\n" not in title
+
+    def test_blank_after_cleaning_returns_none(self, tmp_path):
+        # Bidi-only heading: \S matches, but cleaning removes everything.
+        path = self.write(tmp_path, "# ‮\n")
+        assert delegate.extract_task_title(path) is None
+
+    def test_key_value_refused_without_printing(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("QWENCLOUD_API_KEY", FAKE_KEY)
+        monkeypatch.setattr(
+            delegate, "load_providers",
+            lambda: {"providers": {"p": {"key_env": "QWENCLOUD_API_KEY"}}},
+        )
+        path = self.write(tmp_path, f"# Title with {FAKE_KEY} inside\n")
+        assert delegate.extract_task_title(path) is None
+
+    def test_key_revealed_by_cleaning_is_refused(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("QWENCLOUD_API_KEY", "a b")
+        monkeypatch.setattr(
+            delegate, "load_providers",
+            lambda: {"providers": {"p": {"key_env": "QWENCLOUD_API_KEY"}}},
+        )
+        path = self.write(tmp_path, "# a\x00b\n")
+        assert delegate.extract_task_title(path) is None
+
+    def test_broken_provider_config_degrades_to_title(self, monkeypatch, tmp_path):
+        def boom():
+            raise RuntimeError("broken config")
+
+        monkeypatch.setattr(delegate, "load_providers", boom)
+        path = self.write(tmp_path, "# Still a title\n")
+        assert delegate.extract_task_title(path) == "Still a title"
+
+
+class TestProgressPreApproval:
+    """Criterion 2: FINISH_TOOLS pre-approves progress alongside finish."""
+
+    def test_finish_tools_include_progress(self):
+        for rule in (
+            "Bash(agent-sync finish *)", "PowerShell(agent-sync finish *)",
+            "Bash(agent-sync progress *)", "PowerShell(agent-sync progress *)",
+        ):
+            assert rule in delegate.FINISH_TOOLS.split(",")

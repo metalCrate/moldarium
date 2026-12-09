@@ -260,6 +260,21 @@ details.row > summary:hover { background: #f7f9fb; }
   font-size: 0.8rem;
   overflow-wrap: anywhere;
 }
+/* TASK-053: "<Title> · <id>" head — readable title weight, still wrapping so
+   the id always stays visible (never ellipsized away). */
+.row-id--titled {
+  font-family: inherit;
+  font-weight: 600;
+}
+/* TASK-053: compact live-progress / milestone line, on its own summary row. */
+.row-live {
+  flex-basis: 100%;
+  margin: 2px 0 0;
+  font-size: 0.75rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.row-live--milestone { color: var(--accent); }
 .row-title {
   flex: 1 1 160px;
   min-width: 0;

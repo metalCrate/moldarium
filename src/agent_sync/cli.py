@@ -148,6 +148,7 @@ SessionStart hook); the commands below pick it up automatically, or take
    agent-sync wait 0123456789ab
    agent-sync finish "Added the parser; all tests pass"
    agent-sync finish "Done" --file src/parser.py --verification-file verify.json
+   agent-sync progress "Required tests pass; writing the handoff" --phase testing
    agent-sync skill install
    agent-sync skill uninstall
    agent-sync skill install --agent codex
@@ -163,8 +164,8 @@ SessionStart hook); the commands below pick it up automatically, or take
    Claude's auto permissions: a safety checker decides what may run, and
    nothing prompts. With a third-party model the checker probably runs on that
    model too. Use --strict (or AGENT_SYNC_STRICT=1) for reviews and research:
-   only the user's existing approved rules, agent-sync finish, and the
-   declared handoff write are allowed. The exact project root must be trusted
+   only the user's existing approved rules, agent-sync finish/progress, and
+   the declared handoff write are allowed. The exact project root must be trusted
    in the provider's Claude profile or the delegation fails closed. Pass --interactive (or
    AGENT_SYNC_INTERACTIVE=1 / AGENT_SYNC_UNATTENDED=0) to opt out to an
    interactive session. skill install --force replaces
@@ -184,6 +185,10 @@ SessionStart hook); the commands below pick it up automatically, or take
    the declaration). The handoff must be a readable file inside the project.
    --file PATH (repeatable) and --verification-file FILE add changed files
    and a self-reported verification object to the same task_completed event.
+   progress MESSAGE [--phase exploring|implementing|testing|reporting|blocked]
+   records a self-reported milestone from a delegated session: one
+   low-priority message_sent event tagged kind:progress. It never ends the
+   task and never wakes wait; only finish reports completion.
    Other local agents such as Codex delegate through the stdio MCP server
    that mcp runs (tools list_models, delegate, wait). mcp --config prints the
    table for the user's ~/.codex/config.toml and changes nothing; mcp
@@ -573,6 +578,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_finish.add_argument(
         "--blocked", action="store_true",
         help="mark this delegation report as blocked (records outcome:blocked)",
+    )
+
+    from .completion import PROGRESS_PHASES
+
+    p_progress = sub.add_parser(
+        "progress", parents=[common, session_flag],
+        help="report a milestone from a delegated session (does not end the task)",
+        allow_abbrev=False,
+    )
+    p_progress.add_argument("message", metavar="MESSAGE")
+    p_progress.add_argument(
+        "--phase", default=None, choices=PROGRESS_PHASES,
+        help="optional self-reported phase of the work",
+    )
+    p_progress.add_argument(
+        "--project", default=None, metavar="DIR",
+        help="project directory (default: the AgentSync root, else cwd)",
     )
 
     p_wait = sub.add_parser(
@@ -989,6 +1011,23 @@ def _resolve_session(args: argparse.Namespace) -> str:
     return sid
 
 
+def _dispatch_progress(args: argparse.Namespace) -> int:
+    """progress MESSAGE [--phase P] [--session ID] [--project DIR] [--json]
+    (TASK-052): one low-priority self-reported milestone from a delegated
+    session. Never a completion report, so ``wait`` keeps waiting."""
+    from . import completion
+
+    start = Path(args.project).expanduser() if args.project else None
+    with AgentSync.open(start) as sync:
+        sid = args.session or os.environ.get("AGENT_SYNC_SESSION") or None
+        event = completion.progress(sync, args.message, sid, phase=args.phase)
+    if args.json:
+        _print_json(event.to_json())
+    else:
+        print(f"progress recorded as event {event.event_id}")
+    return 0
+
+
 def _dispatch_promote(args: argparse.Namespace) -> int:
     """knowledge promote PATH [--apply] [--max N] [--json] (D36).
 
@@ -1351,6 +1390,9 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if args.command == "knowledge" and args.knowledge_command == "promote":
         return _dispatch_promote(args)
+
+    if args.command == "progress":
+        return _dispatch_progress(args)
 
     with AgentSync.open() as sync:
         if args.command == "review":

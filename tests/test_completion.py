@@ -576,3 +576,89 @@ def test_publish_started_records_claude_session(sync, project_root):
 def test_publish_started_rejects_malformed_claude_session(sync, project_root):
     with pytest.raises(ValidationError):
         completion.publish_started(project_root, ID, "T.md", None, "../../x")
+
+
+# ---------------------------------------------------------------------------
+# TASK-052: self-reported milestones (progress) and the task_started title
+# ---------------------------------------------------------------------------
+
+
+def test_progress_event_shape(sync, delegated):
+    event = completion.progress(sync, "halfway there", None)
+    assert event.type == "message_sent"
+    assert event.priority == "low"
+    assert event.summary == "halfway there"
+    assert event.references == [TASK, f"delegation:{ID}", "kind:progress"]
+
+
+def test_progress_phase_reference(sync, delegated):
+    event = completion.progress(sync, "running tests", None, phase="testing")
+    assert event.references == [
+        TASK, f"delegation:{ID}", "kind:progress", "phase:testing"
+    ]
+
+
+@pytest.mark.parametrize("phase", completion.PROGRESS_PHASES)
+def test_progress_accepts_every_phase(sync, delegated, phase):
+    event = completion.progress(sync, "m", None, phase=phase)
+    assert f"phase:{phase}" in event.references
+
+
+def test_progress_does_not_wake_wait_or_report(sync, delegated):
+    with completion.running(sync.root, ID):
+        completion.progress(sync, "milestone", None, phase="implementing")
+        assert wait(sync, timeout=0.2) == ("timeout", None)
+        assert completion.report_event(sync, ID) is None
+        event = completion.finish(sync, "done", None)
+        assert wait(sync) == ("finished", event)
+        assert completion.report_event(sync, ID) == event
+
+
+def test_progress_requires_delegation_env(sync, monkeypatch):
+    monkeypatch.delenv(completion.ID_ENV, raising=False)
+    monkeypatch.delenv(completion.TASK_ENV, raising=False)
+    with pytest.raises(DelegationError):
+        completion.progress(sync, "x", None)
+    monkeypatch.setenv(completion.ID_ENV, ID)
+    with pytest.raises(DelegationError):
+        completion.progress(sync, "x", None)
+
+
+@pytest.mark.parametrize("message", ["", "   \t ", None, 123, "x" * 501])
+def test_progress_invalid_message(sync, delegated, message):
+    with pytest.raises(ValidationError):
+        completion.progress(sync, message, None)
+
+
+def test_progress_message_at_limit(sync, delegated):
+    event = completion.progress(sync, "x" * 500, None)
+    assert event.summary == "x" * 500
+
+
+def test_progress_invalid_phase(sync, delegated):
+    with pytest.raises(ValidationError):
+        completion.progress(sync, "x", None, phase="done")
+
+
+def test_progress_invalid_delegation_id(sync, delegated, monkeypatch):
+    monkeypatch.setenv(completion.ID_ENV, "../../x")
+    with pytest.raises(ValidationError):
+        completion.progress(sync, "x", None)
+
+
+def test_progress_session_author(sync, delegated):
+    sync.register_session("claude-code", session_id="prog-1")
+    event = completion.progress(sync, "m", "prog-1")
+    assert event.author.session_id == "prog-1"
+
+
+def test_publish_started_title_reference(sync, project_root):
+    event = completion.publish_started(
+        project_root, ID, "T.md", None, None, title="My title"
+    )
+    assert event.references == ["T.md", f"delegation:{ID}", "title:My title"]
+
+
+def test_publish_started_empty_title_omitted(sync, project_root):
+    event = completion.publish_started(project_root, ID, "T.md", title="")
+    assert event.references == ["T.md", f"delegation:{ID}"]

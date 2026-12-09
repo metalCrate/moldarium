@@ -10,7 +10,7 @@ By default, delegation runs Claude Code in unattended print mode with the
 ``auto`` permission mode: Claude Code's safety checker decides what may run,
 and anything that would still prompt is denied. ``--strict`` (or
 ``AGENT_SYNC_STRICT=1``) uses ``dontAsk`` instead: only the existing
-user-approved rules, the narrow finish pre-approval and (TASK-029) Write/Edit
+user-approved rules, the narrow finish/progress pre-approval and (TASK-029) Write/Edit
 of exactly the task's declared handoff file. Either way it requires the exact project root to be trusted in the
 Claude profile that will run, because print mode skips the trust dialog;
 otherwise it fails closed. Pass ``--interactive`` (or ``AGENT_SYNC_INTERACTIVE=1``
@@ -117,7 +117,11 @@ FINISH_PROMPT = (
     "double quotes. This notifies the agent that delegated the task."
 )
 # Reporting must not wait for a permission prompt that nobody is watching.
-FINISH_TOOLS = "Bash(agent-sync finish *),PowerShell(agent-sync finish *)"
+# TASK-052: progress milestones are pre-approved alongside the final report.
+FINISH_TOOLS = (
+    "Bash(agent-sync finish *),PowerShell(agent-sync finish *),"
+    "Bash(agent-sync progress *),PowerShell(agent-sync progress *)"
+)
 # Strict (dontAsk) denies most actions, including tests: say so explicitly so
 # the conditional test clause is never read as a demand to run denied tests
 # (TASK-046, AUDIT-002 rank 7).
@@ -1145,10 +1149,16 @@ def _publish_started(
     Any failure is one warning line on stderr and never stops or noticeably
     delays the launch: the attempt is a single local SQLite write, bounded by
     the standard busy timeout, and the delegated agent starts regardless.
+    TASK-052: the deterministic task title rides along as ``title:<text>``;
+    a title-extraction failure only drops the title, never the start event.
     """
     try:
+        title = extract_task_title(project / task_rel)
+    except Exception:
+        title = None
+    try:
         completion.publish_started(
-            project, delegation, task_rel, source, claude_session
+            project, delegation, task_rel, source, claude_session, title=title
         )
     except Exception as exc:
         detail = " ".join(str(exc).split()) or type(exc).__name__
@@ -1174,8 +1184,8 @@ def run_here(
     With *unattended*, claude runs in print mode and exits on its own, in
     auto mode: its safety checker decides, and what would still prompt is
     denied (--permission-prompts none), never bypassed. With *strict* it is
-    dontAsk: only the user's existing approved rules, the narrow finish
-    pre-approval and (TASK-029 P0.4) Write/Edit of exactly the task's
+    dontAsk: only the user's existing approved rules, the narrow finish and
+    progress pre-approval and (TASK-029 P0.4) Write/Edit of exactly the task's
     declared handoff file apply. The
     exact folder trust is required before claude starts; a failure raises
     and the pause keeps the console inspectable. The slot is still released
@@ -1529,6 +1539,69 @@ def validate_source(source: object, config: dict) -> str | None:
         if any(key in value for key in keys):
             raise ValidationError("source", "must not contain a provider key value")
     return cleaned or None
+
+
+# --- deterministic task title (TASK-052) -----------------------------------
+# The canonical declaration: one top-level line at column 0, outside code
+# fences, like the handoff and delegation-mode declarations. The H1 fallback
+# is the first ``# ...`` heading (a single ``#`` followed by whitespace).
+_TITLE_DECL_RE = re.compile(r"^Title:[ \t]*(\S.*?)[ \t]*$")
+_TITLE_H1_RE = re.compile(r"^#[ \t]+(\S.*?)[ \t]*$")
+# A leading task-ID prefix is dropped only when a title follows it; a bare
+# ``# TASK-052`` heading keeps its whole (short) text.
+_TITLE_PREFIX_RE = re.compile(
+    r"^(?:TASK|SEARCH|AUDIT|PLAN|FIX)-\S+[ \t]+(\S.*)$"
+)
+
+
+def extract_task_title(task_path: Path) -> str | None:
+    """The task's display title for ``task_started`` (TASK-052), or None.
+
+    Deterministic and best-effort: reads the file as ``utf-8-sig`` (D12),
+    ignores fenced code blocks, prefers the first top-level ``Title:`` line,
+    falls back to the first H1 heading (stripping a leading ``TASK-XXX `` /
+    ``SEARCH-XXX `` / ``AUDIT-XXX `` / ``PLAN-XXX `` / ``FIX-XXX `` prefix
+    when a title follows it), and finally to the file stem. The result is
+    cleaned like ``clean_source`` (one line, no control/bidi characters, at
+    most 80 characters). A title containing a provider key value — raw or
+    after cleaning — is refused (None), never redacted into the event; an
+    unreadable or non-UTF-8 file degrades to the stem. Never raises.
+    """
+    try:
+        text = task_path.read_bytes().decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        text = ""
+    declared = heading = None
+    for line in _unfenced_lines(text):
+        if declared is None:
+            match = _TITLE_DECL_RE.match(line)
+            if match:
+                declared = match.group(1)
+        if heading is None:
+            match = _TITLE_H1_RE.match(line)
+            if match:
+                heading = match.group(1)
+        if declared is not None and heading is not None:
+            break
+    candidate = declared
+    if candidate is None and heading is not None:
+        match = _TITLE_PREFIX_RE.match(heading)
+        candidate = match.group(1) if match else heading
+    if candidate is None:
+        candidate = task_path.stem
+    cleaned = clean_source(candidate)
+    if not cleaned:
+        return None
+    # Key refusal (D24) without printing anything. A broken provider config
+    # cannot be loaded here; the launch itself fails closed on it elsewhere.
+    try:
+        keys = _provider_key_values(load_providers())
+    except Exception:
+        keys = []
+    for value in (candidate, cleaned):
+        if any(key in value for key in keys):
+            return None
+    return cleaned
 
 
 @dataclass(frozen=True)
