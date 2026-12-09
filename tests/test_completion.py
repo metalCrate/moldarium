@@ -82,7 +82,7 @@ def test_invalid_use(sync, monkeypatch):
 
 def test_cli(project_root, run_cli):
     env = {completion.ID_ENV: ID, completion.TASK_ENV: "T.md"}
-    proc = run_cli(["wait", ID, "--timeout", "0"], project_root)
+    proc = run_cli(["wait", ID, "--timeout", "0.01"], project_root)
     assert proc.returncode == 1 and b"No report yet" in proc.stdout
     assert run_cli(["finish", "Fertig \u2713"], project_root, env=env).returncode == 0
     proc = run_cli(["wait", ID], project_root)

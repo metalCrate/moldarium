@@ -504,6 +504,39 @@ class TestClaudeEnv:
             assert env[var] == "qwen4-max"
         assert env["AGENT_SYNC_DELEGATED"] == "1"
 
+    def test_third_party_env_drops_secrets(self, monkeypatch, home):
+        for k in ("GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "OTHER_API_KEY",
+                  "MY_PASSWORD", "QWENCLOUD_API_KEY"):
+            monkeypatch.setenv(k, "leak")
+        monkeypatch.setenv("PATH", "keep-path")
+        monkeypatch.setenv("AUTHOR_NAME", "keep")
+        provider = {"base_url": BASE_URL, "profile": "~/.claude-qwen",
+                    "key_env": "QWENCLOUD_API_KEY"}
+        env = delegate.build_claude_env(provider, "qwen4-max", FAKE_KEY)
+        assert env["QWENCLOUD_API_KEY"] == "leak"  # the route's own key
+        for k in ("GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "OTHER_API_KEY",
+                  "MY_PASSWORD"):
+            assert k not in env
+        assert env["PATH"] == "keep-path"
+        assert env["AUTHOR_NAME"] == "keep"
+        native = delegate.build_claude_env({"native": True}, "opus", None)
+        assert native["GITHUB_TOKEN"] == "leak"
+        # The user's own main session keeps its environment.
+        main = delegate.build_claude_env(provider, "qwen4-max", FAKE_KEY, delegated=False)
+        assert main["GITHUB_TOKEN"] == "leak"
+
+    def test_secret_filter_names(self):
+        leak = ("PGPASSWORD", "MYSQL_PWD", "DB_PASS", "KAGGLE_KEY", "CI_JOB_JWT",
+                "HTTP_AUTHORIZATION", "GIT_CONFIG_VALUE_0", "AWS_SESSION_TOKEN",
+                "GITHUB_TOKEN")
+        keep = ("PATH", "AUTHORITY", "AUTHOR_NAME", "SSH_AUTH_SOCK", "GPG_TTY",
+                "AWS_PROFILE", "AWS_REGION", "GOOGLE_CLOUD_PROJECT", "HTTPS_PROXY",
+                "KEYBOARD", "PASSENGER", "SYSTEMROOT")
+        for name in leak:
+            assert delegate._is_secret_name(name), name
+        for name in keep:
+            assert not delegate._is_secret_name(name), name
+
     def test_nested_delegation_refused(self, monkeypatch, proj):
         monkeypatch.setenv("AGENT_SYNC_DELEGATED", "1")
         task = proj / "Docs" / "Tasks" / "TASK-TEST.md"

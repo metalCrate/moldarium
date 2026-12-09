@@ -1201,3 +1201,155 @@ class TestMcpInstallCli:
         assert "JSON" in text
         assert "Traceback" not in text
         assert path.read_bytes() == bad
+
+
+# ---------------------------------------------------------------------------
+# FIX-002: the hook file and the recorded opt-out must not diverge
+# ---------------------------------------------------------------------------
+
+
+def _fail_write(monkeypatch, target):
+    """Make ``_atomic_write`` raise OSError only for *target* (a locked or
+    read-only file), leaving every other write -- notably the opt-out -- real."""
+    real = installer._atomic_write
+    target = Path(target)
+
+    def fake(path, settings):
+        if Path(path) == target:
+            raise OSError("simulated locked/read-only file")
+        return real(path, settings)
+
+    monkeypatch.setattr(installer, "_atomic_write", fake)
+
+
+class TestOptOutOrdering:
+    def test_uninstall_malformed_opt_out_leaves_hooks_untouched(self, setup_proj):
+        from agent_sync.errors import AgentSyncError
+
+        root = setup_proj.resolve()
+        installer.install(root)
+        path = installer.settings_path(root)
+        before = path.read_bytes()
+        opt_out = installer._hooks_opt_out_path(root)
+        opt_out.parent.mkdir(parents=True, exist_ok=True)
+        opt_out.write_text("{broken", encoding="utf-8")
+        with pytest.raises(AgentSyncError):
+            installer.uninstall(root)
+        assert path.read_bytes() == before  # hooks never removed
+        for event in installer.EVENTS:
+            assert len(our_entries(settings_of(root), event)) == 1
+        # A later startup cannot read the opt-out either: it installs nothing
+        # and the hook file is still exactly what it was (nothing to re-add).
+        result = installer.ensure_startup_setup(root)
+        assert result["status"] == "failed"
+        assert path.read_bytes() == before
+
+    def test_uninstall_locked_opt_out_leaves_hooks_untouched(self, setup_proj, monkeypatch):
+        from agent_sync.errors import AgentSyncError
+
+        root = setup_proj.resolve()
+        installer.install(root)
+        path = installer.settings_path(root)
+        before = path.read_bytes()
+
+        def boom(*a, **k):
+            raise OSError("simulated locked setup_opt_out.json")
+
+        real = installer.set_setup_opt_out
+        monkeypatch.setattr(installer, "set_setup_opt_out", boom)
+        with pytest.raises(AgentSyncError):
+            installer.uninstall(root)
+        assert path.read_bytes() == before
+        monkeypatch.setattr(installer, "set_setup_opt_out", real)
+        # The choice was never recorded and the hooks were never removed, so
+        # startup's idempotent merge rewrites nothing: hooks are not re-added.
+        installer.ensure_startup_setup(root)
+        assert path.read_bytes() == before
+        for event in installer.EVENTS:
+            assert len(our_entries(settings_of(root), event)) == 1
+
+    def test_install_locked_opt_out_leaves_hooks_untouched(self, setup_proj, monkeypatch):
+        from agent_sync.errors import AgentSyncError
+
+        root = setup_proj.resolve()
+
+        def boom(*a, **k):
+            raise OSError("simulated locked setup_opt_out.json")
+
+        monkeypatch.setattr(installer, "set_setup_opt_out", boom)
+        with pytest.raises(AgentSyncError):
+            installer.install(root)
+        assert not installer.settings_path(root).exists()
+
+    def test_install_write_failure_restores_opt_out(self, setup_proj, monkeypatch):
+        from agent_sync.errors import AgentSyncError
+
+        root = setup_proj.resolve()
+        opt_out = installer._hooks_opt_out_path(root)
+        installer.set_setup_opt_out(opt_out, "claude", True)  # previously uninstalled
+        _fail_write(monkeypatch, installer.settings_path(root))
+        with pytest.raises(AgentSyncError):
+            installer.install(root)
+        # The opt-out is restored, so startup does not silently install hooks
+        # the explicit install reported as failed.
+        assert "claude" in installer._read_opt_out(opt_out)
+        assert not installer.settings_path(root).exists()
+        # The fake write only fails for the claude settings path; startup skips
+        # the opted-out claude client and still installs agy normally.
+        installer.ensure_startup_setup(root)
+        assert not installer.settings_path(root).exists()
+
+    def test_uninstall_write_failure_restores_opt_out(self, setup_proj, monkeypatch):
+        from agent_sync.errors import AgentSyncError
+
+        root = setup_proj.resolve()
+        installer.install(root)
+        path = installer.settings_path(root)
+        before = path.read_bytes()
+        opt_out = installer._hooks_opt_out_path(root)
+        _fail_write(monkeypatch, path)
+        with pytest.raises(AgentSyncError):
+            installer.uninstall(root)
+        assert path.read_bytes() == before  # hooks still installed
+        assert not opt_out.exists()  # choice rolled back: no divergence
+
+
+class TestRemoveOursEmptyContainers:
+    """FIX-002: pre-existing empty containers are user-owned and survive."""
+
+    def test_pre_existing_empty_event_list_survives(self):
+        settings = {"hooks": {"Stop": []}}
+        assert installer._remove_ours(settings) == settings
+
+    def test_pre_existing_empty_hooks_object_survives(self):
+        settings = {"hooks": {}}
+        assert installer._remove_ours(settings) == settings
+
+    def test_empty_event_survives_while_our_other_event_is_removed(self):
+        settings = {
+            "hooks": {
+                "Stop": [],
+                "SessionStart": [{"hooks": [installer._entry("py", "SessionStart")]}],
+            }
+        }
+        assert installer._remove_ours(settings) == {"hooks": {"Stop": []}}
+
+    def test_hooks_object_removed_only_when_we_emptied_it(self):
+        settings = {
+            "hooks": {"Stop": [{"hooks": [installer._entry("py", "Stop")]}]}
+        }
+        assert installer._remove_ours(settings) == {}
+
+    def test_uninstall_preserves_user_empty_containers(self, setup_proj):
+        root = setup_proj.resolve()
+        installer.install(root)
+        path = installer.settings_path(root)
+        settings = settings_of(root)
+        settings["hooks"]["Stop"] = []  # a user-owned empty list
+        settings["hooks"]["UserPromptSubmit"] = []  # another, ours removed
+        path.write_text(json.dumps(settings), encoding="utf-8")
+        installer.uninstall(root)
+        after = settings_of(root)
+        assert after["hooks"]["Stop"] == []
+        assert after["hooks"]["UserPromptSubmit"] == []
+        assert not our_entries(after, "SessionStart")

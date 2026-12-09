@@ -514,6 +514,47 @@ class _WebLockDiscovery:
         return states
 
 
+def _backfill_reports(
+    root: Path,
+    db_path: Path,
+    rows: list[dict],
+    reviews_by_id: dict[str, review.ReviewRecord],
+) -> None:
+    """Per-delegation lookup for rows whose report fell outside the newest
+    ``WEB_SECTION_LIMIT`` completions (the windowed read is global, so an
+    older delegation would otherwise read "No report yet."). Bounded: only
+    rows without a report, at most ``WEB_SECTION_LIMIT`` of them, each one
+    ``events_referencing`` read. Best effort; any error leaves the row as is."""
+    missing = [row for row in rows if row.get("report") is None][:WEB_SECTION_LIMIT]
+    if not missing:
+        return
+    sync = None
+    try:
+        sync = _open_readonly_at(root, db_path)
+        for row in missing:
+            events = sync.events_referencing(
+                f"delegation:{row['id']}", event_type="task_completed", limit=WEB_SECTION_LIMIT
+            )
+            if not events:
+                continue
+            found = _reports_by_delegation(list(reversed(events))).get(row["id"], [])
+            if not found:
+                continue
+            fixed = _delegation_rows({row["id"]: row["state"]}, {row["id"]: found})[0]
+            row.update(task=fixed["task"], report=fixed["report"],
+                       report_count=fixed["report_count"])
+            event_id = (fixed["report"] or {}).get("event_id")
+            if isinstance(event_id, int):
+                record = _latest_review_for(sync, event_id)
+                if record is not None:
+                    reviews_by_id.setdefault(row["id"], record)
+    except (DatabaseError, sqlite3.Error, OSError, ValueError, TypeError, KeyError):
+        return
+    finally:
+        if sync is not None:
+            sync.close()
+
+
 def _web_delegations(
     db_path: Path,
     reports_by_id: dict[str, list[dict]],
@@ -893,6 +934,7 @@ def _web_entry(entry: dict, key: str) -> dict:
         "id": key,
         "root": entry["root"],
         "roots": entry["roots"],
+        "database": entry.get("database"),
         "db_status": entry["db_status"],
         "error": entry["error"],
         "revision": entry["revision"],
@@ -987,6 +1029,8 @@ def _web_project_snapshot(
         else None
     )
     entry["delegations"] = _web_delegations(db_path, reports_by_id, lock_cache)
+    if entry["db_status"] == "ok":
+        _backfill_reports(root, db_path, entry["delegations"], reviews_by_id)
     _attach_reviews(entry["delegations"], reviews_by_id)
     return entry
 

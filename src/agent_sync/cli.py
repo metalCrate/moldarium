@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -1245,7 +1246,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         elif args.command == "publish":
             if args.as_user and args.session:
                 raise UsageError("--as-user cannot be combined with --session")
-            if args.type is not None or args.summary is not None or args.files:
+            if (
+                args.type is not None or args.summary is not None or args.files
+                or args.details is not None or args.system is not None
+            ):
                 if args.file is not None:
                     raise UsageError(
                         "publish: use either FILE or --type/--summary, not both"
@@ -1309,6 +1313,13 @@ def _dispatch(args: argparse.Namespace) -> int:
         elif args.command == "wait":
             from . import completion
 
+            # NaN/inf would never satisfy elapsed >= timeout; 0 and negatives
+            # are not a wait. The default stays 240 minutes (the documented
+            # 4 hours); like the MCP schema, only finite positive values pass.
+            if not math.isfinite(args.timeout * 60) or args.timeout <= 0:
+                raise UsageError(
+                    "wait: --timeout must be a positive number of minutes"
+                )
             outcome, event = completion.wait(
                 sync, args.delegation, since=args.since, timeout=args.timeout * 60
             )

@@ -567,6 +567,34 @@ def find_key(key_env: str) -> str | None:
     return None
 
 
+# Variables a third-party provider must never inherit: anything that looks like
+# a credential. Matched on the upper-cased name; a delegated agent's Bash tool
+# can read its whole environment and its output goes to the provider.
+_SECRET_NAME_RE = re.compile(
+    r"TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|PRIVATE_?KEY|"
+    r"(?:^|_)(?:PWD|PASS|JWT|AUTH|AUTHORIZATION|COOKIE|API_?KEY|ACCESS_?KEY|"
+    r"SESSION_?KEY|KEY)(?:$|_)"
+)
+# Provider-prefixed names are secret unless they name a non-secret setting.
+_NON_SECRET_RE = re.compile(
+    r"_(?:REGION|DEFAULT_REGION|PROFILE|PROJECT|HOST|REPOSITORY|HOME|ENDPOINT(?:_URL)?|"
+    r"CONFIG_DIR|CONFIG_FILE|TTY|AGENT_INFO|AGENT_PID|AUTH_SOCK)$"
+)
+_SECRET_PREFIXES = ("AWS_", "AZURE_", "GCP_", "GOOGLE_", "GITHUB_", "GH_",
+                    "NPM_", "OPENAI_", "GEMINI_", "DASHSCOPE_", "DEEPSEEK_",
+                    "QWEN", "HF_", "GIT_CONFIG_")
+# Names that match the patterns above but are harmless and needed.
+_SECRET_EXEMPT: set[str] = set()
+
+
+def _is_secret_name(upper: str) -> bool:
+    if upper in _SECRET_EXEMPT:
+        return False
+    if _NON_SECRET_RE.search(upper):
+        return False
+    return bool(_SECRET_NAME_RE.search(upper)) or upper.startswith(_SECRET_PREFIXES)
+
+
 def build_claude_env(
     provider: dict, model: str, key: str | None, delegated: bool = True
 ) -> dict:
@@ -577,7 +605,16 @@ def build_claude_env(
     for name, value in os.environ.items():
         upper = name.upper()
         keep = upper in {"CLAUDE_CODE_GIT_BASH_PATH", DISABLE_WEB_SEARCH_ENV}
+        # The route's own key is the one credential the provider may see.
+        keep = keep or upper == str(provider.get("key_env") or "").upper()
         if keep or not upper.startswith(("ANTHROPIC_", "CLAUDE", "AGENT_SYNC_")):
+            if (
+                not keep
+                and delegated
+                and not provider.get("native")
+                and _is_secret_name(upper)
+            ):
+                continue
             env[name] = value
     if delegated:
         env["AGENT_SYNC_DELEGATED"] = "1"

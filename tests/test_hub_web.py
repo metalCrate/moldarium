@@ -211,7 +211,7 @@ def test_events_referencing_matches_whole_element(sync):
 # ---------------------------------------------------------------------------
 
 CONTRACT_KEYS = {
-    "id", "root", "roots", "db_status", "error", "revision",
+    "id", "root", "roots", "database", "db_status", "error", "revision",
     "sessions", "delegations", "activity",
 }
 
@@ -360,6 +360,26 @@ def test_overview_live_delegation_ranks_first_when_bounded(sync, project_root):
     assert len(delegations) == 24
     assert delegations[0]["id"] == live
     assert delegations[0]["state"] == "started_lock_held"
+
+
+def test_overview_old_delegation_keeps_its_report(sync, project_root):
+    old = completion.new_id()
+    sync.publish_event({
+        "type": "task_completed", "summary": "old report",
+        "references": [f"delegation:{old}"],
+    }, author_kind="user")
+    for i in range(30):  # push the old report out of the newest-24 window
+        sync.publish_event({
+            "type": "task_completed", "summary": f"report {i}",
+            "references": [f"delegation:{i + 1:012x}"],
+        }, author_kind="user")
+    with completion.running(project_root, old):
+        project = hub.web_overview([project_root])["projects"][0]
+    row = next(d for d in project["delegations"] if d["id"] == old)
+    assert row["report"] is not None
+    assert row["report"]["summary"] == "old report"
+    assert row["report_count"] == 1
+    assert project["database"]
 
 
 # ---------------------------------------------------------------------------

@@ -34,7 +34,9 @@ START_GRACE = 60  # seconds for a new window to start
 _ID_RE = re.compile(r"[0-9a-f]{12}")
 # The canonical declaration: one top-level line, no Markdown markup. Anchored
 # at column 0 so prose mentions, list items and indented examples do not count.
-_HANDOFF_DECL_RE = re.compile(r"^Expected handoff:[ \t]*(.+?)[ \t]*$")
+# The path must start with a non-whitespace character: "Expected handoff: "
+# (trailing whitespace only) is an empty declaration, i.e. no declaration.
+_HANDOFF_DECL_RE = re.compile(r"^Expected handoff:[ \t]*(\S.*?)[ \t]*$")
 
 
 def new_id() -> str:
