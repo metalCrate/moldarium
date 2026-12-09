@@ -5,3 +5,6 @@ __pycache__/
 dist/
 *.egg-info/
 .agent-sync/runtime/
+
+# Machine-specific agent hook config (absolute interpreter path)
+.agents/hooks.json
