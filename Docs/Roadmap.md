@@ -60,6 +60,8 @@ binding.
 | Blocked delegated runs are logged as `task_completed`. | `done` | TASK-051 + CLI `--blocked`: `completion.finish(..., blocked=True)` tags `outcome:blocked` (waking `wait`) and is surfaced as `blocked` in `hub.py` and `metrics.py`. |
 | `agent-sync start --model <route>` passes the route name to Claude as a model name. | `done` | TASK-051: `main_session.py` resolves routes through `delegate._resolve_route` and rejects unavailable routes. |
 | Git worktrees of one repository overwrite each other's `setup_cache.json` entries. | `done` | TASK-051: `installer.py` keys `setup_cache.json` (format 2) by normalized resolved worktree root. |
+| `delegate.py` `_NON_SECRET_RE` exempts `AUTH_SOCK` / `AGENT_INFO`, passing `SSH_AUTH_SOCK` / `GPG_AGENT_INFO` into third-party sessions. | `planned` | Remove `AUTH_SOCK` / `AGENT_INFO` / `AGENT_PID` from `_NON_SECRET_RE` (or scrub by default with explicit opt-in). |
+| `knowledge.py` `_record()` loads all current records and re-hashes all anchored files even for a single-ID `get_knowledge()`. | `planned` | Add a single-record fast path in `_Derived` / `_record` for `get_knowledge(id)`. |
 
 Test limitations, not product bugs: the symlink-escape test is skipped on
 Windows without symlink privilege, and a few wall-clock benchmark tests can
