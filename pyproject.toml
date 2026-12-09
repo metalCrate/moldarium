@@ -9,6 +9,9 @@ description = "Local-first, provider-agnostic project knowledge and synchronizat
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+dev = ["pytest", "pytest-xdist"]
+
 [project.scripts]
 agent-sync = "agent_sync.cli:main"
 

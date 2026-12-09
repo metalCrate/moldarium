@@ -35,6 +35,11 @@ they never break a session (every failure exits 0 and is logged).
 `agent-sync hooks uninstall` removes them. `agent-sync guide` documents all
 commands.
 
+Development: `pip install -e ".[dev]"` adds pytest and pytest-xdist (test
+tooling only; the runtime stays standard library). Run the suite in parallel
+with `python -m pytest -n 8` (about 3 minutes, versus about 9 serially). A few
+wall-clock benchmark tests can fail under parallel load; rerun them serially.
+
 ## Quick start
 
 ```
