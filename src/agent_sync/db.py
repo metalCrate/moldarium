@@ -179,11 +179,17 @@ _M5: list[str] = [
 MIGRATIONS: list[list[str]] = [_M1, _M2, _M3, _M4, _M5]
 
 
-def connect(db_path: Path) -> sqlite3.Connection:
+def connect(db_path: Path, *, create: bool = True) -> sqlite3.Connection:
     """Open (creating if needed) the database with WAL, FKs and busy timeout."""
     db_path = Path(db_path)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    if create:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        target = str(db_path)
+    else:
+        target = db_path.absolute().as_uri() + "?mode=rw"
+    conn = sqlite3.connect(
+        target, uri=not create, timeout=5.0, isolation_level=None,
+    )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 5000")
     _enable_wal(conn)

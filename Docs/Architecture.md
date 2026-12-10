@@ -107,3 +107,13 @@ report. Project-wide knowledge and the existing snapshot budget still apply.
 **D36. Handoff promotion and dedup.** `agent-sync knowledge promote PATH` deterministically extracts candidate knowledge items from a handoff's `## Knowledge to record` section (no LLM extraction), deduplicates exact normalized statements against active records, and surfaces similar records from the derived index (D34). By default it is a read-only dry run; `--apply` writes non-duplicate candidates as `status="proposed"` with the handoff path in `evidence`, never `accepted` (D10) and never modifying existing accepted records.
 
 **D37. Content-hash evidence anchors.** When a knowledge revision is written with listed `files`, AgentSync records each readable file's current scanner digest (`sha256:` or `stat:`) in `knowledge_anchors(knowledge_id, revision, path, digest, recorded_at_event)`. On read, when a project root is available, readable anchored files are re-hashed; if any digest differs from the anchored digest, the derived review flags (D18) include `anchor_changed`. Unreadable files keep their last known state (D14). Anchors never modify the record on read.
+
+**D38. Moldarium compatibility and project-bound MCP.** The `moldarium` entry
+point uses the same package, project discovery and SQLite files as `agent-sync`.
+The legacy stdio endpoint keeps its original tools. The Moldarium endpoint
+exposes status, bounded event history and the D35 tools. Binding it to an
+initialized project at startup enables agent-attributed session, event and
+knowledge writes through the existing core. Tool arguments cannot select a
+different project on a bound endpoint. Initialization, schema migrations and
+user acceptance remain explicit administrative operations. The local database
+override remains a setting controlled by the process owner.

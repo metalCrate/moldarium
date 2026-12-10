@@ -76,28 +76,28 @@
       "id": "codex-skill-install",
       "question": "Which command installs the Codex delegation skill?",
       "query": "skill install --agent codex .agents/skills",
-      "answer_doc": "README.md",
+      "answer_doc": "Docs/Technical-reference.md",
       "must_contain": ["agent-sync skill install --agent codex"]
     },
     {
       "id": "long-wait-config",
       "question": "What timeout pair does the long-wait MCP configuration use?",
       "query": "long-wait 59-minute server wait 60-minute Codex tool timeout",
-      "answer_doc": "README.md",
-      "must_contain": ["59-minute server wait", "60-minute Codex tool timeout"]
+      "answer_doc": "Docs/Technical-reference.md",
+      "must_contain": ["59-minute server wait", "60-minute client tool"]
     },
     {
       "id": "hub-token",
       "question": "How does the hub protect its data API?",
       "query": "hub access token fragment header loopback",
-      "answer_doc": "README.md",
+      "answer_doc": "Docs/Technical-reference.md",
       "must_contain": ["access token in its fragment", "header"]
     },
     {
       "id": "session-limit",
       "question": "How many qwencloud sessions may run at once?",
       "query": "max_sessions qwencloud 3 sessions wait slot",
-      "answer_doc": "README.md",
+      "answer_doc": "Docs/Technical-reference.md",
       "must_contain": ["At most 3", "max_sessions"]
     },
     {

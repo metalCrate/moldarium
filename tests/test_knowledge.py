@@ -1156,7 +1156,7 @@ class TestExportImport:
         "mutate",
         [
             lambda d: d.update(bogus=1),
-            lambda d: d.update(schema_version=2),
+            lambda d: d.update(schema_version=3),
             lambda d: d.update(records="nope"),
             lambda d: d["records"].append(d["records"][0]),  # duplicate id
             lambda d: d["records"][0].update(id="Bad Id"),
@@ -1164,6 +1164,13 @@ class TestExportImport:
             lambda d: d["records"][0]["revisions"].reverse(),  # out of order
             lambda d: d["records"][0]["revisions"][0].update(revision=2),
             lambda d: d["records"][0]["revisions"][0].update(bogus=1),
+            lambda d: d["records"][-1]["revisions"][-1].pop("anchors"),
+            lambda d: d["records"][-1]["revisions"][-1].update(
+                files=["a.py"], anchors=[{"path": "../a.py", "digest": "sha256:" + "a" * 64}]),
+            lambda d: d["records"][-1]["revisions"][-1].update(
+                files=["a.py"], anchors=[{"path": "a.py", "digest": "invalid"}]),
+            lambda d: d["records"][-1]["revisions"][-1].update(
+                files=["a.py"], anchors=[{"path": "a.py", "digest": "sha256:" + "a" * 64}] * 2),
             lambda d: d["records"][0]["revisions"][0].update(status="observed", evidence=[]),
             lambda d: d["records"][0]["revisions"][0].update(contradicts=["no.such"]),
             lambda d: d["records"][0]["revisions"][0].update(contradicts=["a.one"]),
@@ -1212,7 +1219,7 @@ class TestExportImport:
     def test_export_empty_store(self, sync, tmp_path):
         path = sync.export_knowledge()
         assert json.loads(path.read_text(encoding="utf-8")) == {
-            "schema_version": 1, "records": []
+            "schema_version": 2, "records": []
         }
         fresh = tmp_path / "fresh"
         with AgentSync.init(fresh) as sync2:
@@ -1824,7 +1831,32 @@ class TestAnchors:
         ]
         assert conflicts[0].b.review_reasons == []
 
-    def test_import_does_not_reanchor(self, sync, sessions, tmp_path):
+    @pytest.mark.parametrize("destination_content", ["original", "different content", None])
+    def test_import_preserves_original_anchors(self, sync, sessions, tmp_path, destination_content):
+        source = make_file(sync.root, "src/a.py", "earlier")
+        make_file(sync.root, "src/b.py", "second cited file")
+        draft = record(id="a.one", status="observed", evidence=["e"],
+                       files=["src/a.py", "src/b.py", "src/missing.py"])
+        put(sync, draft, 0, session_id="s1")
+        source.write_text("original", encoding="utf-8")
+        put(sync, draft, 1, session_id="s1")
+        anchors = [tuple(row)[:3] for row in anchor_rows(sync, "a.one")]
+        assert len(anchors) == 4 and anchors[0][2] != anchors[2][2]
+        path = sync.export_knowledge()
+        fresh = tmp_path / "fresh"
+        with AgentSync.init(fresh) as sync2:
+            if destination_content is not None:
+                make_file(fresh, "src/a.py", destination_content)
+            make_file(fresh, "src/b.py", "second cited file")
+            assert sync2.import_knowledge(path) == 2
+            assert [tuple(row)[:3] for row in anchor_rows(sync2, "a.one")] == anchors
+            assert sync2.export_knowledge().read_bytes() == path.read_bytes()
+            review = [] if destination_content == "original" else [
+                {"reason": "anchor_changed", "paths": ["src/a.py"]},
+            ]
+            assert sync2.get_knowledge("a.one").review_reasons == review
+
+    def test_legacy_import_has_no_anchors_and_does_not_reanchor(self, sync, sessions, tmp_path):
         make_file(sync.root, "src/a.py", "original")
         put(
             sync,
@@ -1832,12 +1864,15 @@ class TestAnchors:
                    files=["src/a.py"]),
             0, session_id="s1",
         )
-        path = sync.export_knowledge()
+        document = json.loads(sync.export_knowledge().read_bytes())
+        document["schema_version"] = 1
+        del document["records"][0]["revisions"][0]["anchors"]
+        path = tmp_path / "legacy.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
         fresh = tmp_path / "fresh"
         with AgentSync.init(fresh) as sync2:
             make_file(fresh, "src/a.py", "different content")
             assert sync2.import_knowledge(path) == 1
-            # Import preserves history; it does not anchor current files.
             assert anchor_rows(sync2, "a.one") == []
             assert sync2.get_knowledge("a.one").review_reasons == []
 

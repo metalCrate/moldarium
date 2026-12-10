@@ -712,6 +712,20 @@ def _json_request(srv, path, headers=None, with_token=True):
     return status, response_headers, json.loads(body.decode("utf-8"))
 
 
+def test_bookkeeping_hub_serves_history_with_prompt_relay_disabled(project_root):
+    with hub_web.HubServer([project_root], prompt_relay=False) as srv:
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            assert srv.heartbeat is None
+            assert _json_request(srv, "/api/overview")[0] == 200
+            assert _json_request(srv, "/api/prompts")[2] == {"items": []}
+            assert _request(srv, "POST", "/api/prompts/answer")[0] == 405
+        finally:
+            srv.shutdown()
+            thread.join(5)
+
+
 def test_server_binds_loopback_and_serves_overview(server, project_root):
     assert server.server_address[0] == "127.0.0.1"
     with AgentSync.open(project_root) as sync:
@@ -1282,6 +1296,7 @@ document.createElement = (tag) => new FakeElement(tag);
 document.getElementById = (id) => byId[id] || null;
 document.querySelectorAll = (selector) =>
   String(selector).indexOf("history-tabs") >= 0 ? tabs : [];
+document.querySelector = (selector) => document.querySelectorAll(selector)[0] || null;
 
 const window = {
   location: { hash: "" },
@@ -1718,6 +1733,7 @@ document.createElement = (tag) => new FakeElement(tag);
 document.getElementById = (id) => byId[id] || null;
 document.querySelectorAll = (selector) =>
   String(selector).indexOf("history-tabs") >= 0 ? tabs : [];
+document.querySelector = (selector) => document.querySelectorAll(selector)[0] || null;
 const window = {
   location: { hash: "" },
   listeners: Object.create(null),

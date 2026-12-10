@@ -1,7 +1,7 @@
 """Offline knowledge-retrieval baseline eval (KNOWLEDGE-001 Phase 0).
 
 Twenty fixed questions whose ground-truth answers live in current project
-documents (``Docs/Architecture.md``, ``AGENTS.md``, ``README.md`` and the
+documents (``Docs/Architecture.md``, ``AGENTS.md``, the technical reference and the
 current Docs tree). The baseline is a plain case-insensitive substring count
 over a fixed document set: each query term is counted in each document, the
 documents are ranked by the summed count, and a question scores a hit when
@@ -35,7 +35,7 @@ EXPECTED_QUESTIONS = 20
 # a wider tree, which is measured separately.
 DOCS = (
     "AGENTS.md",
-    "README.md",
+    "Docs/Technical-reference.md",
     "Docs/Architecture.md",
     "Docs/Roadmap.md",
     "Docs/Tasks/TEMPLATE.md",

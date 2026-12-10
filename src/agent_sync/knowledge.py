@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import tempfile
 from pathlib import Path
@@ -585,6 +586,7 @@ def _revision_export(row) -> dict:
             "session_id": row["author_session_id"],
         },
         "timestamp": row["timestamp"],
+        "anchors": [],
     }
 
 
@@ -596,14 +598,23 @@ def export_knowledge(conn, root: Path) -> Path:
     export -> import -> export byte-identity guarantee.
     """
     rows = conn.execute(
-        "SELECT * FROM knowledge_revisions ORDER BY knowledge_id, revision"
-    ).fetchall()
+        "SELECT kr.*, a.path AS anchor_path, a.digest AS anchor_digest "
+        "FROM knowledge_revisions kr LEFT JOIN knowledge_anchors a "
+        "ON a.knowledge_id = kr.knowledge_id AND a.revision = kr.revision "
+        "ORDER BY kr.knowledge_id, kr.revision, a.path"
+    )
     records: list[dict] = []
     for row in rows:
         if not records or records[-1]["id"] != row["knowledge_id"]:
             records.append({"id": row["knowledge_id"], "revisions": []})
-        records[-1]["revisions"].append(_revision_export(row))
-    document = {"schema_version": 1, "records": records}
+        revisions = records[-1]["revisions"]
+        if not revisions or revisions[-1]["revision"] != row["revision"]:
+            revisions.append(_revision_export(row))
+        if row["anchor_path"] is not None:
+            revisions[-1]["anchors"].append({
+                "path": row["anchor_path"], "digest": row["anchor_digest"],
+            })
+    document = {"schema_version": 2, "records": records}
     text = json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
 
     out = Path(root) / ".agent-sync" / "export" / "records.json"
@@ -655,6 +666,27 @@ def _validate_import_author(value, knowledge_id: str, revision: int) -> Author:
     )
 
 
+_ANCHOR_DIGEST = re.compile(r"(?:sha256:[0-9a-f]{64}|stat:[0-9]+:-?[0-9]+)")
+
+
+def _validate_import_anchors(value, files: list[str], where: str) -> list[tuple[str, str]]:
+    field = "import.records.revisions.anchors"
+    if not isinstance(value, list):
+        raise ValidationError(field, "must be a list" + where)
+    cited = set(files)
+    anchors = {}
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {"path", "digest"}:
+            raise ValidationError(field, "each anchor requires path and digest" + where)
+        path, digest = item["path"], item["digest"]
+        if not isinstance(path, str) or path not in cited or path in anchors:
+            raise ValidationError(f"{field}.path", "must be a unique cited file" + where)
+        if not isinstance(digest, str) or not _ANCHOR_DIGEST.fullmatch(digest):
+            raise ValidationError(f"{field}.digest", "invalid file fingerprint" + where)
+        anchors[path] = digest
+    return list(anchors.items())
+
+
 def _validate_import(data) -> list[tuple]:
     """Validate the WHOLE file before anything is written.
 
@@ -669,8 +701,9 @@ def _validate_import(data) -> list[tuple]:
     for key in data:
         if key not in ("schema_version", "records"):
             raise ValidationError(f"import.{key}", "unknown field")
-    if not is_int(data.get("schema_version")) or data["schema_version"] != 1:
-        raise ValidationError("import.schema_version", "must be 1")
+    version = data.get("schema_version")
+    if not is_int(version) or version not in (1, 2):
+        raise ValidationError("import.schema_version", "must be 1 or 2")
     records = data.get("records")
     if not isinstance(records, list):
         raise ValidationError("import.records", "must be a list")
@@ -714,6 +747,7 @@ def _validate_import(data) -> list[tuple]:
                 key: value
                 for key, value in revision.items()
                 if key not in ("revision", "author", "timestamp", "id")
+                and not (key == "anchors" and version == 2)
                 # Exported null optionals mean "absent"; put input is strict.
                 and not (
                     key in ("system", "rationale", "superseded_by") and value is None
@@ -730,9 +764,13 @@ def _validate_import(data) -> list[tuple]:
                     "import.records.revisions.timestamp",
                     "required non-blank string" + where,
                 )
-            entries.append((knowledge_id, number, normalized, author, timestamp))
+            anchors = (
+                _validate_import_anchors(revision.get("anchors"), normalized["files"], where)
+                if version == 2 else []
+            )
+            entries.append((knowledge_id, number, normalized, author, timestamp, anchors))
 
-    for knowledge_id, _number, normalized, _author, _timestamp in entries:
+    for knowledge_id, _number, normalized, _author, _timestamp, _anchors in entries:
         for target in normalized["contradicts"]:
             if target not in seen:
                 raise ValidationError(
@@ -751,7 +789,8 @@ def _validate_import(data) -> list[tuple]:
 def import_knowledge(conn, path: Path) -> int:
     """Import an export into a store with no knowledge records.
 
-    Preserves revision numbers, content, original authors and timestamps.
+    Preserves revision numbers, content, original authors, timestamps, and
+    version 2 file fingerprints without reading the destination files.
     Creates ONE ``knowledge_updated`` event authored by ``user``; every
     imported revision references it. Returns the number of revisions.
     """
@@ -800,7 +839,8 @@ def import_knowledge(conn, path: Path) -> int:
         event_row = _insert_event_row(
             conn, event_input, Author(kind="user"), canonical_content(event_input)
         )
-        for knowledge_id, number, normalized, author, timestamp in entries:
+        event_id = event_row["event_id"]
+        for knowledge_id, number, normalized, author, timestamp, anchors in entries:
             _insert_revision(
                 conn,
                 knowledge_id,
@@ -808,7 +848,12 @@ def import_knowledge(conn, path: Path) -> int:
                 normalized,
                 author,
                 timestamp,
-                event_row["event_id"],
+                event_id,
                 canonical_content(normalized),
+            )
+            conn.executemany(
+                "INSERT INTO knowledge_anchors (knowledge_id, revision, "
+                "path, digest, recorded_at_event) VALUES (?, ?, ?, ?, ?)",
+                ((knowledge_id, number, file, digest, event_id) for file, digest in anchors),
             )
     return total

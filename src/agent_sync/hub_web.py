@@ -398,6 +398,9 @@ class _HubHandler(BaseHTTPRequestHandler):
         return seen
 
     def _api_prompts(self) -> None:
+        if self.server.heartbeat is None:
+            self._send_json(200, {"items": []})
+            return
         try:
             items = prompts.list_pending(self._prompt_roots())
         except (AgentSyncError, sqlite3.Error, OSError, ValueError) as exc:
@@ -409,7 +412,7 @@ class _HubHandler(BaseHTTPRequestHandler):
         if not self._guard():
             return
         path = urlsplit(self.path).path if len(self.path) <= MAX_URI_CHARS else ""
-        if path != "/api/prompts/answer":
+        if path != "/api/prompts/answer" or self.server.heartbeat is None:
             self._reject_method(guarded=True)
             return
         if not self._token_ok():
@@ -490,7 +493,7 @@ class HubServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(self, roots, port: int = 0) -> None:
+    def __init__(self, roots, port: int = 0, *, prompt_relay: bool = True) -> None:
         self.roots = list(roots)
         self.cache: dict | None = {}
         self._overview_lock = threading.Lock()
@@ -498,7 +501,7 @@ class HubServer(ThreadingHTTPServer):
         # never sent in a request URL, never logged, never in a response.
         self.token = secrets.token_urlsafe(32)
         # Before the bind: a failed bind calls server_close().
-        self.heartbeat = prompts.Heartbeat()
+        self.heartbeat = prompts.Heartbeat() if prompt_relay else None
         super().__init__(("127.0.0.1", port), _HubHandler)
 
     def overview(self) -> dict:
@@ -506,7 +509,8 @@ class HubServer(ThreadingHTTPServer):
             return hub.web_overview(self.roots, cache=self.cache)
 
     def server_close(self) -> None:
-        self.heartbeat.stop()
+        if self.heartbeat is not None:
+            self.heartbeat.stop()
         super().server_close()
         with self._overview_lock:
             cache, self.cache = self.cache, None
@@ -519,20 +523,23 @@ class HubServer(ThreadingHTTPServer):
                     entry.close()
 
 
-def serve(roots, *, port: int = 0, open_browser: bool = True) -> int:
+def serve(
+    roots, *, port: int = 0, open_browser: bool = True, prompt_relay: bool = True,
+) -> int:
     """Run the read-only web hub until Ctrl+C; exits 0 like ``hub --watch``.
     Port 0 asks the OS for a free port; the actual URL is always printed."""
     if not isinstance(port, int) or isinstance(port, bool) or not 0 <= port <= 65535:
         raise ValidationError("port", "must be an integer between 0 and 65535")
     try:
-        server = HubServer(roots, port)
+        server = HubServer(roots, port, prompt_relay=prompt_relay)
     except OSError as exc:
         raise AgentSyncError(f"cannot bind 127.0.0.1:{port}: {exc}") from exc
     # The token rides in the URL fragment: fragments are never sent to the
     # server (not in request URLs, logs or Referer); the bundled page reads
     # it and attaches it as the X-AgentSync-Token header on /api/* calls.
     url = f"http://127.0.0.1:{server.server_port}/#t={server.token}"
-    print(f"AgentSync web hub (read-only): {url}", flush=True)
+    program = "AgentSync" if prompt_relay else "Moldarium"
+    print(f"{program} web hub (read-only): {url}", flush=True)
     print(
         "The #t= fragment is this run's access token; keep the URL private.",
         flush=True,
@@ -543,7 +550,8 @@ def serve(roots, *, port: int = 0, open_browser: bool = True) -> int:
             webbrowser.open(url)
         except (OSError, webbrowser.Error):
             pass  # a missing browser never kills the server
-    server.heartbeat.start()  # delegated agents may now ask this hub (D32)
+    if server.heartbeat is not None:
+        server.heartbeat.start()  # delegated agents may now ask this hub (D32)
     try:
         server.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:

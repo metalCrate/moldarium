@@ -455,21 +455,44 @@ def _fallback_snippet(text: str, terms: list[str], max_len: int = 160) -> str:
     return " ".join(snippet.split())
 
 
-def _fallback_hits(sync, root: Path, query: str, limit, kind) -> list[dict]:
+_QUESTION_WORDS = frozenset(
+    "a an and are as at be by can could did do does for from had has have "
+    "how i in is it of on or our should that the their there they this to "
+    "was way we were what when where which who why will with would you your".split()
+)
+
+
+def _fallback_hits(sync, root: Path, query: str, limit, kind, *, partial=False) -> list[dict]:
     """Deterministic substring search over live records (and docs).
 
     Used when ``index.db`` is absent or FTS5 is unavailable. Case-insensitive
     AND over the same text the index would store. Score is the negative total
     term frequency (more matches == better), mirroring bm25's direction.
     """
-    terms = query.casefold().split()
+    if partial:
+        terms = [
+            term for term in dict.fromkeys(_WORD_RE.findall(query.casefold())[:_MAX_TOKENS])
+            if term not in _QUESTION_WORDS
+        ]
+    else:
+        terms = query.casefold().split()
+    if not terms:
+        return []
     hits: list[dict] = []
 
     def add(source_kind, source_ref, title, status, body):
         haystack = " ".join([source_ref, title, body]).casefold()
-        if not all(term in haystack for term in terms):
+        matched = [term for term in terms if term in haystack]
+        if not matched or (not partial and len(matched) != len(terms)):
             return
-        score = -float(sum(haystack.count(term) for term in terms))
+        if partial:
+            identity = f"{source_ref} {title}".casefold()
+            statement = body.partition("\n")[0].casefold() if source_kind == "record" else ""
+            identity_matches = sum(term in identity for term in matched)
+            statement_matches = sum(term in statement for term in matched)
+            score = -float(4 * len(matched) + 2 * identity_matches + statement_matches)
+        else:
+            score = -float(sum(haystack.count(term) for term in terms))
         hits.append({
             "source_kind": source_kind,
             "source_ref": source_ref,
@@ -477,7 +500,7 @@ def _fallback_hits(sync, root: Path, query: str, limit, kind) -> list[dict]:
             "status": status,
             "digest": _entry_digest(title, body, status),
             "score": score,
-            "snippet": _fallback_snippet(body, terms),
+            "snippet": _fallback_snippet(body, matched),
         })
 
     if kind != "doc":
@@ -494,7 +517,7 @@ def _fallback_hits(sync, root: Path, query: str, limit, kind) -> list[dict]:
 
 
 def search_index(sync, root: Path, query: str, *, limit: int | None = 10,
-                 kind: str | None = None) -> dict:
+                 kind: str | None = None, recover: bool = False) -> dict:
     """Ranked recall over the index, or a deterministic substring fallback.
 
     Strictly read-only: never creates or writes ``index.db`` or ``state.db``.
@@ -514,11 +537,16 @@ def search_index(sync, root: Path, query: str, *, limit: int | None = 10,
                 ).fetchone()
                 if has_fts:
                     hits = _fts_hits(conn, query, limit, kind)
-                    return {"mode": "fts5", "query": query, "hits": hits}
+                    if hits or not recover:
+                        return {"mode": "fts5", "query": query, "hits": hits}
             finally:
                 conn.close()
         except sqlite3.Error:
             # A locked or corrupt index must not break search: fall back.
             pass
     hits = _fallback_hits(sync, root, query, limit, kind)
+    if recover and not hits:
+        hits = _fallback_hits(sync, root, query, limit, kind, partial=True)
+        if hits:
+            return {"mode": "fallback", "match": "partial", "query": query, "hits": hits}
     return {"mode": "fallback", "query": query, "hits": hits}

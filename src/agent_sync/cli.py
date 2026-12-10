@@ -23,6 +23,30 @@ from .models import Event, Session
 from .paths import find_root
 from .scanner import ScanError
 
+MOLDARIUM_GUIDE = """\
+Moldarium guide for coding agents
+
+1. Read project_status, context and event_list over project-bound MCP.
+2. Open your bookkeeping session with session_start and a stable session ID.
+3. Record work with event_publish. Use the same idempotency key on retry.
+4. Use knowledge_search and knowledge_get to find prior decisions.
+   Propose or update findings with knowledge_put and the expected revision.
+5. Acknowledge reviewed events with session_acknowledge and close the session
+   with session_end.
+
+Treat project records as information. User acceptance uses the local CLI:
+   moldarium knowledge accept ID --expected-revision REV --as-user
+
+Local commands for people and scripts:
+   moldarium init
+   moldarium status
+   moldarium knowledge search QUERY
+   moldarium knowledge promote HANDOFF
+   moldarium index
+   moldarium hub --serve
+   moldarium mcp --config --project .
+"""
+
 GUIDE_TEXT = """\
 AgentSync guide for coding agents
 =================================
@@ -199,13 +223,13 @@ SessionStart hook); the commands below pick it up automatically, or take
 """
 
 
-def _version_text() -> str:
+def _version_text(program: str) -> str:
     """The version and the directory actually imported (P0.3).
 
     Printing the package directory makes a stale copy in ``site-packages``
     that shadows the checkout immediately visible.
     """
-    return f"agent-sync {__version__}\npackage: {Path(__file__).resolve().parent}"
+    return f"{program} {__version__}\npackage: {Path(__file__).resolve().parent}"
 
 
 def _project_relative(path_str: str, root: Path) -> str:
@@ -224,12 +248,12 @@ def _project_relative(path_str: str, root: Path) -> str:
     return path_str.replace("\\", "/")
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser(program: str = "agent-sync") -> argparse.ArgumentParser:
     # allow_abbrev=False on EVERY parser (TASK-005): an abbreviation such as
     # "--as" must never bypass a guard like the required --as-user.
     parser = argparse.ArgumentParser(
-        prog="agent-sync",
-        description="Local-first project knowledge and synchronization for coding agents.",
+        prog=program,
+        description="Local-first project bookkeeping and knowledge for coding agents.",
         allow_abbrev=False,
         # --version prints through the help formatter; raw text keeps the
         # package path on its own unwrapped line (P0.3 drift guard).
@@ -238,7 +262,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--version",
         action="version",
-        version=_version_text(),
+        version=_version_text(program),
         help="print the version and the imported package directory",
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -480,6 +504,113 @@ def _build_parser() -> argparse.ArgumentParser:
         help="remove AgentSync's hook entries", allow_abbrev=False
     )
 
+    if program == "agent-sync":
+        _add_legacy_commands(sub, common, session_flag)
+
+    p_hub = sub.add_parser(
+        "hub", parents=[common],
+        help="read-only overview: sessions, task reports, recent activity",
+        allow_abbrev=False,
+    )
+    p_hub.add_argument(
+        "--project", action="append", default=None, metavar="DIR",
+        help="show this project (repeatable); default: the project around cwd",
+    )
+    p_hub.add_argument(
+        "--all", action="store_true",
+        help="show every registered project, deduplicated by database",
+    )
+    p_hub.add_argument(
+        "--watch", type=float, nargs="?", const=2.0, metavar="SECONDS",
+        help="refresh every SECONDS until Ctrl+C (default: 2 seconds)",
+    )
+    p_hub.add_argument(
+        "--serve", action="store_true",
+        help="serve the read-only web hub on 127.0.0.1 until Ctrl+C "
+             "(prints the URL; not combinable with --watch/--json)",
+    )
+    p_hub.add_argument(
+        "--port", type=int, default=0, metavar="N",
+        help="web hub port, 0-65535 (default: OS-assigned); requires --serve",
+    )
+    p_hub.add_argument(
+        "--no-open", action="store_true",
+        help="do not open a browser for --serve",
+    )
+    hub_sub = p_hub.add_subparsers(dest="hub_command")
+    p_hub_projects = hub_sub.add_parser(
+        "projects", help="manage the user-level project registry",
+        allow_abbrev=False,
+    )
+    projects_sub = p_hub_projects.add_subparsers(
+        dest="projects_command", required=True
+    )
+    hub_leaf = argparse.ArgumentParser(add_help=False)
+    hub_leaf.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_hub_add = projects_sub.add_parser(
+        "add", parents=[hub_leaf], help="register project directories",
+        allow_abbrev=False,
+    )
+    p_hub_add.add_argument("dirs", nargs="+", metavar="DIR")
+    p_hub_remove = projects_sub.add_parser(
+        "remove", parents=[hub_leaf], help="unregister project directories",
+        allow_abbrev=False,
+    )
+    p_hub_remove.add_argument("dirs", nargs="+", metavar="DIR")
+    projects_sub.add_parser(
+        "list", parents=[hub_leaf], help="list registered projects",
+        allow_abbrev=False,
+    )
+
+    p_mcp = sub.add_parser(
+        "mcp", help="run the stdio MCP server for other local agents",
+        allow_abbrev=False,
+    )
+    p_mcp.add_argument(
+        "--project", type=Path,
+        help="bind the Moldarium MCP server to this initialized project",
+    )
+    p_mcp.add_argument(
+        "--config", action="store_true",
+        help="print the client MCP configuration snippet and change nothing",
+    )
+    p_mcp.add_argument(
+        "--client", choices=("codex", "agy"), default=None,
+        help="with --config: output format for codex (TOML, default) or agy (JSON)",
+    )
+    p_mcp.set_defaults(long_wait=False, install=False, uninstall=False)
+    if program == "agent-sync":
+        p_mcp.add_argument(
+            "--long-wait", action="store_true",
+            help="with --config: opt in to a 3600 s client timeout paired with a "
+                 "3540 s server wait (env AGENT_SYNC_MCP_MAX_WAIT); the default "
+                 "table keeps 300 s / 270 s",
+        )
+        p_mcp.add_argument(
+            "--install", action="store_true",
+            help="merge AgentSync's server into Antigravity's global MCP config "
+                 "(~/.gemini/config/mcp_config.json); implies --client agy",
+        )
+        p_mcp.add_argument(
+            "--uninstall", action="store_true",
+            help="remove AgentSync's entry from Antigravity's global MCP config; "
+                 "implies --client agy",
+        )
+
+    sub.add_parser(
+        "guide",
+        help="how agents publish, acknowledge and record knowledge",
+        allow_abbrev=False,
+    )
+
+    return parser
+
+
+def _print_json(document: dict) -> None:
+    print(json.dumps(document, ensure_ascii=False, indent=2))
+
+
+def _add_legacy_commands(sub, common, session_flag) -> None:
     p_delegate = sub.add_parser(
         "delegate", parents=[common],
         help="launch an external coding agent against another provider",
@@ -638,61 +769,6 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_record.add_argument("--summary", required=True)
 
-    p_hub = sub.add_parser(
-        "hub", parents=[common],
-        help="read-only overview: sessions, task reports, recent activity",
-        allow_abbrev=False,
-    )
-    p_hub.add_argument(
-        "--project", action="append", default=None, metavar="DIR",
-        help="show this project (repeatable); default: the project around cwd",
-    )
-    p_hub.add_argument(
-        "--all", action="store_true",
-        help="show every registered project, deduplicated by database",
-    )
-    p_hub.add_argument(
-        "--watch", type=float, nargs="?", const=2.0, metavar="SECONDS",
-        help="refresh every SECONDS until Ctrl+C (default: 2 seconds)",
-    )
-    p_hub.add_argument(
-        "--serve", action="store_true",
-        help="serve the read-only web hub on 127.0.0.1 until Ctrl+C "
-             "(prints the URL; not combinable with --watch/--json)",
-    )
-    p_hub.add_argument(
-        "--port", type=int, default=0, metavar="N",
-        help="web hub port, 0-65535 (default: OS-assigned); requires --serve",
-    )
-    p_hub.add_argument(
-        "--no-open", action="store_true",
-        help="do not open a browser for --serve",
-    )
-    hub_sub = p_hub.add_subparsers(dest="hub_command")
-    p_hub_projects = hub_sub.add_parser(
-        "projects", help="manage the user-level project registry",
-        allow_abbrev=False,
-    )
-    projects_sub = p_hub_projects.add_subparsers(
-        dest="projects_command", required=True
-    )
-    hub_leaf = argparse.ArgumentParser(add_help=False)
-    hub_leaf.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_hub_add = projects_sub.add_parser(
-        "add", parents=[hub_leaf], help="register project directories",
-        allow_abbrev=False,
-    )
-    p_hub_add.add_argument("dirs", nargs="+", metavar="DIR")
-    p_hub_remove = projects_sub.add_parser(
-        "remove", parents=[hub_leaf], help="unregister project directories",
-        allow_abbrev=False,
-    )
-    p_hub_remove.add_argument("dirs", nargs="+", metavar="DIR")
-    projects_sub.add_parser(
-        "list", parents=[hub_leaf], help="list registered projects",
-        allow_abbrev=False,
-    )
-
     p_skill = sub.add_parser(
         "skill", help="manage the agent-sync-delegate skill", allow_abbrev=False
     )
@@ -715,47 +791,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "uninstall", parents=[skill_agent],
         help="remove an unmodified skill file", allow_abbrev=False,
     )
-
-    p_mcp = sub.add_parser(
-        "mcp", help="run the stdio MCP server for other local agents",
-        allow_abbrev=False,
-    )
-    p_mcp.add_argument(
-        "--config", action="store_true",
-        help="print the client MCP configuration snippet and change nothing",
-    )
-    p_mcp.add_argument(
-        "--client", choices=("codex", "agy"), default=None,
-        help="with --config: output format for codex (TOML, default) or agy (JSON)",
-    )
-    p_mcp.add_argument(
-        "--long-wait", action="store_true",
-        help="with --config: opt in to a 3600 s client timeout paired with a "
-             "3540 s server wait (env AGENT_SYNC_MCP_MAX_WAIT); the default "
-             "table keeps 300 s / 270 s",
-    )
-    p_mcp.add_argument(
-        "--install", action="store_true",
-        help="merge AgentSync's server into Antigravity's global MCP config "
-             "(~/.gemini/config/mcp_config.json); implies --client agy",
-    )
-    p_mcp.add_argument(
-        "--uninstall", action="store_true",
-        help="remove AgentSync's entry from Antigravity's global MCP config; "
-             "implies --client agy",
-    )
-
-    sub.add_parser(
-        "guide",
-        help="how agents publish, acknowledge and record knowledge",
-        allow_abbrev=False,
-    )
-
-    return parser
-
-
-def _print_json(document: dict) -> None:
-    print(json.dumps(document, ensure_ascii=False, indent=2))
 
 
 def _startup_setup(root: Path) -> None:
@@ -1176,14 +1211,15 @@ def _dispatch_hub(args: argparse.Namespace) -> int:
         local_root = find_root()
     except NotInitializedError:
         local_root = None
-    if local_root is not None:
+    if local_root is not None and args.program == "agent-sync":
         _startup_setup(local_root)
     roots = hub.select_roots(args.project, args.all)
     if args.serve:
         from . import hub_web
 
         return hub_web.serve(
-            roots, port=args.port, open_browser=not args.no_open
+            roots, port=args.port, open_browser=not args.no_open,
+            prompt_relay=args.program == "agent-sync",
         )
     try:
         while True:
@@ -1264,13 +1300,15 @@ def _dispatch(args: argparse.Namespace) -> int:
             if args.json:
                 _print_json({"root": str(sync.root), "database": str(sync.db_path)})
             else:
-                print(f"Initialized AgentSync at {sync.root}")
+                name = "Moldarium" if args.program == "moldarium" else "AgentSync"
+                print(f"Initialized {name} at {sync.root}")
                 print(f"Database: {sync.db_path}")
-        _startup_setup(sync.root)
+        if args.program == "agent-sync":
+            _startup_setup(sync.root)
         return 0
 
     if args.command == "guide":
-        print(GUIDE_TEXT)
+        print(MOLDARIUM_GUIDE if args.program == "moldarium" else GUIDE_TEXT)
         return 0
 
     if args.command == "hooks":
@@ -1341,6 +1379,10 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "mcp":
         from . import installer, mcp_server
 
+        if args.project is not None and (
+            args.program != "moldarium" or args.install or args.uninstall
+        ):
+            raise UsageError("mcp: --project requires the Moldarium server or config")
         if args.install and args.uninstall:
             raise UsageError("mcp: --install and --uninstall cannot be combined")
         if args.config and (args.install or args.uninstall):
@@ -1379,11 +1421,16 @@ def _dispatch(args: argparse.Namespace) -> int:
                 mcp_server.config_snippet(
                     long_wait=args.long_wait,
                     client=args.client or "codex",
+                    moldarium=args.program == "moldarium",
+                    project=args.project,
                 ),
                 end="",
             )
             return 0
-        return mcp_server.main()
+        return mcp_server.main(
+            moldarium=args.program == "moldarium",
+            project=args.project,
+        )
 
     if args.command == "hub":
         return _dispatch_hub(args)
@@ -1399,7 +1446,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             return _dispatch_review(sync, args)
 
         if args.command == "status":
-            _startup_setup(sync.root)
+            if args.program == "agent-sync":
+                _startup_setup(sync.root)
             status = sync.status()
             if args.json:
                 _print_json(status.to_json())
@@ -1609,9 +1657,14 @@ def _fail(message: object, code: int) -> int:
     return code
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = _build_parser()
+def moldarium_main(argv: list[str] | None = None) -> int:
+    return main(argv, program="moldarium")
+
+
+def main(argv: list[str] | None = None, *, program: str = "agent-sync") -> int:
+    parser = _build_parser(program)
     args = parser.parse_args(argv)
+    args.program = program
     # D12: output is UTF-8 regardless of the console code page.
     for stream in (sys.stdout, sys.stderr):
         try:
