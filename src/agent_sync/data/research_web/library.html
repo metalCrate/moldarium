@@ -25,9 +25,10 @@
       </div>
       <div id="items"></div>
     </section>
-    <section class="panel" aria-label="Selected item">
-      <h2 id="title">Select an item</h2>
+    <section class="panel" id="detail-panel" aria-label="Selected item">
+      <h2 id="title" tabindex="-1">Select an item</h2>
       <p id="subtitle"></p>
+      <div id="detail-nav" class="detail-nav" hidden></div>
       <div class="switch" id="sections" role="group" aria-label="Item details" hidden>
         <button data-pane="details">Details</button><button data-pane="links">Connections</button><button data-pane="history">History</button>
       </div>

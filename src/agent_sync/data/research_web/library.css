@@ -1,12 +1,18 @@
 main { width: min(1050px, calc(100% - 32px)); margin: clamp(24px, 5vh, 60px) auto; }
 .controls, .layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 16px; }
-.controls label { font-size: .9rem; font-weight: 650; }
-.controls select, .controls input { display: block; width: 100%; margin-top: 6px; padding: 10px; font: inherit; border: 1px solid #aebfb2; border-radius: 8px; background: white; }
+.controls label { font-size: .9rem; font-weight: 650; min-width: 0; }
+.controls select, .controls input { display: block; width: 100%; max-width: 100%; min-width: 0; margin-top: 6px; padding: 10px; font: inherit; border: 1px solid #aebfb2; border-radius: 8px; background: white; }
+.controls select { overflow: hidden; text-overflow: ellipsis; }
 .panel { padding: clamp(16px, 2.5vw, 26px); min-width: 0; overflow-wrap: anywhere; }
 .layout { align-items: start; }
 .switch { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 14px; }
-.switch button, .item { font: inherit; cursor: pointer; color: #254c37; border: 0; border-radius: 6px; background: #eef4ed; padding: 7px 12px; }
+.switch button, .item, .detail-nav button { font: inherit; cursor: pointer; color: #254c37; border: 0; border-radius: 6px; background: #eef4ed; padding: 7px 12px; }
 .switch [aria-pressed=true] { color: white; background: #285a42; }
+.detail-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 12px; font-size: .88rem; color: #536258; }
+.detail-nav button { font-size: .86rem; padding: 5px 10px; max-width: 100%; overflow-wrap: anywhere; text-align: left; }
+.detail-nav .filter-note { background: #fcf1d9; color: #664a16; padding: 4px 8px; border-radius: 6px; }
+#title:focus { outline: none; }
+#title:focus-visible { outline: 3px solid #287454; outline-offset: 3px; border-radius: 4px; }
 #items { max-height: 60vh; overflow-y: auto; }
 .item { display: block; background: transparent; text-align: left; width: 100%; padding: 9px; overflow-wrap: anywhere; }
 .item:hover, .item[aria-current=true] { background: #e6f0e5; }

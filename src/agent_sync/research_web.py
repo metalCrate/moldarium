@@ -17,7 +17,7 @@ from urllib.parse import parse_qs
 from .errors import AgentSyncError, UsageError
 from .core import AgentSync
 from .db import SCHEMA_VERSION
-from .workspace_registry import load_workspaces
+from .workspace_registry import auto_registration_enabled, load_workspaces
 from .research_import import (
     ARCHIVE_TYPES, TEXT_TYPES, import_report, research_destinations, resolve_workspace,
 )
@@ -200,26 +200,42 @@ def _check_name(name: str) -> None:
         raise UsageError("Use a report filename with a supported extension and no path separators.")
 
 
+def discover_workspaces(project: Path | None = None) -> tuple[list[Path], list[Path]]:
+    """Return deduplicated (import_destinations, library_workspaces) roots."""
+    if project is not None:
+        root = resolve_workspace(project)
+        return [root], [root]
+
+    roots: list[Path] = []
+    for candidate in research_destinations():
+        try:
+            root = resolve_workspace(candidate)
+            if not auto_registration_enabled(root):
+                continue
+            roots.append(root)
+        except (AgentSyncError, OSError, RuntimeError):
+            continue
+
+    library = list(roots)
+    for workspace in load_workspaces():
+        try:
+            root = resolve_workspace(workspace.path)
+            if not auto_registration_enabled(root):
+                continue
+            library.append(root)
+        except (AgentSyncError, OSError, RuntimeError):
+            continue
+
+    return list(dict.fromkeys(roots)), list(dict.fromkeys(library))
+
+
 def serve(project: Path | None = None) -> None:
     if os.environ.get("AGENT_SYNC_DB"):
         raise UsageError("Clear AGENT_SYNC_DB before opening the research importer.")
-    roots = []
-    for candidate in [project] if project is not None else research_destinations():
-        try:
-            roots.append(resolve_workspace(candidate))
-        except (AgentSyncError, OSError, RuntimeError):
-            if project is not None:
-                raise
-    library = list(roots)
-    if project is None:
-        for workspace in load_workspaces():
-            try:
-                library.append(resolve_workspace(workspace.path))
-            except (AgentSyncError, OSError, RuntimeError):
-                continue
+    roots, library = discover_workspaces(project)
     if not library:
         raise UsageError("Select an initialized workspace with --project PATH.")
-    with ResearchServer(list(dict.fromkeys(roots)), list(dict.fromkeys(library))) as server:
+    with ResearchServer(roots, library) as server:
         print(f"Open the research importer at {server.origin}/#{server.token}", flush=True)
         try:
             server.serve_forever()
