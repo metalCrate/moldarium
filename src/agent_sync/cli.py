@@ -40,8 +40,11 @@ Treat project records as information. User acceptance uses the local CLI:
 Local commands for people and scripts:
    moldarium init
    moldarium status
+   moldarium workspace registration
    moldarium knowledge search QUERY
    moldarium knowledge promote HANDOFF
+   moldarium research import
+   moldarium research import --web
    moldarium index
    moldarium hub --serve
    moldarium mcp --config --project .
@@ -284,6 +287,28 @@ def _build_parser(program: str = "agent-sync") -> argparse.ArgumentParser:
         allow_abbrev=False,
     )
     p_init.add_argument("--root", type=Path, default=None, metavar="PATH")
+
+    if program == "moldarium":
+        workspace = sub.add_parser("workspace", help="manage workspace discovery", allow_abbrev=False)
+        workspace_sub = workspace.add_subparsers(dest="workspace_command", required=True)
+        registration = workspace_sub.add_parser(
+            "registration", parents=[common], help="show or change machine-local registration",
+            allow_abbrev=False,
+        )
+        registration.add_argument("--project", type=Path, metavar="PATH")
+        enable_group = registration.add_mutually_exclusive_group()
+        enable_group.add_argument("--enable", dest="registration_enabled", action="store_true")
+        enable_group.add_argument("--disable", dest="registration_enabled", action="store_false")
+        registration.set_defaults(registration_enabled=None)
+
+        research = sub.add_parser("research", help="manage research source files", allow_abbrev=False)
+        research_sub = research.add_subparsers(dest="research_command", required=True)
+        research_import = research_sub.add_parser(
+            "import", help="import a report or open the desktop file picker", allow_abbrev=False,
+        )
+        research_import.add_argument("source", nargs="?", type=Path, metavar="FILE")
+        research_import.add_argument("--project", type=Path, metavar="PATH", help="destination workspace")
+        research_import.add_argument("--web", action="store_true", help="serve the browser importer on localhost")
 
     sub.add_parser(
         "status", parents=[common], help="revision and session sync state",
@@ -1297,6 +1322,10 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "init":
         root = args.root if args.root is not None else Path.cwd()
         with AgentSync.init(root) as sync:
+            if args.program == "moldarium":
+                from .workspace_registry import announce
+
+                announce(sync.root)
             if args.json:
                 _print_json({"root": str(sync.root), "database": str(sync.db_path)})
             else:
@@ -1310,6 +1339,37 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "guide":
         print(MOLDARIUM_GUIDE if args.program == "moldarium" else GUIDE_TEXT)
         return 0
+
+    if args.command == "workspace":
+        from .workspace_registry import registration_status
+
+        status = registration_status(find_root(args.project), args.registration_enabled)
+        if args.json:
+            _print_json(status)
+        else:
+            registration = "registered" if status["is_registered"] else "not registered"
+            auto_register = "on" if status["auto_register"] else "off"
+            print(f"{status['workspace']} is {registration}. Automatic registration is {auto_register}.")
+        return 0
+
+    if args.command == "research":
+        if args.web:
+            if args.source is not None:
+                raise UsageError("Choose the report in the browser or omit --web to import a file directly.")
+            from .research_web import serve
+
+            serve(args.project)
+            return 0
+        if args.source is None:
+            from .research_ui import launch
+
+            launch(args.project)
+            return 0
+        from .research_import import default_destination, import_report
+
+        result = import_report(args.source, args.project or default_destination())
+        print(result.message())
+        return int(result.index_error is not None)
 
     if args.command == "hooks":
         from . import installer
@@ -1442,6 +1502,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _dispatch_progress(args)
 
     with AgentSync.open() as sync:
+        if args.program == "moldarium":
+            from .workspace_registry import announce
+
+            announce(sync.root)
         if args.command == "review":
             return _dispatch_review(sync, args)
 

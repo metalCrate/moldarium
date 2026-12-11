@@ -15,6 +15,7 @@ Ask your coding agent to “Set up Moldarium in this repository” and give it t
 | Resume work in a repository | Read a compact summary of active knowledge, open questions, and items awaiting review. |
 | Coordinate work across sessions | Record progress, findings, and issues in a shared timeline. Each session can acknowledge how far it has read. |
 | Preserve a decision or investigation | Save the conclusion, rationale, and supporting files. Keep earlier revisions as the team's understanding changes. |
+| Bring in a downloaded research report | Pick the file and destination in the browser or desktop importer. UTF-8 text reports become searchable source documents. [Import a report](Docs/Moldarium.md#import-a-downloaded-research-report) |
 | Turn a handoff into lasting knowledge | Preview candidate statements from a structured handoff, check them against existing records, and save selected findings as proposals. |
 | Find something you already worked out | Search project records by keyword. A local index can also include project guides, the README, and other Markdown in the docs directory. |
 | Review activity yourself | Browse projects and session activity in the local web Hub. Agents can use the Model Context Protocol (MCP) to work directly with the same records. |

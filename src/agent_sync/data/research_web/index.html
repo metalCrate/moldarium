@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Import research · Moldarium</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <nav class="mast" aria-label="Main"><b>Moldarium</b><a id="library-link" href="/library">Knowledge</a><span aria-current="page">Import research</span></nav>
+      <h1>Import research</h1>
+      <p class="intro">Save a downloaded report to a local research workspace.</p>
+    </header>
+
+    <form id="import-form" class="panel">
+      <fieldset id="fields" disabled>
+        <div class="field">
+          <label for="workspace">Destination workspace</label>
+          <select id="workspace" required aria-describedby="destination"></select>
+          <p id="destination" class="destination">Loading workspaces…</p>
+        </div>
+
+        <div class="field">
+          <p id="report-label" class="field-label">Report file</p>
+          <div class="drop-area" id="drop-area" aria-labelledby="report-label">
+            <label class="picker">
+              <input id="report" type="file" accept=".md,.markdown,.txt,.pdf,.docx">
+              <span>Choose file</span>
+            </label>
+            <span class="drop-copy">or drop it here</span>
+            <p class="formats">Markdown, TXT, PDF, or DOCX · up to <span id="limit">32</span> MiB</p>
+          </div>
+          <div class="selected" id="selected" hidden>
+            <span id="filename"></span>
+            <button type="button" class="remove" id="remove">Remove</button>
+          </div>
+          <p class="hint">Markdown and UTF-8 text are searchable after import.</p>
+        </div>
+
+        <div class="actions">
+          <button type="submit" class="primary" id="submit" disabled>Import report</button>
+        </div>
+      </fieldset>
+      <div id="status" role="status" aria-live="polite"></div>
+    </form>
+  </main>
+</body>
+</html>

@@ -768,8 +768,8 @@ class AgentSync:
     def get_knowledge(self, id: str) -> KnowledgeRecord:
         return knowledge.get_knowledge(self._conn, id, root=self.root)
 
-    def knowledge_history(self, id: str) -> list[KnowledgeRevision]:
-        return knowledge.knowledge_history(self._conn, id)
+    def knowledge_history(self, id: str, *, latest: int | None = None) -> list[KnowledgeRevision]:
+        return knowledge.knowledge_history(self._conn, id, latest=latest)
 
     def list_knowledge(
         self,

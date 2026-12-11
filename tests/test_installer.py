@@ -120,7 +120,7 @@ class TestImportCheck:
         proc = run_cli(["hooks", "install"], project_root)
         assert proc.returncode == 1
         text = proc.stderr.decode("utf-8", "replace")
-        assert "pip install" in text
+        assert "python -m pip install -e ." in text
         assert "Traceback" not in text
         assert not (project_root / ".claude" / "settings.local.json").exists()
 
@@ -774,7 +774,7 @@ class TestStartupSetup:
         assert not (proj / ".claude" / "settings.local.json").exists()
         assert not (proj / ".agents" / "hooks.json").exists()
         assert not cache_of(proj).exists()
-        assert "pip install" in capsys.readouterr().err
+        assert "python -m pip install -e ." in capsys.readouterr().err
 
     def test_missing_root_is_silent(self, tmp_path, fake_home):
         result = installer.ensure_startup_setup(tmp_path / "does not exist")

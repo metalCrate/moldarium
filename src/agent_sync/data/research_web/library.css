@@ -1,0 +1,20 @@
+main { width: min(1050px, calc(100% - 32px)); margin: clamp(24px, 5vh, 60px) auto; }
+.controls, .layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 16px; }
+.controls label { font-size: .9rem; font-weight: 650; }
+.controls select, .controls input { display: block; width: 100%; margin-top: 6px; padding: 10px; font: inherit; border: 1px solid #aebfb2; border-radius: 8px; background: white; }
+.panel { padding: clamp(16px, 2.5vw, 26px); min-width: 0; overflow-wrap: anywhere; }
+.layout { align-items: start; }
+.switch { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 14px; }
+.switch button, .item { font: inherit; cursor: pointer; color: #254c37; border: 0; border-radius: 6px; background: #eef4ed; padding: 7px 12px; }
+.switch [aria-pressed=true] { color: white; background: #285a42; }
+#items { max-height: 60vh; overflow-y: auto; }
+.item { display: block; background: transparent; text-align: left; width: 100%; padding: 9px; overflow-wrap: anywhere; }
+.item:hover, .item[aria-current=true] { background: #e6f0e5; }
+.item small { display: block; color: #536258; }
+summary { cursor: pointer; padding: 8px 0; font-weight: 600; }
+details > details { margin-left: 12px; }
+h2 { font-size: 1.25rem; margin: 0; }
+#subtitle, #message, #detail small { color: #536258; font-size: .9rem; }
+#detail p { white-space: pre-wrap; line-height: 1.5; }
+.edge, .revision { padding-left: 12px; border-left: 2px solid #9db8a4; margin: 12px 0; }
+@media (max-width: 680px) { .layout, .controls { grid-template-columns: 1fr; } #items { max-height: 30vh; } }

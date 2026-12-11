@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Knowledge · Moldarium</title>
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/library.css">
+  <script src="/library.js" defer></script>
+</head>
+<body><main>
+  <header>
+    <nav class="mast" aria-label="Main"><b>Moldarium</b><span aria-current="page">Knowledge</span><a id="import" href="/">Import research</a></nav>
+    <h1>Workspace knowledge</h1>
+  </header>
+  <div class="controls">
+    <label>Workspace<select id="workspace"></select></label>
+    <label>Filter items<input id="filter" type="search" placeholder="Statement, source, or ID"></label>
+  </div>
+  <p id="message" role="status"></p>
+  <section class="layout">
+    <section class="panel" aria-label="Workspace items">
+      <div class="switch" id="views" role="group" aria-label="Browse as">
+        <button data-view="list" aria-pressed="true">List</button><button data-view="tree" aria-pressed="false">Tree</button>
+      </div>
+      <div id="items"></div>
+    </section>
+    <section class="panel" aria-label="Selected item">
+      <h2 id="title">Select an item</h2>
+      <p id="subtitle"></p>
+      <div class="switch" id="sections" role="group" aria-label="Item details" hidden>
+        <button data-pane="details">Details</button><button data-pane="links">Connections</button><button data-pane="history">History</button>
+      </div>
+      <div id="detail"></div>
+    </section>
+  </section>
+</main></body></html>

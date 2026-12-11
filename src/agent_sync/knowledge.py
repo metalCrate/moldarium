@@ -470,13 +470,14 @@ def get_knowledge(
     return _record(conn, row, root)
 
 
-def knowledge_history(conn, knowledge_id: str) -> list[KnowledgeRevision]:
+def knowledge_history(conn, knowledge_id: str, *, latest: int | None = None) -> list[KnowledgeRevision]:
     if not isinstance(knowledge_id, str) or not knowledge_id.strip():
         raise ValidationError("id", "must be a non-blank string")
-    rows = conn.execute(
-        "SELECT * FROM knowledge_revisions WHERE knowledge_id = ? ORDER BY revision",
-        (knowledge_id,),
-    ).fetchall()
+    query = "SELECT * FROM knowledge_revisions WHERE knowledge_id = ? ORDER BY revision"
+    if latest is None:
+        rows = conn.execute(query, (knowledge_id,)).fetchall()
+    else:
+        rows = conn.execute(query + " DESC LIMIT ?", (knowledge_id, latest)).fetchall()[::-1]
     if not rows:
         raise ValidationError("id", f"unknown knowledge record {knowledge_id!r}")
     return [KnowledgeRevision.from_row(row) for row in rows]

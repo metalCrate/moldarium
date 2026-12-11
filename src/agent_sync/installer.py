@@ -283,8 +283,7 @@ def install(root: Path, *, client: str = "claude") -> dict:
     if not check_importable():
         raise AgentSyncError(
             f"{sys.executable} cannot import agent_sync without PYTHONPATH; "
-            "install the package first: pip install agent-sync "
-            "(or pip install -e . from the repository)"
+            "from the Moldarium checkout, install it with: python -m pip install -e ."
         )
     path = agy_hooks_path(root) if client == "agy" else settings_path(root)
     settings = _read_settings(path)
@@ -652,7 +651,8 @@ def _run_startup_setup(
         _setup_warn(
             result,
             f"{sys.executable} cannot import agent_sync without PYTHONPATH; "
-            "hooks were not auto-installed (pip install agent-sync)",
+            "hooks were not auto-installed. From the Moldarium checkout, "
+            "install it with: python -m pip install -e .",
         )
         return result
     command = os.path.abspath(sys.executable)  # resolving would leave a venv

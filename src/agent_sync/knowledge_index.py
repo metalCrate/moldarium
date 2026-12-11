@@ -462,7 +462,8 @@ _QUESTION_WORDS = frozenset(
 )
 
 
-def _fallback_hits(sync, root: Path, query: str, limit, kind, *, partial=False) -> list[dict]:
+def _fallback_hits(sync, root: Path, query: str, limit, kind, *, partial=False,
+                   records=None) -> list[dict]:
     """Deterministic substring search over live records (and docs).
 
     Used when ``index.db`` is absent or FTS5 is unavailable. Case-insensitive
@@ -504,7 +505,7 @@ def _fallback_hits(sync, root: Path, query: str, limit, kind, *, partial=False) 
         })
 
     if kind != "doc":
-        for record in sync.list_knowledge():  # active only, ordered by id
+        for record in sync.list_knowledge() if records is None else records:
             add("record", record.id, record.id, record.status, _record_body(record))
     if kind != "record":
         for rel, title, text in _iter_docs(root):
@@ -517,7 +518,8 @@ def _fallback_hits(sync, root: Path, query: str, limit, kind, *, partial=False) 
 
 
 def search_index(sync, root: Path, query: str, *, limit: int | None = 10,
-                 kind: str | None = None, recover: bool = False) -> dict:
+                 kind: str | None = None, recover: bool = False,
+                 records=None) -> dict:
     """Ranked recall over the index, or a deterministic substring fallback.
 
     Strictly read-only: never creates or writes ``index.db`` or ``state.db``.
@@ -532,10 +534,12 @@ def search_index(sync, root: Path, query: str, *, limit: int | None = 10,
         try:
             conn = _open_readonly(path)
             try:
+                # Check the projection and use it in the same read snapshot.
+                conn.execute("BEGIN")
                 has_fts = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='docs_fts'"
                 ).fetchone()
-                if has_fts:
+                if has_fts and (records is None or _record_index_matches(conn, records)):
                     hits = _fts_hits(conn, query, limit, kind)
                     if hits or not recover:
                         return {"mode": "fts5", "query": query, "hits": hits}
@@ -544,9 +548,46 @@ def search_index(sync, root: Path, query: str, *, limit: int | None = 10,
         except sqlite3.Error:
             # A locked or corrupt index must not break search: fall back.
             pass
-    hits = _fallback_hits(sync, root, query, limit, kind)
+    return _search_fallback(sync, root, query, limit, kind, recover, records)
+
+
+def _record_index_matches(conn, records) -> bool:
+    indexed = {
+        row["source_ref"]: row["digest"]
+        for row in conn.execute(
+            "SELECT source_ref, digest FROM indexed_docs WHERE source_kind = 'record'",
+        )
+    }
+    return len(indexed) == len(records) and all(
+        indexed.get(record.id) == _entry_digest(record.id, _record_body(record), record.status)
+        for record in records
+    )
+
+
+def _search_fallback(sync, root, query, limit, kind, recover, records):
+    hits = _fallback_hits(sync, root, query, limit, kind, records=records)
     if recover and not hits:
-        hits = _fallback_hits(sync, root, query, limit, kind, partial=True)
+        hits = _fallback_hits(sync, root, query, limit, kind, partial=True, records=records)
         if hits:
             return {"mode": "fallback", "match": "partial", "query": query, "hits": hits}
     return {"mode": "fallback", "query": query, "hits": hits}
+
+
+def search_current_records(sync, query: str, *, limit: int) -> list[dict]:
+    """Return bounded search cards with metadata from the open database snapshot."""
+    records = sync.list_knowledge()
+    current = {record.id: record for record in records}
+    document = search_index(
+        sync, sync.root, query, limit=limit, kind="record", recover=True, records=records,
+    )
+    cards = []
+    for hit in document["hits"]:
+        record = current[hit["source_ref"]]
+        cards.append({
+            "record_id": record.id,
+            "revision": record.revision,
+            "status": record.status,
+            "needs_review": bool(record.disputed_by or record.review_reasons),
+            "snippet": hit["snippet"],
+        })
+    return cards
