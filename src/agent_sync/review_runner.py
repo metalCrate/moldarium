@@ -155,8 +155,8 @@ def _evidence(project, commit, base):
     else:
         patch = _git(project, "diff-tree", "--root", "--first-parent", "-m", "-p",
                      *flags, commit, "--")
-    if len(patch) > 160_000:
-        raise ValueError("Review diff exceeds 160 KB. Use a smaller commit range.")
+    if len(patch) > 512_000:
+        raise ValueError("Review diff exceeds 512 KB. Use a smaller commit range.")
     return patch.decode("utf-8", errors="replace")
 
 
