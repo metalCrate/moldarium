@@ -524,12 +524,12 @@ def _display_key(event: dict) -> tuple:
     return (0 if event.get("priority") == "high" else 1, -event["event_id"])
 
 
-def build_snapshot(data: dict) -> str:
+def build_snapshot(data: dict, *, moldarium_mcp: bool = False) -> str:
     """The SessionStart snapshot (TASK-005); see ``build_snapshot_detailed``."""
-    return build_snapshot_detailed(data)[0]
+    return build_snapshot_detailed(data, moldarium_mcp=moldarium_mcp)[0]
 
 
-def build_snapshot_detailed(data: dict) -> tuple[str, list[int]]:
+def build_snapshot_detailed(data: dict, *, moldarium_mcp: bool = False) -> tuple[str, list[int]]:
     """The SessionStart snapshot and the event ids it actually showed.
 
     *data* carries ``revision``, ``session_id``, ``cursor``, ``updates``
@@ -582,6 +582,22 @@ def build_snapshot_detailed(data: dict) -> tuple[str, list[int]]:
             "Full guide: agent-sync guide"
         ),
     ]
+    contract_lines = CONTRACT_LINES
+    if moldarium_mcp:
+        header[0] = clean_line(f"Moldarium: project revision {revision}. This snapshot does not open a session.")
+        header[2] = clean_line(
+            "When write tools are available, use event_publish to record completed work "
+            "and session_acknowledge after reviewing updates."
+        )
+        header[3] = clean_line(
+            "Use knowledge_search for this workspace. For research, use workspace_list, "
+            "search_registered_projects and document_read."
+        )
+        contract_lines = (
+            CONTRACT_LINES[0],
+            "This snapshot is bounded. Search with knowledge_search before assuming.",
+            "If blocked, denied or out of scope, stop and report what is blocked.",
+        )
     if data.get("note"):
         header.append(clean_line(data["note"]))
 
@@ -700,7 +716,7 @@ def build_snapshot_detailed(data: dict) -> tuple[str, list[int]]:
 
     # The closing contract is reserved before any grant, so it always fits
     # and the safety-net cut below can never reach it (TASK-046).
-    contract_need = _need(CONTRACT_LINES)
+    contract_need = _need(contract_lines)
     flexible = max(
         TOTAL_LIMIT - _need(header) - acc_g - pc_g - task_g - wrapper_g
         - _OMISSION_RESERVE - contract_need,
@@ -799,5 +815,5 @@ def build_snapshot_detailed(data: dict) -> tuple[str, list[int]]:
             break
         text = text[:cut]
     # The closing operating contract is always last, outside the wrapper.
-    text = (text + "\n" if text else "") + "\n".join(CONTRACT_LINES)
+    text = (text + "\n" if text else "") + "\n".join(contract_lines)
     return text, shown_ids

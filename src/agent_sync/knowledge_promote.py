@@ -219,6 +219,9 @@ def _parse_item(item: dict, stem_slug: str, index: int) -> dict | None:
             plain_rest.append(content)
 
     first = item["first"]
+    prefix = _PREFIX_RE.match(first)
+    if prefix:
+        first = prefix.group(2).strip()
     if _FIELD_KEY_RE.match(first):
         # Inline ``key: value`` pairs; values may span continuation lines.
         text = " ".join([first] + plain_rest)
@@ -230,11 +233,9 @@ def _parse_item(item: dict, stem_slug: str, index: int) -> dict | None:
             fields.setdefault(key.lower(), value.strip().rstrip(",;").strip())
         statement = fields.pop("statement", "")
     else:
-        prefix = _PREFIX_RE.match(first)
-        if prefix:
-            fields.setdefault("category", prefix.group(1).lower())
-            first = prefix.group(2).strip()
         statement = " ".join([first] + plain_rest)
+    if prefix:
+        fields.setdefault("category", prefix.group(1).lower())
 
     statement = _clean_statement(statement)
     if not statement:

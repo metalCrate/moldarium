@@ -14,6 +14,10 @@ from .scanner import ChangeSet
 
 EVENT_TYPES = frozenset(
     {
+        "review_requested",
+        "review_commit_set",
+        "review_resolved",
+        "review_outcome_recorded",
         "implementation_changed",
         "knowledge_updated",
         "decision_proposed",

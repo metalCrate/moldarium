@@ -247,8 +247,10 @@ def finish(
         raise DelegationError("finish works only in a session started by delegate")
     declared = handoff if handoff is not None else _declared_handoff(sync.root, task)
     references = [task]
+    resolved_handoff: str | None = None
     if declared is not None:
-        references.append(f"handoff:{_resolve_handoff(sync.root, declared)}")
+        resolved_handoff = _resolve_handoff(sync.root, declared)
+        references.append(f"handoff:{resolved_handoff}")
     references.append(f"delegation:{check_id(delegation)}")
     if blocked:
         references.append(BLOCKED_REFERENCE)

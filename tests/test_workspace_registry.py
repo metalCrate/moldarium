@@ -50,3 +50,35 @@ def test_announcement_does_not_replace_malformed_registry(tmp_path, monkeypatch,
     assert cli.moldarium_main(["init", "--root", str(tmp_path / "project")]) == 0
     assert registry.read_bytes() == b"unfinished user edit"
     assert "workspace registration" in capsys.readouterr().err
+
+
+def test_cli_workspace_register_from_within(tmp_path, monkeypatch, capsys):
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(tmp_path))
+    monkeypatch.setenv("MOLDARIUM_AUTO_REGISTER", "off")
+    monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
+    root = tmp_path / "my-notes"
+    assert cli.moldarium_main(["init", "--root", str(root)]) == 0
+    capsys.readouterr()
+    assert workspace_registry.load_workspaces() == []
+
+    monkeypatch.chdir(root)
+    assert cli.moldarium_main(["workspace", "register", "--name", "Notes", "--type", "research", "--json"]) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["name"] == "Notes"
+    assert info["type"] == "research"
+    assert info["is_registered"] is True
+    entries = workspace_registry.load_workspaces()
+    assert len(entries) == 1 and entries[0].name == "Notes" and entries[0].workspace_type == "research"
+
+
+def test_moldarium_init_scaffolds_agents_template_and_index(tmp_path, monkeypatch):
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(tmp_path))
+    monkeypatch.setenv("MOLDARIUM_AUTO_REGISTER", "off")
+    monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
+    root = tmp_path / "new-repo"
+    assert cli.moldarium_main(["init", "--root", str(root)]) == 0
+    assert (root / "AGENTS.md").is_file()
+    assert (root / "Docs" / "Tasks" / "TEMPLATE.md").is_file()
+    assert (root / ".agent-sync" / "runtime" / "index.db").is_file()

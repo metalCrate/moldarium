@@ -42,7 +42,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import completion, live, locks, review, usage
+from . import completion, live, locks, review, review_requests, usage
 from .core import AgentSync
 from .db import SCHEMA_VERSION, connect_readonly
 from .errors import (
@@ -942,6 +942,9 @@ def project_index(roots: list[Path], *, cache: dict | None = None) -> list[dict]
 
 def _web_entry(entry: dict, key: str) -> dict:
     """Project an internal snapshot entry onto the fixed browser contract."""
+    from . import review_runner
+
+    review_runs = review_runner.recent(entry["root"])
     return {
         "id": key,
         "root": entry["root"],
@@ -953,6 +956,9 @@ def _web_entry(entry: dict, key: str) -> dict:
         "sessions": entry["sessions"],
         "delegations": entry["delegations"],
         "activity": entry["activity"],
+        **({"review_runs": review_runs} if review_runs else {}),
+        **({"pending_reviews": entry["pending_reviews"][:WEB_SECTION_LIMIT],
+            "pending_review_count": len(entry["pending_reviews"])} if entry.get("pending_reviews") else {}),
     }
 
 
@@ -1012,6 +1018,7 @@ def _web_project_snapshot(
                             limit=WEB_SECTION_LIMIT,
                         ),
                         "activity": sync.latest_events(WEB_SECTION_LIMIT),
+                        "pending_reviews": review_requests.pending(sync),
                     }
                     if cache is not None:
                         cache[key] = rows
@@ -1039,6 +1046,7 @@ def _web_project_snapshot(
                 entry["activity"] = [
                     _sanitize_event(event.to_json()) for event in rows["activity"]
                 ]
+                entry["pending_reviews"] = rows["pending_reviews"]
         except (DatabaseError, sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
             _apply_db_error(entry, exc)
         finally:

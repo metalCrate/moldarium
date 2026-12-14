@@ -45,6 +45,7 @@ Local commands for people and scripts:
    moldarium knowledge promote HANDOFF
    moldarium research import
    moldarium research import --web
+   moldarium ui
    moldarium index
    moldarium hub --serve
    moldarium mcp --config --project .
@@ -300,6 +301,18 @@ def _build_parser(program: str = "agent-sync") -> argparse.ArgumentParser:
         enable_group.add_argument("--enable", dest="registration_enabled", action="store_true")
         enable_group.add_argument("--disable", dest="registration_enabled", action="store_false")
         registration.set_defaults(registration_enabled=None)
+        telemetry_cmd = workspace_sub.add_parser(
+            "telemetry", parents=[common], help="gather MCP usage and workspace telemetry",
+            allow_abbrev=False,
+        )
+        telemetry_cmd.add_argument("--limit", type=int, default=20, help="recent MCP calls to include")
+        register_cmd = workspace_sub.add_parser(
+            "register", parents=[common], help="register this workspace in the machine registry",
+            allow_abbrev=False,
+        )
+        register_cmd.add_argument("--project", type=Path, metavar="PATH")
+        register_cmd.add_argument("--name", default=None, help="display name in the registry")
+        register_cmd.add_argument("--type", dest="workspace_type", choices=("project", "research"), default=None)
 
         research = sub.add_parser("research", help="manage research source files", allow_abbrev=False)
         research_sub = research.add_subparsers(dest="research_command", required=True)
@@ -309,6 +322,13 @@ def _build_parser(program: str = "agent-sync") -> argparse.ArgumentParser:
         research_import.add_argument("source", nargs="?", type=Path, metavar="FILE")
         research_import.add_argument("--project", type=Path, metavar="PATH", help="destination workspace")
         research_import.add_argument("--web", action="store_true", help="serve the browser importer on localhost")
+        research_import.add_argument("--force", action="store_true", help="import even if a near-duplicate text report exists")
+
+        ui_cmd = sub.add_parser(
+            "ui", help="open the local Moldarium web UI (Knowledge, Graph, Import, Telemetry)",
+            allow_abbrev=False,
+        )
+        ui_cmd.add_argument("--project", type=Path, metavar="PATH", help="scope web UI to one workspace")
 
     sub.add_parser(
         "status", parents=[common], help="revision and session sync state",
@@ -425,6 +445,13 @@ def _build_parser(program: str = "agent-sync") -> argparse.ArgumentParser:
         "--limit", type=int, default=None, metavar="N",
         help="maximum hits (default: all records; 10 with --all-docs)",
     )
+    if program == "moldarium":
+        from .knowledge_index import DOC_KINDS
+
+        k_search.add_argument("--folder", help="scope recursively to a workspace-relative folder")
+        k_search.add_argument("--doc-kind", choices=DOC_KINDS)
+        k_search.add_argument("--source-kind", choices=("record", "doc"))
+        k_search.add_argument("--offset", type=int, default=0)
 
     k_put = knowledge_sub.add_parser(
         "put", parents=[common, session_flag], help="write a whole record revision",
@@ -508,6 +535,22 @@ def _build_parser(program: str = "agent-sync") -> argparse.ArgumentParser:
     p_index.add_argument(
         "--check", action="store_true",
         help="report stale/missing/orphaned entries; read-only, writes nothing",
+    )
+    p_index.add_argument(
+        "--embed", action="store_true",
+        help="compute/refresh opt-in section embeddings for the knowledge graph",
+    )
+    p_index.add_argument(
+        "--embed-provider", choices=("hf-local", "loopback", "hf-api"), default="hf-local",
+        help="embedding provider for --embed (default: hf-local)",
+    )
+    p_index.add_argument(
+        "--embed-model", default=None,
+        help="embedding model ID (e.g. nomic-embed-text or BAAI/bge-small-en-v1.5)",
+    )
+    p_index.add_argument(
+        "--embed-endpoint", default=None,
+        help="override loopback or API endpoint URL for --embed",
     )
 
     p_hooks = sub.add_parser(
@@ -719,7 +762,8 @@ def _add_legacy_commands(sub, common, session_flag) -> None:
     p_finish.add_argument(
         "--handoff", default=None, metavar="PATH",
         help="handoff file inside the project; overrides the task's "
-             "'Expected handoff:' declaration",
+             "'Expected handoff:' declaration. Draft knowledge separately with "
+             "'agent-sync knowledge promote PATH --apply'",
     )
     p_finish.add_argument(
         "--file", dest="files", action="append", default=None, metavar="PATH",
@@ -971,7 +1015,33 @@ def _dispatch_knowledge(sync: AgentSync, args: argparse.Namespace) -> None:
     elif command == "search":
         from . import knowledge_index
 
-        if args.all_docs:
+        if args.program == "moldarium" and not args.all:
+            from . import retrieval
+
+            kind = args.source_kind
+            if kind is None and (args.folder or args.doc_kind):
+                kind = "doc"
+            if kind is None and not args.all_docs:
+                kind = "record"
+            limit = args.limit if args.limit is not None else 10
+            if limit < 1 or args.offset < 0:
+                raise UsageError("Provide a positive limit and a nonnegative offset.")
+            result = retrieval.search(
+                sync, args.query, kind=kind, doc_kind=args.doc_kind, folder=args.folder,
+            )
+            hits = result.pop("hits")
+            result.update(retrieval.page(hits, limit, args.offset))
+            result["hits"] = retrieval.rank_page(hits, limit, args.offset)
+            if args.json:
+                _print_json(result)
+            else:
+                print(f"{len(result['hits'])} of {result['total']} hit(s) [{result['mode']}]")
+                for hit in result["hits"]:
+                    line = f":{hit['start_line']}" if "start_line" in hit else ""
+                    print(f"{hit['source_kind']} {hit['source_ref']}{line}: {hit['title']}")
+                    if hit["snippet"]:
+                        print(f"  {hit['snippet']}")
+        elif args.all_docs:
             # Ranked recall over records and indexed project Markdown (D34).
             limit = args.limit if args.limit is not None else 10
             result = knowledge_index.search_index(
@@ -1323,9 +1393,37 @@ def _dispatch(args: argparse.Namespace) -> int:
         root = args.root if args.root is not None else Path.cwd()
         with AgentSync.init(root) as sync:
             if args.program == "moldarium":
+                from . import knowledge_index
                 from .workspace_registry import announce
 
                 announce(sync.root)
+                agents_md = sync.root / "AGENTS.md"
+                if not agents_md.exists():
+                    agents_md.write_text(
+                        "# Project Bookkeeping (Moldarium)\n\n"
+                        "- Use Moldarium for project bookkeeping (`moldarium status`, `moldarium knowledge search`).\n"
+                        "- Record durable decisions, constraints, and non-obvious findings as `proposed` or `observed`\n"
+                        "  via `moldarium knowledge put` (with `files` listed) or a `## Knowledge to record` section\n"
+                        "  in handoffs (`moldarium knowledge promote <HANDOFF> --apply`).\n",
+                        encoding="utf-8",
+                    )
+                template_md = sync.root / "Docs" / "Tasks" / "TEMPLATE.md"
+                if not template_md.exists():
+                    template_md.parent.mkdir(parents=True, exist_ok=True)
+                    template_md.write_text(
+                        "# TASK-XXX <short title>\n\n"
+                        "Expected handoff: Docs/Handoffs/TASK-XXX-short-title.md\n\n"
+                        "## Objective\n\n<What changes, and why.>\n\n"
+                        "## Allowed modifications\n\n- <project-relative files>\n\n"
+                        "## Acceptance criteria\n\n1. <checkable outcomes>\n\n"
+                        "## Knowledge to record\n\n"
+                        "- <statement> (category: decision | finding | constraint, files: <paths>)\n",
+                        encoding="utf-8",
+                    )
+                try:
+                    knowledge_index.index_project(sync, sync.root)
+                except (AgentSyncError, OSError, ValueError):
+                    pass
             if args.json:
                 _print_json({"root": str(sync.root), "database": str(sync.db_path)})
             else:
@@ -1341,6 +1439,59 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "workspace":
+        if args.workspace_command == "telemetry":
+            from .search_telemetry import gather_telemetry
+
+            summary = gather_telemetry(recent_limit=max(1, args.limit))
+            if args.json:
+                _print_json(summary)
+            else:
+                mcp_info = summary["mcp"]
+                print(
+                    f"MCP telemetry ({mcp_info['db_path']}): "
+                    f"{mcp_info['total_calls']} calls, ~{mcp_info['total_estimated_tokens']} tokens"
+                )
+                for row in mcp_info["by_tool"]:
+                    print(
+                        f"  {row['tool_name']}: {row['calls']} calls "
+                        f"(ok={row['ok_calls']}, empty={row['empty_calls']}, err={row['error_calls']}), "
+                        f"avg={row['avg_ms']}ms, ~{row['total_tokens']} tokens"
+                    )
+                if mcp_info.get("by_model"):
+                    print("MCP usage by model:")
+                    for row in mcp_info["by_model"]:
+                        ver = f" {row['caller_model_version']}" if row.get("caller_model_version") else ""
+                        print(
+                            f"  {row['caller_model']}{ver}: {row['calls']} calls "
+                            f"(ok={row['ok_calls']}), avg={row['avg_ms']}ms, ~{row['total_tokens']} tokens"
+                        )
+                print(f"Workspaces ({len(summary['workspaces'])}):")
+                for ws in summary["workspaces"]:
+                    if ws["status"] != "ok":
+                        print(f"  {ws['name']} ({ws['type']}): {ws['status']}")
+                    else:
+                        print(
+                            f"  {ws['name']} ({ws['type']}): rev={ws['revision']}, "
+                            f"records={ws['records_total']} (accepted={ws['records_accepted']}, proposed={ws['records_proposed']}), "
+                            f"sessions={ws['sessions_total']}, events={ws['events_total']}, "
+                            f"index={ws['index_expected']}, embeddings={ws['embeddings_chunks']}"
+                        )
+            return 0
+
+        if args.workspace_command == "register":
+            from .workspace_registry import register_workspace
+
+            info = register_workspace(
+                find_root(args.project),
+                name=args.name,
+                workspace_type=args.workspace_type,
+            )
+            if args.json:
+                _print_json(info)
+            else:
+                print(f"Registered {info['name']} ({info['type']}) at {info['workspace']}.")
+            return 0
+
         from .workspace_registry import registration_status
 
         status = registration_status(find_root(args.project), args.registration_enabled)
@@ -1350,6 +1501,12 @@ def _dispatch(args: argparse.Namespace) -> int:
             registration = "registered" if status["is_registered"] else "not registered"
             auto_register = "on" if status["auto_register"] else "off"
             print(f"{status['workspace']} is {registration}. Automatic registration is {auto_register}.")
+        return 0
+
+    if args.command == "ui":
+        from .research_web import serve
+
+        serve(args.project)
         return 0
 
     if args.command == "research":
@@ -1367,7 +1524,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             return 0
         from .research_import import default_destination, import_report
 
-        result = import_report(args.source, args.project or default_destination())
+        result = import_report(args.source, args.project or default_destination(), force=args.force)
         print(result.message())
         return int(result.index_error is not None)
 
@@ -1702,8 +1859,20 @@ def _dispatch(args: argparse.Namespace) -> int:
                 stats = knowledge_index.index_project(
                     sync, sync.root, rebuild=args.rebuild
                 )
+                embed_stats = None
+                if args.embed:
+                    from . import embeddings
+
+                    embed_stats = embeddings.index_embeddings(
+                        sync,
+                        sync.root,
+                        provider=args.embed_provider,
+                        model=args.embed_model,
+                        endpoint=args.embed_endpoint,
+                    )
                 if args.json:
-                    _print_json(stats)
+                    payload = {**stats, "embeddings": embed_stats} if embed_stats else stats
+                    _print_json(payload)
                 else:
                     print(
                         f"indexed {stats['indexed']} new, {stats['updated']} updated, "
@@ -1712,6 +1881,12 @@ def _dispatch(args: argparse.Namespace) -> int:
                     )
                     print(f"fts5: {'yes' if stats['fts5'] else 'no (substring fallback)'}")
                     print(f"index: {knowledge_index.index_path(sync)}")
+                    if embed_stats is not None:
+                        print(
+                            f"embeddings ({embed_stats['provider']}:{embed_stats['model']}): "
+                            f"{embed_stats['embedded']} embedded, {embed_stats['cached']} cached, "
+                            f"{embed_stats['pruned']} pruned"
+                        )
     return 0
 
 
@@ -1738,7 +1913,10 @@ def main(argv: list[str] | None = None, *, program: str = "agent-sync") -> int:
     try:
         return _dispatch(args)
     except NotInitializedError as exc:
-        return _fail(exc, 3)
+        message = str(exc)
+        if program == "moldarium":
+            message = message.replace("'agent-sync init'", "'moldarium init'")
+        return _fail(message, 3)
     except UsageError as exc:
         return _fail(exc, 2)
     except AgentSyncError as exc:

@@ -74,6 +74,17 @@ body {
   gap: 16px;
   flex-wrap: wrap;
 }
+#moldarium-hub-nav:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 0 24px 12px;
+  font-size: .9rem;
+}
+#moldarium-hub-nav a { color: var(--accent); text-underline-offset: .2em; }
+#moldarium-hub-nav [aria-current] { font-weight: 650; }
 .brand h1 {
   margin: 0;
   font-size: 1.25rem;

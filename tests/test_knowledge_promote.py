@@ -98,6 +98,18 @@ class TestNormalize:
 
 
 class TestExtract:
+    def test_prefix_with_inline_fields(self, project_root):
+        path = write_handoff(
+            project_root,
+            "## Knowledge to record\n- [decision] id: smoke.three, "
+            "statement: Preserve canonical paths. files: Docs/Notes.md\n",
+        )
+        item, = kp.extract_candidates(path, project_root)
+        assert item["id"] == "smoke.three"
+        assert item["category"] == "decision"
+        assert item["statement"] == "Preserve canonical paths."
+        assert item["files"] == ["Docs/Notes.md"]
+
     def test_prefix_categories(self, project_root):
         text = (
             "## Knowledge to record\n"

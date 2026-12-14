@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Telemetry · Moldarium</title>
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/telemetry.css">
+  <script src="/telemetry.js" defer></script>
+</head>
+<body><main>
+  <header>
+    <nav class="mast" aria-label="Main"><b>Moldarium</b><a id="library-link" href="/library">Knowledge</a><a id="import-link" href="/">Import research</a><span aria-current="page">Telemetry</span><a id="hub-link" href="/hub/">Hub</a></nav>
+    <div class="head-row">
+      <div>
+        <h1>Telemetry summary</h1>
+        <p class="intro">Local MCP usage and registered workspace state.</p>
+      </div>
+      <button type="button" id="refresh" class="primary">Refresh</button>
+    </div>
+  </header>
+  <p id="message" role="status"></p>
+  <section class="kpis" id="kpis" aria-label="Summary metrics"></section>
+  <section class="panel section" aria-label="MCP usage by tool">
+    <h2>MCP usage by tool</h2>
+    <div class="table-wrap"><table id="tools-table"></table></div>
+  </section>
+  <section class="panel section" aria-label="MCP usage by model">
+    <h2>MCP usage by model</h2>
+    <div class="table-wrap"><table id="models-table"></table></div>
+  </section>
+  <section class="panel section" aria-label="Registered workspaces">
+    <h2>Registered workspaces</h2>
+    <div class="table-wrap"><table id="workspaces-table"></table></div>
+  </section>
+  <section class="panel section" aria-label="Recent MCP calls">
+    <h2>Recent MCP calls</h2>
+    <div class="table-wrap"><table id="recent-table"></table></div>
+  </section>
+</main></body></html>

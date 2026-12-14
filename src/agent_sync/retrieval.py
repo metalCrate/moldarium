@@ -1,0 +1,276 @@
+"""Read-only retrieval of workspace knowledge and its source passages."""
+
+from datetime import datetime, timezone
+import hashlib
+from pathlib import Path, PurePosixPath
+import re
+import sqlite3
+
+from . import knowledge_index as index
+from .errors import ValidationError
+
+
+def relative_path(value):
+    parts = value.split("/")
+    if not value or any(p in ("", ".", "..") for p in parts) or any(
+        c in value for c in ("\\", ":", "\x00")
+    ):
+        raise ValidationError("path", "use a workspace-relative POSIX path")
+    return PurePosixPath(value)
+
+
+def in_scope(path, folder=None, recursive=True):
+    if folder is None:
+        return recursive or "/" not in path
+    parent = PurePosixPath(path).parent
+    return parent == folder or (recursive and folder in parent.parents)
+
+
+def _modified(path):
+    return datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+
+
+def _digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def page(items, limit, offset):
+    end = offset + limit
+    return {"total": len(items), "next_offset": end if end < len(items) else None}
+
+
+def rank_page(items, limit, offset):
+    """Keep both source types visible on mixed pages with room for both."""
+    if limit > 1 and items:
+        other = next((i for i, hit in enumerate(items)
+                      if hit["source_kind"] != items[0]["source_kind"]), None)
+        if other is not None and other >= limit:
+            items = [*items[:limit - 1], items[other], *items[limit - 1:other], *items[other + 1:]]
+    return items[offset:offset + limit]
+
+
+def list_documents(root, *, folder=None, recursive=True, doc_kind=None, limit=30, offset=0):
+    prefix = relative_path(folder) if folder else None
+    docs = []
+    folders = set()
+    for path, title, _ in index._iter_docs(root):
+        if not in_scope(path, prefix):
+            continue
+        kind = index.classify_doc_kind(path)
+        if doc_kind and kind != doc_kind:
+            continue
+        rel = PurePosixPath(path).relative_to(prefix or PurePosixPath("."))
+        if len(rel.parts) > 1:
+            folders.add(str((prefix or PurePosixPath(".")) / rel.parts[0]))
+        if recursive or len(rel.parts) == 1:
+            docs.append({"source_ref": path, "title": title, "doc_kind": kind})
+    return {"folders": sorted(folders), "documents": docs[offset:offset + limit],
+            **page(docs, limit, offset)}
+
+
+def _sections(lines):
+    headings = [(i, line.lstrip("# ").strip()) for i, line in enumerate(lines)
+                if re.match(r"^#{1,6}\s+\S", line)]
+    return [{"heading": title, "start_line": i + 1,
+             "end_line": headings[j + 1][0] if j + 1 < len(headings) else len(lines)}
+            for j, (i, title) in enumerate(headings)]
+
+
+def read_document(root, source_ref, *, start_line=1, max_lines=40, section=None,
+                  outline=False, expected_digest=None):
+    rel = relative_path(source_ref)
+    if not (str(rel) in index._DOC_ROOT_FILES or (
+        rel.suffix.lower() == ".md" and (
+            (len(rel.parts) >= 2 and rel.parts[0] == "Docs")
+            or (len(rel.parts) == 3 and rel.parts[:2] == (".agent-sync", "knowledge"))
+        )
+    )):
+        raise ValidationError("source_ref", "choose an eligible Markdown document")
+    target = root.joinpath(*rel.parts)
+    if target.resolve() != target or any(
+        (parent / ".agent-sync" / "config.json").is_file()
+        for parent in target.parents if parent != root and root in parent.parents
+    ):
+        raise ValidationError("source_ref", "document is outside the workspace's ownership")
+    with target.open("rb") as stream:
+        raw = stream.read(8 * 1024 * 1024 + 1)
+    if len(raw) > 8 * 1024 * 1024:
+        raise ValidationError("source_ref", "document exceeds the 8 MiB read limit")
+    text = raw.decode("utf-8-sig")
+    digest = _digest(text)
+    if expected_digest is not None and digest != expected_digest:
+        raise ValidationError("expected_digest", "document changed since search")
+    lines = text.splitlines()
+    sections = _sections(lines)
+    result = {"source_ref": source_ref, "digest": digest,
+              "modified_at": _modified(target), "total_lines": len(lines)}
+    if outline:
+        return {**result, "sections": sections[start_line - 1:start_line - 1 + max_lines],
+                "next_section": start_line + max_lines if start_line - 1 + max_lines < len(sections) else None}
+    end = len(lines)
+    if section:
+        matches = [item for item in sections if item["heading"].casefold() == section.casefold()]
+        if len(matches) != 1:
+            raise ValidationError("section", "heading must match one section. Use its start line if repeated.")
+        anchor = matches[0]
+        start_line = max(start_line, anchor["start_line"])
+        end = anchor["end_line"]
+    content = []
+    chars = 0
+    for line in lines[start_line - 1:min(end, start_line - 1 + max_lines)]:
+        if len(line) > 8000 and not content:
+            raise ValidationError("start_line", "line exceeds the 8000-character read limit")
+        chars += len(line) + 1
+        if chars > 8001:
+            break
+        content.append(line)
+    last = start_line + len(content) - 1
+    next_line = last + 1 if content and last < end else None
+    return {**result, "content": "\n".join(content), "start_line": start_line,
+            "end_line": last, "next_line": next_line, "truncated": next_line is not None}
+
+
+def _tokens(text):
+    return set(re.findall(r"[^\W_]+", text.casefold()))
+
+
+def _passage(lines, sections, phrase, terms):
+    """Choose a passage by phrase, section matches, then local term density."""
+    starts = [(0, None)] if not sections or sections[0]["start_line"] != 1 else []
+    starts.extend((section["start_line"] - 1, section["heading"]) for section in sections)
+    best = (-1, -1, -1, 0)
+    anchor = (0, None)
+    for pos, (start, heading) in enumerate(starts):
+        end = starts[pos + 1][0] if pos + 1 < len(starts) else len(lines)
+        passage = lines[start:end]
+        if not passage:
+            continue
+        line = max(range(start, end), key=lambda i: (
+            phrase in lines[i].casefold(), len(terms & _tokens(lines[i])),
+            -len(lines[i]),
+        ))
+        heading_hits = len(terms & _tokens(heading or ""))
+        score = (phrase in lines[line].casefold(),
+                 len(terms & _tokens(" ".join(passage))) + 2 * heading_hits,
+                 len(terms & _tokens(lines[line])), -line)
+        if score > best:
+            best, anchor = score, (line, heading)
+    return anchor
+
+
+def fuse_search_hits(hits):
+    """Combine lexical and semantic ranks on a common reciprocal-rank scale."""
+    for hit in hits:
+        hit["rank_score"] = 0.0
+    for key in ("score", "semantic_similarity"):
+        ordered = sorted((hit for hit in hits if hit.get(key, 0) > 0),
+                         key=lambda hit: -hit[key])
+        previous = None
+        rank = 0
+        for position, hit in enumerate(ordered, 1):
+            if hit[key] != previous:
+                previous = hit[key]
+                rank = position
+            hit["rank_score"] += 1 / (60 + rank)
+    hits.sort(key=lambda hit: (-hit["rank_score"], -hit.get("semantic_similarity", 0), -hit["score"]))
+
+
+def _semantic_passage(lines, sections, match):
+    _, heading, piece = match
+    fragment = piece.partition("\n")[2].strip()
+    body = "\n".join(lines)
+    start = body.find(fragment) if fragment else -1
+    if start >= 0:
+        return body.count("\n", 0, start), heading, index._fallback_snippet(fragment, [])
+    line = next((s["start_line"] - 1 for s in sections if s["heading"] == heading), 0)
+    return line, heading, index._fallback_snippet(fragment or piece, [])
+
+
+def search(sync, query, *, kind=None, doc_kind=None, folder=None, recursive=True, reports_only=False,
+           semantic=None):
+    """Rank a consistent live snapshot, including files absent from the index."""
+    if not query.strip():
+        raise ValidationError("query", "must be a non-blank string")
+    prefix = relative_path(folder) if folder else None
+    entries = []
+    if kind != "doc" and not doc_kind and not prefix:
+        entries.extend(("record", r.id, r.id, index._record_body(r), r)
+                       for r in sync.list_knowledge())
+    if kind != "record":
+        entries.extend(("doc", path, title, body, None)
+                       for path, title, body in index._iter_docs(sync.root)
+                       if in_scope(path, prefix, recursive)
+                       and (not (doc_kind or reports_only)
+                            or index.classify_doc_kind(path) == (doc_kind or "report")))
+    stored = {}
+    try:
+        if index.index_path(sync).is_file():
+            conn = index._open_readonly(index.index_path(sync))
+            try:
+                stored = {(row[0], row[1]): row[2] for row in conn.execute(
+                    "SELECT source_kind, source_ref, digest FROM indexed_docs")}
+            finally:
+                conn.close()
+    except sqlite3.Error:
+        pass
+    hits = []
+    semantic_matches, diagnostic = semantic.matches(sync, entries) if semantic else ({}, None)
+    current = 0
+    terms = _tokens(query) - index._QUESTION_WORDS
+    terms = terms or _tokens(query)
+    phrase = query.strip().casefold()
+    for source_kind, path, title, body, record in entries:
+        status = record.status if record else ""
+        current += stored.get((source_kind, path)) == index._entry_digest(title, body, status)
+        identity = _tokens(path + " " + title)
+        matched = terms & (identity | _tokens(body))
+        exact = phrase in (path + " " + title + " " + body).casefold()
+        lexical = exact or len(matched) >= (2 if len(terms) >= 4 else 1)
+        semantic_match = semantic_matches.get((source_kind, path))
+        if not lexical and semantic_match is None:
+            continue
+        lines = body.splitlines()
+        sections = _sections(lines) if not record else []
+        line, section = _passage(lines, sections, phrase, matched)
+        snippet = index._fallback_snippet(lines[line] if lines else "", sorted(matched))
+        heading_matches = max(
+            (len(matched & _tokens(section["heading"])) for section in sections), default=0,
+        )
+        score = (4 * len(matched) + 3 * len(matched & identity) + 2 * heading_matches + 5 * exact
+                 if lexical else 0)
+        hit = {"source_kind": source_kind, "source_ref": path, "title": title,
+               "score": score, "snippet": snippet, "matched_terms": sorted(matched),
+               "matched_by": ["live_text"] if lexical else [],
+               "strength": "strong" if exact or matched == terms else "partial"}
+        if lexical and heading_matches:
+            hit["matched_by"].append("heading")
+        if semantic_match is not None:
+            hit["matched_by"].append("semantic")
+            hit["semantic_similarity"] = semantic_match[0]
+            if not lexical:
+                hit["strength"] = "semantic"
+            if not record and not exact:
+                line, section, hit["snippet"] = _semantic_passage(lines, sections, semantic_match)
+        if record:
+            hit.update(record_id=path, revision=record.revision, status=status,
+                       needs_review=bool(record.disputed_by or record.review_reasons))
+        else:
+            hit.update(doc_kind=index.classify_doc_kind(path), start_line=line + 1,
+                       section=section, digest=_digest(body))
+            try:
+                hit["modified_at"] = _modified(sync.root / path)
+            except OSError:
+                pass
+        hits.append(hit)
+    hits.sort(key=lambda hit: (-hit["score"], hit["source_kind"], hit["source_ref"]))
+    result = {"mode": "live_text", "query": query, "hits": hits,
+              "coverage": {"eligible_readable": len(entries), "indexed_current": current,
+                           "missing_or_stale": len(entries) - current}}
+    if hits and all(hit["strength"] == "partial" for hit in hits):
+        result["match"] = "partial"
+    if diagnostic is not None:
+        result["semantic"] = diagnostic
+        if diagnostic["status"] == "used":
+            result["mode"] = "hybrid"
+            fuse_search_hits(hits)
+    return result

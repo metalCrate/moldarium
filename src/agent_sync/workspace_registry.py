@@ -176,3 +176,46 @@ def registration_status(root: Path, enabled: bool | None = None) -> dict:
         "auto_register": auto_register,
         "is_registered": auto_register and any(item.path == root for item in load_workspaces()),
     }
+
+
+def register_workspace(
+    root: Path,
+    *,
+    name: str | None = None,
+    workspace_type: str | None = None,
+) -> dict:
+    """Explicitly register an initialized workspace in the machine registry."""
+    root = local_path(str(root)).resolve()
+    local_path(str(root))
+    if workspace_type is not None and workspace_type not in ("project", "research"):
+        raise ValidationError("workspace_type", "must be project or research")
+    if name is not None and not name.strip():
+        raise ValidationError("name", "must be non-blank")
+    path = _config_path(root)
+    with _registry_lock():
+        config = _read_object(path)
+        settings = _settings(config)
+        updated_settings = {**settings, "auto_register": True}
+        if workspace_type is not None:
+            updated_settings["workspace_type"] = workspace_type
+        if updated_settings != settings:
+            config["moldarium"] = updated_settings
+            _write_object(path, config)
+        kind = updated_settings.get(
+            "workspace_type",
+            "research" if root.name.casefold() == "research" else "project",
+        )
+        chosen_name = name.strip() if name is not None else root.name
+        workspaces = [w for w in load_workspaces() if w.path != root]
+        workspaces.append(Workspace(chosen_name, root, kind))
+        _write_object(registry_path(), {"workspaces": [
+            {"name": w.name, "path": str(w.path), "type": w.workspace_type}
+            for w in workspaces
+        ]})
+    return {
+        "workspace": str(root),
+        "name": chosen_name,
+        "type": kind,
+        "auto_register": True,
+        "is_registered": True,
+    }

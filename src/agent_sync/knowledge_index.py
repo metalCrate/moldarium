@@ -15,6 +15,7 @@ No network, no LLM (D29, D34). Python 3.11+ stdlib only.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -37,6 +38,41 @@ _MAX_TOKENS = 64
 _H1_RE = re.compile(r"#\s+(.+?)\s*$")
 
 _DOC_ROOT_FILES = ("AGENTS.md", "README.md")
+DOC_KINDS = ("handoff", "report", "task", "knowledge_note", "doc")
+
+
+def classify_doc_kind(rel_path: str) -> str:
+    """Classify a workspace-relative document path by its role."""
+    parts = [part.casefold() for part in rel_path.replace("\\", "/").strip("/").split("/") if part]
+    if len(parts) >= 2 and parts[0] == "docs":
+        if parts[1] == "handoffs":
+            return "handoff"
+        if parts[1] == "reports":
+            return "report"
+        if parts[1] == "tasks":
+            return "task"
+    if len(parts) >= 2 and parts[0] == ".agent-sync" and parts[1] == "knowledge":
+        return "knowledge_note"
+    return "doc"
+
+
+def list_workspace_docs(root: Path) -> list[dict]:
+    """Return workspace Markdown metadata without following escaping symlinks."""
+    resolved_root = Path(root).resolve()
+    docs: list[dict] = []
+    for rel, title, _ in _iter_docs(resolved_root):
+        candidate = resolved_root / Path(rel)
+        try:
+            if candidate.resolve() != candidate:
+                continue
+        except (OSError, RuntimeError):
+            continue
+        docs.append({
+            "path": rel,
+            "title": title,
+            "doc_kind": classify_doc_kind(rel),
+        })
+    return docs
 
 
 # ---------------------------------------------------------------------------
@@ -119,15 +155,24 @@ def _iter_docs(root: Path):
     ``utf-8-sig`` (D12, PowerShell BOMs). Unreadable or non-UTF-8 files are
     skipped, never fatal (Windows locked files).
     """
-    root = Path(root)
+    root = Path(root).resolve()
     paths: list[Path] = []
     for name in _DOC_ROOT_FILES:
         candidate = root / name
         if candidate.is_file():
             paths.append(candidate)
     docs_dir = root / "Docs"
-    if docs_dir.is_dir():
-        paths.extend(sorted(p for p in docs_dir.rglob("*.md") if p.is_file()))
+    if docs_dir.resolve() == docs_dir and docs_dir.is_dir():
+        for directory, children, names in os.walk(docs_dir):
+            folder = Path(directory)
+            if (folder / ".agent-sync" / "config.json").is_file():
+                children.clear()
+                continue
+            children[:] = sorted(
+                name for name in children
+                if (folder / name).resolve() == folder / name
+            )
+            paths.extend(folder / name for name in sorted(names) if name.lower().endswith(".md"))
     knowledge_dir = root / ".agent-sync" / "knowledge"
     if knowledge_dir.is_dir():
         paths.extend(sorted(p for p in knowledge_dir.glob("*.md") if p.is_file()))
@@ -142,8 +187,10 @@ def _iter_docs(root: Path):
             continue
         seen.add(rel)
         try:
+            if path.resolve() != path:
+                continue
             text = path.read_bytes().decode("utf-8-sig")
-        except (OSError, UnicodeDecodeError):
+        except (OSError, RuntimeError, UnicodeDecodeError):
             continue
         title = _first_h1(text) or path.name
         yield rel, title, text
@@ -394,7 +441,8 @@ def _sanitize_query(query: str) -> str | None:
     return " ".join('"' + token.replace('"', '""') + '"' for token in tokens)
 
 
-def _fts_hits(conn: sqlite3.Connection, query: str, limit, kind) -> list[dict]:
+def _fts_hits(conn: sqlite3.Connection, query: str, limit, kind,
+              doc_kind: str | None = None) -> list[dict]:
     match = _sanitize_query(query)
     if match is None:
         return []
@@ -415,15 +463,17 @@ def _fts_hits(conn: sqlite3.Connection, query: str, limit, kind) -> list[dict]:
         " WHERE docs_fts MATCH ?"
     )
     params: list = [match]
-    if kind is not None:
+    effective_kind = "doc" if doc_kind is not None else kind
+    if effective_kind is not None:
         sql += " AND f.source_kind = ?"
-        params.append(kind)
+        params.append(effective_kind)
     sql += " ORDER BY score ASC, f.source_kind ASC, f.source_ref ASC"
-    if limit is not None:
+    if limit is not None and doc_kind is None:
         sql += " LIMIT ?"
         params.append(limit)
-    return [
-        {
+    hits: list[dict] = []
+    for row in conn.execute(sql, params):
+        hit = {
             "source_kind": row["source_kind"],
             "source_ref": row["source_ref"],
             "title": row["title"],
@@ -432,8 +482,15 @@ def _fts_hits(conn: sqlite3.Connection, query: str, limit, kind) -> list[dict]:
             "score": row["score"],
             "snippet": row["snippet"],
         }
-        for row in conn.execute(sql, params)
-    ]
+        if hit["source_kind"] == "doc":
+            dk = classify_doc_kind(hit["source_ref"])
+            if doc_kind is not None and dk != doc_kind:
+                continue
+            hit["doc_kind"] = dk
+        hits.append(hit)
+        if limit is not None and len(hits) >= limit:
+            break
+    return hits
 
 
 def _fallback_snippet(text: str, terms: list[str], max_len: int = 160) -> str:
@@ -463,7 +520,7 @@ _QUESTION_WORDS = frozenset(
 
 
 def _fallback_hits(sync, root: Path, query: str, limit, kind, *, partial=False,
-                   records=None) -> list[dict]:
+                   records=None, doc_kind: str | None = None) -> list[dict]:
     """Deterministic substring search over live records (and docs).
 
     Used when ``index.db`` is absent or FTS5 is unavailable. Case-insensitive
@@ -481,7 +538,7 @@ def _fallback_hits(sync, root: Path, query: str, limit, kind, *, partial=False,
         return []
     hits: list[dict] = []
 
-    def add(source_kind, source_ref, title, status, body):
+    def add(source_kind, source_ref, title, status, body, dk=None):
         haystack = " ".join([source_ref, title, body]).casefold()
         matched = [term for term in terms if term in haystack]
         if not matched or (not partial and len(matched) != len(terms)):
@@ -494,7 +551,7 @@ def _fallback_hits(sync, root: Path, query: str, limit, kind, *, partial=False,
             score = -float(4 * len(matched) + 2 * identity_matches + statement_matches)
         else:
             score = -float(sum(haystack.count(term) for term in terms))
-        hits.append({
+        hit = {
             "source_kind": source_kind,
             "source_ref": source_ref,
             "title": title,
@@ -502,14 +559,21 @@ def _fallback_hits(sync, root: Path, query: str, limit, kind, *, partial=False,
             "digest": _entry_digest(title, body, status),
             "score": score,
             "snippet": _fallback_snippet(body, matched),
-        })
+        }
+        if dk is not None:
+            hit["doc_kind"] = dk
+        hits.append(hit)
 
-    if kind != "doc":
+    effective_kind = "doc" if doc_kind is not None else kind
+    if effective_kind != "doc":
         for record in sync.list_knowledge() if records is None else records:
             add("record", record.id, record.id, record.status, _record_body(record))
-    if kind != "record":
+    if effective_kind != "record":
         for rel, title, text in _iter_docs(root):
-            add("doc", rel, title, "", text)
+            dk = classify_doc_kind(rel)
+            if doc_kind is not None and dk != doc_kind:
+                continue
+            add("doc", rel, title, "", text, dk=dk)
 
     hits.sort(key=lambda h: (h["score"], h["source_kind"], h["source_ref"]))
     if limit is not None:
@@ -519,15 +583,20 @@ def _fallback_hits(sync, root: Path, query: str, limit, kind, *, partial=False,
 
 def search_index(sync, root: Path, query: str, *, limit: int | None = 10,
                  kind: str | None = None, recover: bool = False,
-                 records=None) -> dict:
+                 records=None, doc_kind: str | None = None) -> dict:
     """Ranked recall over the index, or a deterministic substring fallback.
 
     Strictly read-only: never creates or writes ``index.db`` or ``state.db``.
     ``kind`` filters to ``'record'`` or ``'doc'`` (None searches both).
+    ``doc_kind`` filters document hits to one of ``DOC_KINDS``.
     ``limit=None`` returns every hit. Works on ``AgentSync.open_readonly``.
     """
     if not isinstance(query, str) or not query.strip():
         raise ValidationError("query", "must be a non-blank string")
+    if doc_kind is not None and doc_kind not in DOC_KINDS:
+        raise ValidationError("doc_kind", "must be one of: " + ", ".join(DOC_KINDS))
+    if kind == "record" and doc_kind is not None:
+        return {"mode": "fallback", "query": query, "hits": []}
     root = Path(root)
     path = index_path(sync)
     if path.is_file() and fts5_available():
@@ -540,7 +609,7 @@ def search_index(sync, root: Path, query: str, *, limit: int | None = 10,
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='docs_fts'"
                 ).fetchone()
                 if has_fts and (records is None or _record_index_matches(conn, records)):
-                    hits = _fts_hits(conn, query, limit, kind)
+                    hits = _fts_hits(conn, query, limit, kind, doc_kind=doc_kind)
                     if hits or not recover:
                         return {"mode": "fts5", "query": query, "hits": hits}
             finally:
@@ -548,7 +617,7 @@ def search_index(sync, root: Path, query: str, *, limit: int | None = 10,
         except sqlite3.Error:
             # A locked or corrupt index must not break search: fall back.
             pass
-    return _search_fallback(sync, root, query, limit, kind, recover, records)
+    return _search_fallback(sync, root, query, limit, kind, recover, records, doc_kind=doc_kind)
 
 
 def _record_index_matches(conn, records) -> bool:
@@ -564,16 +633,30 @@ def _record_index_matches(conn, records) -> bool:
     )
 
 
-def _search_fallback(sync, root, query, limit, kind, recover, records):
-    hits = _fallback_hits(sync, root, query, limit, kind, records=records)
+def search_live_documents(sync, root: Path, query: str) -> list[str]:
+    """Return matching document paths independently of index freshness."""
+    return [hit["source_ref"] for hit in _fallback_hits(sync, root, query, None, "doc")]
+
+
+def _search_fallback(sync, root, query, limit, kind, recover, records, *, doc_kind=None):
+    hits = _fallback_hits(sync, root, query, limit, kind, records=records, doc_kind=doc_kind)
     if recover and not hits:
-        hits = _fallback_hits(sync, root, query, limit, kind, partial=True, records=records)
+        hits = _fallback_hits(
+            sync, root, query, limit, kind, partial=True, records=records, doc_kind=doc_kind,
+        )
         if hits:
             return {"mode": "fallback", "match": "partial", "query": query, "hits": hits}
     return {"mode": "fallback", "query": query, "hits": hits}
 
 
-def search_current_records(sync, query: str, *, limit: int) -> list[dict]:
+def search_current_records(
+    sync,
+    query: str,
+    *,
+    limit: int,
+    include_reports: bool = False,
+    include_all_docs: bool = False,
+) -> list[dict]:
     """Return bounded search cards with metadata from the open database snapshot."""
     records = sync.list_knowledge()
     current = {record.id: record for record in records}
@@ -584,10 +667,30 @@ def search_current_records(sync, query: str, *, limit: int) -> list[dict]:
     for hit in document["hits"]:
         record = current[hit["source_ref"]]
         cards.append({
+            "source_kind": "record",
             "record_id": record.id,
             "revision": record.revision,
             "status": record.status,
             "needs_review": bool(record.disputed_by or record.review_reasons),
             "snippet": hit["snippet"],
         })
-    return cards
+    if (include_reports or include_all_docs) and len(cards) < limit:
+        remaining = limit - len(cards)
+        doc_result = search_index(
+            sync,
+            sync.root,
+            query,
+            limit=remaining,
+            kind="doc",
+            doc_kind=None if include_all_docs else "report",
+            recover=True,
+        )
+        for hit in doc_result["hits"]:
+            cards.append({
+                "source_kind": "doc",
+                "source_ref": hit["source_ref"],
+                "title": hit["title"],
+                "doc_kind": hit.get("doc_kind", classify_doc_kind(hit["source_ref"])),
+                "snippet": hit["snippet"],
+            })
+    return cards[:limit]

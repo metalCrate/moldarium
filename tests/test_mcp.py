@@ -24,6 +24,21 @@ from pathlib import Path
 import pytest
 
 from agent_sync import completion, delegate, mcp_server
+
+
+@pytest.fixture(autouse=True)
+def _disable_search_telemetry(monkeypatch, no_real_secrets):
+    monkeypatch.setenv("MOLDARIUM_SEARCH_TELEMETRY", "off")
+    monkeypatch.setenv("AGENT_SYNC_LEGACY_DELEGATION", "1")
+
+
+def test_legacy_delegation_is_hidden_by_default(monkeypatch):
+    monkeypatch.delenv("AGENT_SYNC_LEGACY_DELEGATION", raising=False)
+    server = mcp_server._Server(None)
+    assert {"list_models", "delegate", "wait"}.isdisjoint(server._schemas)
+    assert "context" in server._schemas
+
+
 from agent_sync.core import AgentSync
 from agent_sync.errors import DelegationError
 from test_delegate import (  # noqa: F401  (fixtures; no_real_secrets is autouse)
@@ -166,6 +181,7 @@ class Client:
 @pytest.fixture
 def server_env(home, bin_dir, record_path):
     env = _clean_env()
+    env["AGENT_SYNC_LEGACY_DELEGATION"] = "1"
     env["USERPROFILE"] = env["HOME"] = str(home)
     env["PYTHONPATH"] = str(SRC)
     system = (

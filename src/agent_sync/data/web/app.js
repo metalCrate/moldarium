@@ -23,14 +23,24 @@
 (function () {
   var OVERVIEW_POLL_MS = 5000;
   var HISTORY_LIMIT = 25;
-  var TOKEN_HEADER = "X-AgentSync-Token";
+  var embedded = window.location.pathname === "/hub/";
+  var apiBase = embedded ? "/hub/api/" : "/api/";
+  var TOKEN_HEADER = embedded ? "X-Moldarium-Import" : "X-AgentSync-Token";
   var apiToken = null;
 
   function bootstrapToken() {
     var hash = window.location.hash || "";
     if (hash.charAt(0) === "#") hash = hash.slice(1);
-    var token = new URLSearchParams(hash).get("t");
-    if (token) apiToken = token;
+    var token = embedded ? (/^[\w-]{43}$/.test(hash) ? hash : null)
+      : new URLSearchParams(hash).get("t");
+    if (token) {
+      apiToken = token;
+      if (embedded) {
+        document.querySelectorAll("#moldarium-hub-nav a").forEach(function (link) {
+          link.hash = token;
+        });
+      }
+    }
   }
 
   function apiHeaders() {
@@ -444,7 +454,7 @@
     if (!force && cached && Date.now() - cached.at < MSG_REFRESH_MS) return;
     if (msgInFlight.has(key)) return;
     msgInFlight.add(key);
-    var url = "/api/transcript?project=" + encodeURIComponent(projectKey)
+    var url = apiBase + "transcript?project=" + encodeURIComponent(projectKey)
       + "&delegation=" + encodeURIComponent(delegationId) + "&limit=20";
     fetch(url, { cache: "no-store", headers: apiHeaders() })
       .then(function (res) {
@@ -705,7 +715,7 @@
   function renderProjectSelector() {
     var projects = state.projects;
     var signature = JSON.stringify(projects.map(function (p) {
-      return [projectId(p), p.root, p.db_status, (p.roots || []).length];
+      return [projectId(p), p.root, p.db_status, (p.roots || []).length, p.pending_review_count || 0];
     }));
     if (signature === state.selectSignature) return;
     state.selectSignature = signature;
@@ -718,6 +728,8 @@
     projects.forEach(function (p) {
       var label = String(p.root || projectId(p));
       var extra = (p.roots || []).length - 1;
+      if (p.pending_review_count) label += " · " + p.pending_review_count + " pending review"
+        + (p.pending_review_count === 1 ? "" : "s");
       if (extra > 0) label += "  (+" + extra + " root" + (extra > 1 ? "s" : "") + ")";
       if (p.db_status && p.db_status !== "ok") {
         label += "  — " + (DB_STATUS_LABELS[p.db_status] || p.db_status);
@@ -796,6 +808,54 @@
         h("p", { class: "section-note", text: "Delegation lock files are probed independently and may still be shown below." })));
     }
     var unavailable = dbOk ? null : "Unavailable — the database is not readable.";
+    if ((project.pending_reviews || []).length) {
+      cards.push(sectionCard("Pending reviews", project.pending_review_count || project.pending_reviews.length,
+        project.pending_reviews.map(function (request) {
+          var outcome = request.latest_outcome;
+          return h("li", {}, h("div", { class: "row-body" },
+            badge("warn", request.status === "awaiting_evidence" ? "Awaiting evidence"
+              : request.commit ? "Awaiting review" : "Needs commit"),
+            h("p", { text: request.title }),
+            h("p", { class: "section-note", text: "Request #" + request.id + " · "
+              + (request.reviewer || "Reviewer unassigned") + (request.commit ? " · " + request.commit : "") }),
+            outcome ? h("p", { text: outcome.verdict.replace(/_/g, " ") + " · " + outcome.reviewer + " · " + outcome.report }) : "",
+            outcome ? h("ul", {}, (outcome.evidence_needed || []).map(function (item) {
+              return h("li", { text: item });
+            })) : ""));
+        })));
+    }
+    var reviewRuns = (project.review_runs || []).filter(function (run) { return run.kind !== "audit"; });
+    var auditRuns = (project.review_runs || []).filter(function (run) { return run.kind === "audit"; });
+    if (reviewRuns.length) {
+      cards.push(sectionCard("Pi reviews", reviewRuns.length,
+        reviewRuns.map(function (run) {
+          var label = String(run.verdict || run.status).replace(/_/g, " ");
+          return h("li", {}, h("div", { class: "row-body" },
+            badge(run.status === "completed" ? "ok" : "warn", label),
+            h("p", { text: "Request #" + run.request_id + " · " + run.model + " · " + run.thinking }),
+            h("p", { class: "section-note", text: run.commit + " · " + run.run_id }),
+            run.handoff ? h("p", { text: run.handoff }) : "",
+            run.error ? h("p", { text: run.error }) : ""));
+        })));
+    }
+    if (auditRuns.length) {
+      cards.push(sectionCard("Audits", auditRuns.length,
+        auditRuns.map(function (run) {
+          var progress = run.total_passes ? " · " + run.completed_passes + "/" + run.total_passes
+            + " passes completed" + (run.failed_passes ? " · " + run.failed_passes + " failed" : "") : "";
+          return h("li", {}, h("div", { class: "row-body" },
+            badge(run.status === "completed" ? "ok" : "warn",
+              String(run.status === "partial" ? "partial" : run.verdict || run.status).replace(/_/g, " ")),
+            h("p", { text: run.file_count + " files · " + run.model + " · " + run.thinking + progress }),
+            h("p", { class: "section-note", text: run.commit + " · " + run.run_id }),
+            run.handoff ? h("p", { text: run.handoff }) : "",
+            (run.failure_reasons || []).length ? h("ul", {}, run.failure_reasons.map(function (failure) {
+              return h("li", { text: failure.count + (failure.count === 1 ? " pass · " : " passes · ") + failure.reason });
+            })) : "",
+            run.consolidation_error ? h("p", { text: "Consolidation · " + run.consolidation_error }) : "",
+            run.error ? h("p", { text: run.error }) : ""));
+        })));
+    }
     cards.push(sectionCard(
       "Sessions", (project.sessions || []).length,
       (project.sessions || []).map(function (session) { return sessionRow(session, projectKey); }),
@@ -939,7 +999,7 @@
   function pollOverview() {
     if (state.overviewInFlight) return;
     state.overviewInFlight = true;
-    fetch("/api/overview", { cache: "no-store", headers: apiHeaders() })
+    fetch(apiBase + "overview", { cache: "no-store", headers: apiHeaders() })
       .then(function (res) {
         return res.json().catch(function () { return null; }).then(function (body) {
           if (!res.ok || !body || body.error || !Array.isArray(body.projects)) {
@@ -951,6 +1011,14 @@
       .then(function (body) {
         var wasDisconnected = state.overview.disconnected;
         state.projects = body.projects;
+        if (state.selectedId == null) {
+          var remembered = state.projects.find(function (p) {
+            return (document.cookie || "").split(/;\s*/).includes(
+              "moldarium-hub-workspace=" + encodeURIComponent(projectId(p))
+            );
+          });
+          if (remembered) state.selectedId = projectId(remembered);
+        }
         var stillThere = state.projects.some(function (p) {
           return projectId(p) === state.selectedId;
         });
@@ -1020,7 +1088,7 @@
     if (history.q) params.set("q", history.q);
     if (cursor) params.set("cursor", cursor);
 
-    fetch("/api/history?" + params.toString(), {
+    fetch(apiBase + "history?" + params.toString(), {
       cache: "no-store", headers: apiHeaders()
     })
       .then(function (res) {
@@ -1083,6 +1151,12 @@
   }
 
   function init() {
+    if (embedded) {
+      document.title = "Hub · Moldarium";
+      document.getElementById("hub-title").textContent = "Moldarium Hub";
+      document.getElementById("hub-tagline").textContent = "Read-only view of workspaces";
+      document.getElementById("moldarium-hub-nav").hidden = false;
+    }
     bootstrapToken();
     dom.connBadge = document.getElementById("conn-badge");
     dom.connDetail = document.getElementById("conn-detail");
@@ -1104,6 +1178,8 @@
 
     dom.projectSelect.addEventListener("change", function () {
       state.selectedId = dom.projectSelect.value || null;
+      document.cookie = "moldarium-hub-workspace=" + encodeURIComponent(state.selectedId || "") +
+        "; Max-Age=31536000; Path=/; SameSite=Strict";
       var wasLoaded = state.history.loaded;
       resetHistory();
       renderOverview();

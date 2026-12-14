@@ -146,71 +146,8 @@ def _decode_cursor(kind: str, token: str):
 # ---------------------------------------------------------------------------
 
 
-class _HubHandler(BaseHTTPRequestHandler):
-    server_version = "AgentSyncHub"
-    sys_version = ""
-    protocol_version = "HTTP/1.1"  # every response carries Content-Length
-    timeout = 30  # drop idle keep-alive connections
-
-    def log_message(self, format, *args):  # noqa: A002 - stdlib signature
-        pass  # a dashboard poller must not spam the terminal
-
-    # -- responses ----------------------------------------------------------
-
-    def _send_json(self, status: int, document: dict) -> None:
-        body = json.dumps(document, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", CSP)
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _send_error_json(self, status: int, message: str) -> None:
-        self._send_json(status, {"error": hub._safe_text(message)})
-
-    # -- request guards ------------------------------------------------------
-
-    def _guard(self) -> bool:
-        """Strict Host allowlist + same-origin Origin check. The hostname
-        allowlist is the DNS-rebinding defense: a foreign name that resolves
-        to 127.0.0.1 still sends its own Host header and is rejected."""
-        port = self.server.server_port
-        host = self.headers.get("Host")
-        if not host or len(host) > 256:
-            self._send_error_json(403, "missing or malformed Host header")
-            return False
-        hostname, sep, port_text = host.rpartition(":")
-        if not sep:
-            hostname, port_text = host, ""
-        if hostname.lower() not in HOST_ALLOWLIST:
-            self._send_error_json(403, "Host not allowed")
-            return False
-        if port_text and (
-            not port_text.isdigit() or int(port_text) != port
-        ):
-            self._send_error_json(403, "Host port does not match this server")
-            return False
-        origin = self.headers.get("Origin")
-        if origin is not None and origin not in (
-            f"http://127.0.0.1:{port}",
-            f"http://localhost:{port}",
-        ):
-            self._send_error_json(403, "foreign Origin")
-            return False
-        return True
-
-    def _token_ok(self) -> bool:
-        """Fresh per-server secret (TASK-011D): loopback alone grants no
-        API access. The browser bootstraps it from the launch URL fragment
-        and sends it as a header — never in a request URL, log or response.
-        Compared in constant time; the token is never echoed back."""
-        supplied = self.headers.get(TOKEN_HEADER) or ""
-        return supplied.isascii() and hmac.compare_digest(
-            supplied, self.server.token
-        )
+class HubReadRoutes:
+    """Bounded JSON reads shared by both authenticated hub surfaces."""
 
     def _query_params(self, query: str) -> dict:
         try:
@@ -224,58 +161,6 @@ class _HubHandler(BaseHTTPRequestHandler):
             raise ValidationError("query", "malformed query string") from exc
         # Deterministic first-wins for repeated keys; unknown keys ignored.
         return {key: values[0] for key, values in parsed.items()}
-
-    # -- routes --------------------------------------------------------------
-
-    def do_GET(self) -> None:
-        if not self._guard():
-            return
-        if len(self.path) > MAX_URI_CHARS:
-            self._send_error_json(414, "request URI too long")
-            return
-        try:
-            parts = urlsplit(self.path)
-        except ValueError:
-            self._send_error_json(400, "malformed request URI")
-            return
-        path = parts.path  # never unquoted: no filesystem lookup from input
-        if path.startswith("/api/") and not self._token_ok():
-            self._send_error_json(
-                401,
-                "missing or invalid hub token; open the full URL printed "
-                "by 'agent-sync hub --serve' (it carries the token)",
-            )
-            return
-        if path in ASSETS:
-            self._serve_asset(path)
-        elif path == "/api/overview":
-            self._api_overview()
-        elif path == "/api/history":
-            self._api_history(parts.query)
-        elif path == "/api/transcript":
-            self._api_transcript(parts.query)
-        elif path == "/api/prompts":
-            self._api_prompts()
-        else:
-            self._send_error_json(404, "not found")
-
-    def _serve_asset(self, path: str) -> None:
-        name, content_type = ASSETS[path]
-        try:
-            body = _asset_bytes(name)
-        except (OSError, ValueError):
-            # The frontend bundle ships separately (TASK-011B); a missing
-            # asset is a clean 404, never a traceback or a directory listing.
-            self._send_error_json(404, f"asset not bundled: {name}")
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Content-Security-Policy", CSP)
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(body)
 
     def _api_overview(self) -> None:
         try:
@@ -384,6 +269,124 @@ class _HubHandler(BaseHTTPRequestHandler):
         except (ValueError, TypeError, KeyError, OverflowError):
             self._send_error_json(400, "malformed request")
 
+class _HubHandler(HubReadRoutes, BaseHTTPRequestHandler):
+    server_version = "AgentSyncHub"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"  # every response carries Content-Length
+    timeout = 30  # drop idle keep-alive connections
+
+    def log_message(self, format, *args):  # noqa: A002 - stdlib signature
+        pass  # a dashboard poller must not spam the terminal
+
+    # -- responses ----------------------------------------------------------
+
+    def _send_json(self, status: int, document: dict) -> None:
+        body = json.dumps(document, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_error_json(self, status: int, message: str) -> None:
+        self._send_json(status, {"error": hub._safe_text(message)})
+
+    # -- request guards ------------------------------------------------------
+
+    def _guard(self) -> bool:
+        """Strict Host allowlist + same-origin Origin check. The hostname
+        allowlist is the DNS-rebinding defense: a foreign name that resolves
+        to 127.0.0.1 still sends its own Host header and is rejected."""
+        port = self.server.server_port
+        host = self.headers.get("Host")
+        if not host or len(host) > 256:
+            self._send_error_json(403, "missing or malformed Host header")
+            return False
+        hostname, sep, port_text = host.rpartition(":")
+        if not sep:
+            hostname, port_text = host, ""
+        if hostname.lower() not in HOST_ALLOWLIST:
+            self._send_error_json(403, "Host not allowed")
+            return False
+        if port_text and (
+            not port_text.isdigit() or int(port_text) != port
+        ):
+            self._send_error_json(403, "Host port does not match this server")
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None and origin not in (
+            f"http://127.0.0.1:{port}",
+            f"http://localhost:{port}",
+        ):
+            self._send_error_json(403, "foreign Origin")
+            return False
+        return True
+
+    def _token_ok(self) -> bool:
+        """Fresh per-server secret (TASK-011D): loopback alone grants no
+        API access. The browser bootstraps it from the launch URL fragment
+        and sends it as a header — never in a request URL, log or response.
+        Compared in constant time; the token is never echoed back."""
+        supplied = self.headers.get(TOKEN_HEADER) or ""
+        return supplied.isascii() and hmac.compare_digest(
+            supplied, self.server.token
+        )
+
+    # -- routes --------------------------------------------------------------
+
+    def do_GET(self) -> None:
+        if not self._guard():
+            return
+        if len(self.path) > MAX_URI_CHARS:
+            self._send_error_json(414, "request URI too long")
+            return
+        try:
+            parts = urlsplit(self.path)
+        except ValueError:
+            self._send_error_json(400, "malformed request URI")
+            return
+        path = parts.path  # never unquoted: no filesystem lookup from input
+        if path.startswith("/api/") and not self._token_ok():
+            self._send_error_json(
+                401,
+                "missing or invalid hub token; open the full URL printed "
+                "by 'agent-sync hub --serve' (it carries the token)",
+            )
+            return
+        if path in ASSETS:
+            self._serve_asset(path)
+        elif path == "/api/overview":
+            self._api_overview()
+        elif path == "/api/history":
+            self._api_history(parts.query)
+        elif path == "/api/transcript":
+            self._api_transcript(parts.query)
+        elif path == "/api/prompts":
+            self._api_prompts()
+        else:
+            self._send_error_json(404, "not found")
+
+    def _serve_asset(self, path: str) -> None:
+        name, content_type = ASSETS[path]
+        try:
+            body = _asset_bytes(name)
+        except (OSError, ValueError):
+            # The frontend bundle ships separately (TASK-011B); a missing
+            # asset is a clean 404, never a traceback or a directory listing.
+            self._send_error_json(404, f"asset not bundled: {name}")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _prompt_roots(self) -> list:
         from pathlib import Path
 
@@ -481,6 +484,13 @@ class _HubHandler(BaseHTTPRequestHandler):
         self.close_connection = True
 
 
+def close_web_cache(cache: dict | None) -> None:
+    # A standalone history request can still be resolving roots during shutdown.
+    for entry in list((cache or {}).values()):
+        if isinstance(entry, hub._WebLockDiscovery):
+            entry.close()
+
+
 class HubServer(ThreadingHTTPServer):
     """127.0.0.1 only. ``allow_reuse_address`` stays False so a fixed --port
     that is taken fails loudly instead of sharing/hijacking the bind
@@ -514,13 +524,7 @@ class HubServer(ThreadingHTTPServer):
         super().server_close()
         with self._overview_lock:
             cache, self.cache = self.cache, None
-            # A concurrent /api/history may add its cached root resolution
-            # to this dict without _overview_lock, so iterate a snapshot:
-            # a live dict view could raise "dictionary changed size during
-            # iteration" as the server shuts down.
-            for entry in list((cache or {}).values()):
-                if isinstance(entry, hub._WebLockDiscovery):
-                    entry.close()
+            close_web_cache(cache)
 
 
 def serve(

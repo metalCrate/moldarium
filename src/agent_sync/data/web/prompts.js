@@ -9,6 +9,7 @@
 "use strict";
 
 (function () {
+  if (window.location.pathname === "/hub/") return;
   var POLL_MS = 1500;
   var TOKEN_HEADER = "X-AgentSync-Token";
   var baseTitle = document.title;

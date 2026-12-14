@@ -115,3 +115,57 @@ def test_cli_opens_file_picker_with_selected_destination(research_workspace, mon
     assert cli.moldarium_main(["research", "import", "--project", str(research_workspace)]) == 0
     assert selected == [research_workspace]
     assert research_ui._entered_path(f'"{research_workspace}"') == Path(research_workspace)
+
+
+def test_import_detects_exact_content_duplicate_under_different_filename(tmp_path, research_workspace):
+    first_src = tmp_path / "Original.md"
+    copy_src = tmp_path / "Original (1).md"
+    payload = b"# Study\nLine one.\nLine two.\n"
+    first_src.write_bytes(payload)
+    copy_src.write_bytes(payload)
+
+    first = research_import.import_report(first_src, research_workspace)
+    dup = research_import.import_report(copy_src, research_workspace)
+    assert first.copied is True
+    assert dup.copied is False
+    assert dup.match_kind == "exact"
+    assert dup.path == first.path
+    assert dup.duplicate_of == first.path
+    assert list(first.path.parent.iterdir()) == [first.path]
+
+
+def test_import_detects_offset_near_duplicate_and_allows_force(tmp_path, research_workspace):
+    lines = [f"Finding line {i}: deterministic evidence measurement {i * 7}." for i in range(1, 25)]
+    src1 = tmp_path / "ReportA.md"
+    src2 = tmp_path / "ReportB.md"
+    src1.write_text("# Report A\n" + "\n".join(lines) + "\n", encoding="utf-8")
+    # Shifted by an extra header line and minor footer edit.
+    src2.write_text("# Report B\nDownloaded 2026-12-12\n" + "\n".join(lines) + "\n", encoding="utf-8")
+
+    first = research_import.import_report(src1, research_workspace)
+    assert first.copied is True
+    with pytest.raises(UsageError, match="Near-duplicate report"):
+        research_import.import_report(src2, research_workspace)
+
+    forced = research_import.import_report(src2, research_workspace, force=True)
+    assert forced.copied is True
+    assert forced.match_kind == "near_duplicate"
+    assert forced.duplicate_of == first.path
+    assert forced.similarity and forced.similarity >= 0.85
+
+
+def test_import_detects_segment_overlap(tmp_path, research_workspace):
+    lines = [f"Section {i}: spectral flux and onset calibration step {i}." for i in range(1, 30)]
+    full = tmp_path / "FullReport.md"
+    excerpt = tmp_path / "Excerpt.md"
+    full.write_text("# Full Report\n" + "\n".join(lines) + "\n", encoding="utf-8")
+    excerpt.write_text("# Excerpt\n" + "\n".join(lines[5:18]) + "\n", encoding="utf-8")
+
+    first = research_import.import_report(full, research_workspace)
+    seg = research_import.import_report(excerpt, research_workspace)
+    assert first.copied is True
+    assert seg.copied is True
+    assert seg.match_kind == "segment"
+    assert seg.duplicate_of == first.path
+    assert seg.similarity and seg.similarity >= 0.65
+    assert "overlaps" in seg.message()

@@ -48,8 +48,128 @@ def _document(reply):
     return document
 
 
+def test_research_discovery_search_and_read_with_stale_index(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    research = root / "Docs" / "research"
+    with AgentSync.init(root):
+        pass
+    with AgentSync.init(research) as sync:
+        folder = research / "Docs" / "Reports" / "MilSim"
+        folder.mkdir(parents=True)
+        (folder / "Other.md").write_text("# Other\nShared pipeline", encoding="utf-8")
+        knowledge_index.index_project(sync, research)
+    (folder / "Sensors.md").write_text(
+        "# Sensors\n\n## Architecture\nShared pipeline for all sensors.", encoding="utf-8",
+    )
+    (folder.parent / "Outside.md").write_text("# Outside\nShared pipeline", encoding="utf-8")
+    registry = tmp_path / ".moldarium" / "workspaces.json"
+    registry.parent.mkdir(exist_ok=True)
+    registry.write_text(json.dumps({"workspaces": [
+        {"name": "research", "path": str(research), "type": "research"},
+    ]}), encoding="utf-8")
+    monkeypatch.setenv("MOLDARIUM_MCP_READ_ONLY", "1")
+    monkeypatch.setenv("MOLDARIUM_SEARCH_TELEMETRY", "queries")
+    launch = ["--project", "."]
+    tools, reply, parent_search = _rpc(
+        "agent_sync.moldarium", launch, ("tools/list", {}), _call("workspace_list"),
+        _call("knowledge_search", query="Shared pipeline", all_docs=True),
+        cwd=root,
+    )
+    assert "knowledge_put" not in {tool["name"] for tool in tools["result"]["tools"]}
+    assert _document(parent_search)["hits"] == []
+    workspace = next(w["id"] for w in _document(reply)["workspaces"] if w["name"] == "research")
+    listing, search = _rpc(
+        "agent_sync.moldarium", launch,
+        _call("document_list", workspace=workspace, folder="Docs/Reports", recursive=False),
+        _call("search_registered_projects", workspace=workspace, folder="Docs/Reports/MilSim",
+              source_kind="doc", query="shared pipeline"),
+        cwd=root,
+    )
+    assert _document(listing)["folders"] == ["Docs/Reports/MilSim"]
+    result = _document(search)
+    assert result["total"] == 2
+    assert result["coverage"][0]["missing_or_stale"] == 1
+    hit = next(h for h in result["hits"] if h["source_ref"].endswith("/Sensors.md"))
+    assert hit["section"] == "Architecture"
+    read, escape = _rpc(
+        "agent_sync.moldarium", launch,
+        _call("document_read", workspace=workspace, source_ref=hit["source_ref"],
+              start_line=hit["start_line"], expected_digest=hit["digest"]),
+        _call("document_read", workspace=workspace, source_ref="../README.md"),
+        cwd=root,
+    )
+    assert _document(read)["content"] == "Shared pipeline for all sensors."
+    assert escape["result"]["isError"]
+    assert not registry.with_name("search-telemetry.db").exists()
+
+
+def test_hybrid_mcp_finds_nonlexical_passage_and_excludes_stale_embeddings(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from agent_sync import embeddings
+
+    root = tmp_path / "project"
+    with AgentSync.init(root) as sync:
+        folder = root / "Docs" / "Reports" / "MilSim"
+        folder.mkdir(parents=True)
+        live = folder / "Signals.md"
+        live.write_text("# Systems\n\n## Common transport\nEmitters share an event bus.", encoding="utf-8")
+        stale = folder / "Stale.md"
+        stale.write_text("# Old material", encoding="utf-8")
+        (folder.parent / "Outside.md").write_text("# Outside scope", encoding="utf-8")
+        embeddings.index_embeddings(
+            sync, root, model="trial",
+            embed_fn=lambda texts: [[1.0, 0.0] if "event bus" in text or "Systems" not in text
+                                     else [0.0, 1.0] for text in texts],
+        )
+    stale.write_text("# Replaced material", encoding="utf-8")
+
+    class Embedder(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert payload["model"] == "trial"
+            body = b'{"embeddings":[[1.0,0.0]]}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    monkeypatch.setenv("MOLDARIUM_SEMANTIC_MODEL", "trial")
+    monkeypatch.delenv("MOLDARIUM_SEMANTIC_MODEL_PATH", raising=False)
+    monkeypatch.setenv("MOLDARIUM_MCP_READ_ONLY", "1")
+    args = {"query": "how can unlike components cooperate", "folder": "Docs/Reports/MilSim"}
+    with HTTPServer(("127.0.0.1", 0), Embedder) as server:
+        monkeypatch.setenv("MOLDARIUM_SEMANTIC_ENDPOINT", f"http://127.0.0.1:{server.server_port}/api/embed")
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            baseline, hybrid = _rpc(
+                "agent_sync.moldarium", ["--project", "."],
+                _call("knowledge_search", **args),
+                _call("knowledge_search", mode="hybrid", **args), cwd=root,
+            )
+        finally:
+            server.shutdown()
+            thread.join()
+    assert _document(baseline)["hits"] == []
+    result = _document(hybrid)
+    assert result["mode"] == "hybrid"
+    hit, = result["hits"]
+    assert hit["source_ref"] == "Docs/Reports/MilSim/Signals.md"
+    assert hit["matched_by"] == ["semantic"]
+    assert hit["start_line"] == 3
+    assert hit["section"] == "Common transport"
+    monkeypatch.delenv("MOLDARIUM_SEMANTIC_MODEL")
+    fallback, = _rpc(
+        "agent_sync.moldarium", ["--project", "."],
+        _call("knowledge_search", mode="hybrid", **args), cwd=root,
+    )
+    assert _document(fallback)["semantic"]["status"] == "model_not_configured"
+    assert _document(fallback)["mode"] == "live_text"
+
+
 def test_bound_moldarium_and_legacy_share_bookkeeping(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
+    monkeypatch.delenv("AGENT_SYNC_LEGACY_DELEGATION", raising=False)
     root = tmp_path / "existing project"
     with AgentSync.init(root):
         pass
@@ -75,6 +195,7 @@ def test_bound_moldarium_and_legacy_share_bookkeeping(tmp_path, monkeypatch):
         _call("project_status"),
         _call("event_list", limit=1),
         _call("project_status", project=str(tmp_path / "other project")),
+        _call("context"),
         cwd=root,
     )
     assert replies[0]["result"]["serverInfo"]["name"] == "moldarium"
@@ -93,11 +214,15 @@ def test_bound_moldarium_and_legacy_share_bookkeeping(tmp_path, monkeypatch):
     assert status["sessions"]["ended"] == 1
     assert len(_document(replies[10])["events"]) == 1
     assert replies[11]["error"]["code"] == -32602
+    snapshot = _document(replies[12])["snapshot"]
+    assert "event_publish" in snapshot and "search_registered_projects" in snapshot
+    assert "agent-sync publish" not in snapshot
+    assert "session mcp" not in snapshot
 
     legacy = _rpc("agent_sync", [], initialize, list_tools,
                   _call("knowledge_get", project=str(root), id=record["id"]), cwd=root)
     assert legacy[0]["result"]["serverInfo"]["name"] == "agent-sync"
-    assert "delegate" in {tool["name"] for tool in legacy[1]["result"]["tools"]}
+    assert "delegate" not in {tool["name"] for tool in legacy[1]["result"]["tools"]}
     assert _document(legacy[2])["record"]["statement"] == record["statement"]
 
 
@@ -119,6 +244,7 @@ def test_generated_config_and_unbound_mode(tmp_path):
     assert "session_start" not in tools
     assert tools["project_status"]["inputSchema"]["required"] == ["project"]
     assert replies[1]["result"]["isError"]
+    assert "moldarium init" in replies[1]["result"]["content"][0]["text"]
     assert not (tmp_path / ".agent-sync").exists()
 
 
@@ -236,7 +362,8 @@ def test_fresh_agent_finds_decision_and_evidence_among_docs(tmp_path, monkeypatc
         hits = _document(reply)["hits"]
         assert len(hits) <= 3
         assert record_id in [hit["source_ref"] for hit in hits]
-    assert _document(replies[0])["mode"] == ("fts5" if indexed else "fallback")
+    assert _document(replies[0])["mode"] == "live_text"
+    assert _document(replies[0])["coverage"]["indexed_current"] == (5 if indexed else 0)
     assert _document(replies[2])["match"] == "partial"
     assert any(hit["source_kind"] == "doc" for hit in _document(replies[3])["hits"])
     assert _document(replies[4])["hits"] == []
@@ -282,8 +409,8 @@ def test_registered_search_returns_only_opted_in_sources(tmp_path, monkeypatch, 
     assert ("project" in tool["inputSchema"]["properties"]) is not bound
     result = _document(reply)
     hits = result["hits"]
-    assert len(hits) == 6
-    assert [hit["source"]["project"] for hit in hits] == [str(root), str(research)] * 3
+    assert len(hits) == result["total"] == 10
+    assert [hit["source"]["project"] for hit in hits] == [str(root), str(research)] * 5
     assert hits[0]["source"] == {
         "name": "Project", "project": str(root), "workspace_type": "project",
         "scope": "this_project",
@@ -364,7 +491,7 @@ def test_registered_search_returns_live_results_when_index_is_stale(tmp_path, mo
 
 
 def test_registered_search_preserves_healthy_hits_after_decode_error(tmp_path, monkeypatch):
-    from agent_sync import mcp_server, workspace_registry
+    from agent_sync import mcp_server, retrieval, workspace_registry
 
     monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
     healthy, damaged = tmp_path / "healthy", tmp_path / "damaged"
@@ -379,14 +506,14 @@ def test_registered_search_preserves_healthy_hits_after_decode_error(tmp_path, m
         workspace_registry.Workspace("Damaged", damaged, "research"),
         workspace_registry.Workspace("Healthy", healthy, "project"),
     ])
-    original_search = knowledge_index.search_current_records
+    original_search = retrieval.search
 
     def search(sync, *args, **kwargs):
         if sync.root == damaged:
             raise json.JSONDecodeError("Invalid stored record", "", 0)
         return original_search(sync, *args, **kwargs)
 
-    monkeypatch.setattr(knowledge_index, "search_current_records", search)
+    monkeypatch.setattr(retrieval, "search", search)
     result = mcp_server._search_registered_projects(
         {"project": str(tmp_path), "query": "archive fingerprints"}, threading.Event(),
     )
@@ -477,9 +604,14 @@ def test_search_telemetry_separates_calls_from_project_state(tmp_path, monkeypat
     database = registry.with_name("search-telemetry.db")
     with sqlite3.connect(database) as conn:
         conn.row_factory = sqlite3.Row
+        from agent_sync import search_telemetry as _st
+
         success, rejected, no_hits, failed = conn.execute(
-            "SELECT * FROM search_calls ORDER BY call_id",
+            "SELECT * FROM search_calls WHERE tool_name = ? ORDER BY call_id",
+            (_st.TOOL_NAME,),
         ).fetchall()
+        all_rows = conn.execute("SELECT tool_name FROM search_calls ORDER BY call_id").fetchall()
+        assert any(row["tool_name"] == "project_status" for row in all_rows)
     expected_size = len(reply["result"]["content"][0]["text"].encode("utf-8"))
     assert success["tool_name"] == "search_registered_projects"
     assert success["server_mode"] == "bound"
@@ -578,3 +710,156 @@ def test_bound_mcp_announces_without_agent_calls_and_honors_opt_out(tmp_path, mo
     _rpc("agent_sync.moldarium", ["--project", "."], ("tools/list", {}),
          cwd=research, auto_register=True)
     assert workspace_registry.load_workspaces() == []
+
+
+def test_knowledge_search_classifies_and_filters_doc_kinds(tmp_path):
+    root = tmp_path / "doc-kinds"
+    with AgentSync.init(root) as sync:
+        sync.put_knowledge(
+            {"id": "dec.boundary", "category": "decision", "status": "accepted",
+             "statement": "Signal token for boundary decision"},
+            expected_revision=0, author_kind="user",
+        )
+    (root / "Docs" / "Handoffs").mkdir(parents=True, exist_ok=True)
+    (root / "Docs" / "Reports").mkdir(parents=True, exist_ok=True)
+    (root / "Docs" / "Tasks").mkdir(parents=True, exist_ok=True)
+    (root / "Docs" / "Handoffs" / "H-01.md").write_text("# Handoff One\nSignal token in handoff", encoding="utf-8")
+    (root / "Docs" / "Reports" / "R-01.md").write_text("# Report One\nSignal token in report", encoding="utf-8")
+    (root / "Docs" / "Tasks" / "T-01.md").write_text("# Task One\nSignal token in task", encoding="utf-8")
+    (root / "Docs" / "Architecture.md").write_text("# Architecture\nSignal token in arch", encoding="utf-8")
+
+    # Fallback mode (before index.db exists) and FTS5 mode (after index_project).
+    for build_index in (False, True):
+        if build_index:
+            with AgentSync.open_readonly(root) as sync:
+                knowledge_index.index_project(sync, root)
+        all_reply, handoff_reply, report_reply = _rpc(
+            "agent_sync.moldarium", ["--project", "."],
+            _call("knowledge_search", query="Signal token", all_docs=True, limit=10),
+            _call("knowledge_search", query="Signal token", doc_kind="handoff", limit=10),
+            _call("knowledge_search", query="Signal token", doc_kind="report", limit=10),
+            cwd=root,
+        )
+        all_hits = _document(all_reply)["hits"]
+        doc_hits = [h for h in all_hits if h["source_kind"] == "doc"]
+        assert doc_hits and all("doc_kind" in h for h in doc_hits)
+        assert all("doc_kind" not in h for h in all_hits if h["source_kind"] == "record")
+
+        h_hits = _document(handoff_reply)["hits"]
+        assert [(h["source_ref"], h["doc_kind"]) for h in h_hits] == [
+            ("Docs/Handoffs/H-01.md", "handoff"),
+        ]
+        r_hits = _document(report_reply)["hits"]
+        assert [(h["source_ref"], h["doc_kind"]) for h in r_hits] == [
+            ("Docs/Reports/R-01.md", "report"),
+        ]
+
+
+def test_telemetry_logs_all_moldarium_mcp_tools_and_gathers_summary(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
+    monkeypatch.setenv("MOLDARIUM_SEARCH_TELEMETRY", "queries")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    root = tmp_path / "proj"
+    with AgentSync.init(root) as sync:
+        sync.put_knowledge(
+            {"id": "rec.one", "category": "decision", "status": "accepted",
+             "statement": "Telemetry logs all tools"},
+            expected_revision=0, author_kind="user",
+        )
+
+    _rpc(
+        "agent_sync.moldarium", ["--project", "."],
+        _call("knowledge_search", query="Telemetry", caller_model="Claude", caller_model_version="5.5 Haiku"),
+        _call("knowledge_get", id="rec.one", caller_model="GPT", caller_model_version="6.2 Astra"),
+        _call("context"),
+        _call("project_status"),
+        cwd=root,
+        auto_register=True,
+    )
+    from agent_sync import search_telemetry as _st
+
+    summary = _st.gather_telemetry()
+    by_tool = {row["tool_name"]: row for row in summary["mcp"]["by_tool"]}
+    assert {"knowledge_search", "knowledge_get", "context", "project_status"}.issubset(by_tool)
+    assert by_tool["knowledge_search"]["ok_calls"] == 1
+    by_model = {(row["caller_model"], row["caller_model_version"]): row for row in summary["mcp"]["by_model"]}
+    assert ("Claude", "5.5 Haiku") in by_model
+    assert ("GPT", "6.2 Astra") in by_model
+    assert ("unk", None) in by_model
+    assert summary["workspaces"][0]["name"] == "proj"
+    assert summary["workspaces"][0]["records_total"] == 1
+
+
+def test_telemetry_migrates_legacy_db_with_unk_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    db = tmp_path / ".moldarium" / "search-telemetry.db"
+    db.parent.mkdir(parents=True)
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TABLE search_calls ("
+            "call_id INTEGER PRIMARY KEY, recorded_at TEXT NOT NULL, "
+            "tool_name TEXT NOT NULL, server_mode TEXT NOT NULL, "
+            "caller_type TEXT NOT NULL, client_name TEXT, client_version TEXT, "
+            "query_text TEXT, query_chars INTEGER, requested_limit INTEGER, "
+            "outcome TEXT NOT NULL, duration_ms REAL NOT NULL, "
+            "response_bytes INTEGER NOT NULL, estimated_returned_tokens INTEGER NOT NULL, "
+            "hit_count INTEGER, other_workspace_hits INTEGER, research_hits INTEGER, "
+            "searched_workspaces INTEGER, unavailable_workspaces INTEGER)"
+        )
+        conn.execute(
+            "INSERT INTO search_calls (recorded_at, tool_name, server_mode, caller_type, "
+            "outcome, duration_ms, response_bytes, estimated_returned_tokens, hit_count) "
+            "VALUES ('2026-12-11T00:00:00Z', 'search_registered_projects', 'unbound', 'agent', "
+            "'empty', 1.0, 50, 13, 0)"
+        )
+
+    from agent_sync import search_telemetry as _st
+
+    _st.record_call(
+        "queries", tool_name="context", arguments={"caller_model": "Gemini", "caller_model_version": "4 Hydrogen"},
+        result={"content": [{"type": "text", "text": "{}"}], "isError": False, "structuredContent": {}},
+        invalid_message=None, duration_ms=2.0, client_info={}, bound=True,
+    )
+    summary = _st.gather_telemetry(include_workspaces=False)
+    by_model = {(row["caller_model"], row["caller_model_version"]): row for row in summary["mcp"]["by_model"]}
+    assert ("unk", None) in by_model
+    assert ("Gemini", "4 Hydrogen") in by_model
+
+
+def test_registered_search_includes_research_reports_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
+    monkeypatch.setenv("MOLDARIUM_SEARCH_TELEMETRY", "off")
+    proj = tmp_path / "proj"
+    res = tmp_path / "research"
+    with AgentSync.init(proj):
+        pass
+    with AgentSync.init(res):
+        pass
+    (proj / "Docs" / "Tasks").mkdir(parents=True)
+    (proj / "Docs" / "Tasks" / "T-01.md").write_text("# Task\nUnique harmonic signal", encoding="utf-8")
+    (res / "Docs" / "Reports").mkdir(parents=True)
+    (res / "Docs" / "Reports" / "Theory.md").write_text("# Theory\nUnique harmonic signal", encoding="utf-8")
+
+    registry = tmp_path / ".moldarium" / "workspaces.json"
+    registry.parent.mkdir(exist_ok=True)
+    registry.write_text(json.dumps({"workspaces": [
+        {"name": "proj", "path": str(proj), "type": "project"},
+        {"name": "research", "path": str(res), "type": "research"},
+    ]}), encoding="utf-8")
+
+    default_reply, all_docs_reply = _rpc(
+        "agent_sync.moldarium", ["--project", "."],
+        _call("search_registered_projects", query="Unique harmonic signal"),
+        _call("search_registered_projects", query="Unique harmonic signal", all_docs=True),
+        cwd=proj,
+    )
+    default_hits = _document(default_reply)["hits"]
+    assert len(default_hits) == 1
+    assert default_hits[0]["source"]["workspace_type"] == "research"
+    assert default_hits[0]["doc_kind"] == "report"
+    assert default_hits[0]["source_ref"] == "Docs/Reports/Theory.md"
+
+    all_hits = _document(all_docs_reply)["hits"]
+    assert len(all_hits) == 2

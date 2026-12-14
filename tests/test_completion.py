@@ -143,6 +143,16 @@ def test_declaration_adds_handoff_reference(sync, delegated, project_root):
     assert event.references == [TASK, f"handoff:{HANDOFF}", f"delegation:{ID}"]
 
 
+def test_finish_leaves_knowledge_candidates_for_explicit_promotion(sync, delegated, project_root):
+    write_task(project_root, f"Expected handoff: {HANDOFF}\n")
+    handoff = write_handoff(project_root)
+    handoff.write_text("## Knowledge to record\n- [decision] Retain the report.\n", encoding="utf-8")
+    sync.register_session("test", session_id="finish-test")
+    event = completion.finish(sync, "done", "finish-test")
+    assert f"handoff:{HANDOFF}" in event.references
+    assert sync.list_knowledge() == []
+
+
 def test_explicit_handoff_overrides_declaration(sync, delegated, project_root):
     write_task(project_root, f"Expected handoff: {HANDOFF}\n")
     write_handoff(project_root)

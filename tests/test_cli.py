@@ -490,10 +490,13 @@ class TestKnowledgeSearchIndex:
         assert "arch.decoder" in refs
         assert "Docs/Architecture.md" in refs
         for hit in data["hits"]:
-            assert set(hit) == {
+            expected = {
                 "source_kind", "source_ref", "title", "status", "digest",
                 "score", "snippet",
             }
+            if hit["source_kind"] == "doc":
+                expected.add("doc_kind")
+            assert set(hit) == expected
 
     def test_all_docs_limit(self, cli, project_root):
         _seed(project_root)

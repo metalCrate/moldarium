@@ -8,26 +8,108 @@
   <link rel="stylesheet" href="/library.css">
   <script src="/library.js" defer></script>
 </head>
-<body><main>
-  <header>
-    <nav class="mast" aria-label="Main"><b>Moldarium</b><span aria-current="page">Knowledge</span><a id="import" href="/">Import research</a></nav>
+<body><main id="app-main">
+  <header id="app-header">
+    <nav class="mast" aria-label="Main"><b>Moldarium</b><span aria-current="page">Knowledge</span><a id="import" href="/">Import research</a><a id="telemetry-link" href="/telemetry">Telemetry</a><a id="hub-link" href="/hub/">Hub</a></nav>
     <h1>Workspace knowledge</h1>
   </header>
-  <div class="controls">
+  <div class="controls" id="top-controls">
     <label>Workspace<select id="workspace"></select></label>
-    <label>Filter items<input id="filter" type="search" placeholder="Statement, source, or ID"></label>
+    <label>Search within<select id="library-folder"><option value="">Entire workspace</option></select></label>
+    <label>Search items<input id="filter" type="search" maxlength="256" placeholder="Statements, paths, or report text"></label>
   </div>
   <p id="message" role="status"></p>
+  <p id="move-notice" role="status"></p>
   <section class="layout">
-    <section class="panel" aria-label="Workspace items">
+    <section class="panel" id="browse-panel" aria-label="Workspace items">
       <div class="switch" id="views" role="group" aria-label="Browse as">
-        <button data-view="list" aria-pressed="true">List</button><button data-view="tree" aria-pressed="false">Tree</button>
+        <button data-view="list" aria-pressed="true">List</button><button data-view="tree" aria-pressed="false">Tree</button><button data-view="graph" aria-pressed="false">Graph</button>
       </div>
       <div id="items"></div>
+      <div id="graph-wrap" hidden>
+        <div class="graph-controls" id="graph-controls">
+          <span class="scope-switch" role="group" aria-label="Graph scope">
+            <button type="button" id="graph-scope-all" aria-pressed="true">Whole graph</button>
+            <button type="button" id="graph-scope-ego" aria-pressed="false">Focus (2-hop)</button>
+          </span>
+          <button type="button" id="graph-show-all" class="action-pill" hidden>Show whole graph</button>
+          <label><input type="checkbox" id="graph-assoc" checked> Associations</label>
+          <label><input type="checkbox" id="graph-doclinks" checked> Doc links</label>
+          <label><input type="checkbox" id="graph-groups" checked> Groups</label>
+          <label><input type="checkbox" id="graph-folder-groups"> Group reports by folder</label>
+          <label class="range-label">Group strength <input type="range" id="graph-group-strength" min="0.4" max="2.0" step="0.1" value="1.0"><span id="graph-group-val">1.0</span></label>
+          <label><input type="checkbox" id="graph-inactive"> Inactive</label>
+          <label class="recency-label">Timeline
+            <select id="graph-recency">
+              <option value="all">All time</option>
+              <option value="hl-24h">Highlight 24h</option>
+              <option value="hl-7d">Highlight 7d</option>
+              <option value="only-24h">Only 24h</option>
+              <option value="only-7d">Only 7d</option>
+              <option value="only-30d">Only 30d</option>
+            </select>
+          </label>
+          <label class="range-label">Min score <input type="range" id="graph-score" min="0.12" max="0.80" step="0.02" value="0.15"><span id="graph-score-val">0.15</span></label>
+          <button type="button" id="graph-layout-toggle">Re-layout</button>
+          <span class="embed-controls">
+            <span id="embed-status" class="embed-status">Embeddings: …</span>
+            <button type="button" id="embed-run" aria-describedby="embed-effects">Build embedding index</button>
+            <button type="button" id="embed-all" aria-describedby="embed-effects" disabled>Compute all embeddings</button>
+            <small id="embed-effects">Writes a local index and may download a model.</small>
+            <span id="embed-batch-status" class="embed-status" role="status" hidden></span>
+          </span>
+          <span class="nli-controls" id="nli-controls" hidden>
+            <button type="button" id="nli-run" aria-describedby="nli-effects">Check for potential conflicts (experimental)</button>
+            <small id="nli-effects">Writes model scores to a local cache and may download a model.</small>
+          </span>
+          <span class="zoom-controls">
+            <button type="button" id="graph-zoom-out" aria-label="Zoom out">−</button>
+            <button type="button" id="graph-zoom-reset">Fit</button>
+            <button type="button" id="graph-zoom-in" aria-label="Zoom in">+</button>
+          </span>
+        </div>
+        <div id="graph-progress" class="graph-progress" role="status" hidden></div>
+        <div id="nli-panel" class="nli-panel panel" hidden>
+          <div class="detail-head">
+            <h3>Experimental conflict candidates</h3>
+            <button type="button" id="nli-close" class="detail-close" aria-label="Close NLI results">×</button>
+          </div>
+          <p id="nli-summary" class="nli-summary"></p>
+          <div id="nli-list"></div>
+        </div>
+        <div id="compare-modal" class="compare-modal" hidden role="dialog" aria-label="Side-by-side comparison">
+          <div class="compare-card panel">
+            <div class="detail-head">
+              <h3 id="compare-title">Side-by-side comparison</h3>
+              <button type="button" id="compare-close" class="detail-close" aria-label="Close comparison">×</button>
+            </div>
+            <div class="compare-grid">
+              <section class="compare-col">
+                <h4 id="compare-head-a"></h4>
+                <p id="compare-claim-a" class="compare-claim"></p>
+                <pre id="compare-body-a" class="file-preview"></pre>
+              </section>
+              <section class="compare-col">
+                <h4 id="compare-head-b"></h4>
+                <p id="compare-claim-b" class="compare-claim"></p>
+                <pre id="compare-body-b" class="file-preview"></pre>
+              </section>
+            </div>
+          </div>
+        </div>
+        <svg id="graph-svg" viewBox="0 0 960 640" role="img" aria-label="Workspace knowledge graph"></svg>
+        <p id="graph-info" class="graph-info"></p>
+      </div>
     </section>
     <section class="panel" id="detail-panel" aria-label="Selected item">
-      <h2 id="title" tabindex="-1">Select an item</h2>
+      <div class="detail-head">
+        <h2 id="title" tabindex="-1">Select an item</h2>
+        <button type="button" id="detail-close" class="detail-close" aria-label="Close details" hidden>×</button>
+      </div>
       <p id="subtitle"></p>
+      <div class="detail-nav" id="report-actions" hidden>
+        <button type="button" id="move-report">Move report</button>
+      </div>
       <div id="detail-nav" class="detail-nav" hidden></div>
       <div class="switch" id="sections" role="group" aria-label="Item details" hidden>
         <button data-pane="details">Details</button><button data-pane="links">Connections</button><button data-pane="history">History</button>
@@ -35,4 +117,16 @@
       <div id="detail"></div>
     </section>
   </section>
+  <dialog id="move-dialog" aria-labelledby="move-title" aria-describedby="move-warning">
+    <h2 id="move-title">Move report</h2>
+    <p id="move-source"></p>
+    <label for="move-folder">Destination folder</label>
+    <select id="move-folder" autofocus></select>
+    <p id="move-warning">Moves the file on disk and refreshes the text index. Existing citations and file links may need updating.</p>
+    <p id="move-error" role="status"></p>
+    <div class="actions">
+      <button type="button" id="cancel-move">Cancel</button>
+      <button type="button" class="primary" id="confirm-move">Move report</button>
+    </div>
+  </dialog>
 </main></body></html>
