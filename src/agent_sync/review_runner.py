@@ -19,6 +19,25 @@ _SHA = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 _LOCK = threading.Lock()
 _RUNS = {}
 _TERMINAL = {"completed", "partial", "failed", "cancelled", "interrupted", "paused"}
+
+
+def _pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _is_stale_running(run):
+    if run.get("status") != "running":
+        return False
+    pid = run.get("pid")
+    if isinstance(pid, int) and not _pid_alive(pid):
+        return True
+    return time.time() > run.get("updated_at", run.get("started_at", 0)) + _RUN_TIMEOUT + 60
 _RUN_TIMEOUT = 600
 _AUDIT_BATCH_SIZE = 16
 
@@ -57,7 +76,7 @@ def recent(project, limit=20):
                 run = json.loads(stream.read(16_384))
             if not isinstance(run, dict) or run.get("run_id") != path.stem:
                 continue
-            if run.get("status") == "running" and time.time() > run.get("updated_at", run.get("started_at", 0)) + _RUN_TIMEOUT + 60:
+            if _is_stale_running(run):
                 run.update(status="interrupted")
             if run.get("kind") == "audit" and run.get("failed_passes") and "failure_reasons" not in run:
                 # Older runs recorded pass failures only in checkpoints.
@@ -237,6 +256,7 @@ def _launch(project, run, evidence, assignment):
         for record, _ in _RUNS.get(project, {}).values():
             if record["status"] == "running":
                 raise ValueError("A Pi agent run is already active for this project")
+        run["pid"] = os.getpid()
         _save(project, run)
         _RUNS.setdefault(project, {})[run["run_id"]] = (run, cancel)
         worker = threading.Thread(target=_execute, args=(
@@ -260,10 +280,8 @@ def inspect(project, run_id=None, *, cancel=False):
     run = saved_run(root, run_id)
     if run is None:
         raise ValueError("Unknown agent run in this project")
-    if run.get("status") == "running":
-        started = run.get("updated_at", run.get("started_at"))
-        if isinstance(started, (float, int)) and time.time() > started + _RUN_TIMEOUT + 60:
-            run["status"] = "interrupted"
+    if _is_stale_running(run):
+        run["status"] = "interrupted"
     if cancel and run.get("status") not in _TERMINAL:
         raise ValueError("Cancel this run from the MCP server that started it")
     return {"kind": "review", **run, "cancellation_requested": False}
@@ -284,7 +302,7 @@ def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
     try:
         if cancel.is_set():
             return
-        with tempfile.TemporaryDirectory(prefix="moldarium-review-") as directory:
+        with tempfile.TemporaryDirectory(prefix="moldarium-review-", ignore_cleanup_errors=True) as directory:
             evidence = Path(directory) / "evidence.txt"
             evidence.write_text(evidence_text, encoding="utf-8")
             use_tools = bool(run.get("allow_tools")) and project is not None and bool(run.get("commit"))
@@ -411,7 +429,8 @@ def _audit_passes(project, run, cancel, command, payloads, assignment):
             failed = sum("error" in result for result in results)
             run.update(completed_passes=max(run["completed_passes"], len(results) - failed), failed_passes=failed,
                        updated_at=time.time(), failure_reasons=_failure_reasons(results))
-            _save(project, run)
+            run["pid"] = os.getpid()
+        _save(project, run)
     if not results:
         return None, "cancelled" if cancel.is_set() else "failed"
     coverage = [f"- Pass {item['pass']} · "
