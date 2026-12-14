@@ -105,3 +105,9 @@ def test_allow_tools_creates_and_cleans_worktree(tmp_path: Path, monkeypatch):
     assert not Path(captured["cwd"]).exists()
     wt_list = subprocess.check_output(["git", "-C", str(repo), "worktree", "list"], text=True)
     assert "worktree" not in wt_list.splitlines()[1:]
+
+
+def test_pid_alive_non_destructive():
+    import os
+    assert review_runner._pid_alive(os.getpid()) is True
+    assert review_runner._pid_alive(-1) is False
