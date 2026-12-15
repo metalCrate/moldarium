@@ -82,6 +82,42 @@ def test_export_has_no_git_metadata_and_no_escape(tmp_path):
     assert not (dest / ".git").exists()
 
 
+def test_export_ignores_gitattributes_filtering(tmp_path):
+    repo, _ = _repo(tmp_path)
+    (repo / ".gitattributes").write_text("x.py export-ignore\nAGENTS.md export-subst\n", encoding="utf-8")
+    (repo / "AGENTS.md").write_text("rule $Format:%H$\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "attrs"], check=True, capture_output=True)
+    sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    dest = review_runner._export_commit(repo, sha, tmp_path / "export")
+    assert (dest / "x.py").read_text(encoding="utf-8") == "x = 1\n"
+    assert (dest / "AGENTS.md").read_text(encoding="utf-8") == "rule $Format:%H$\n"
+
+
+def test_export_rejects_symlinks(tmp_path):
+    repo, _ = _repo(tmp_path)
+    # Create the symlink entry through git: os.symlink needs privileges on Windows.
+    blob = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+                          input=b"x.py", capture_output=True, check=True).stdout.decode().strip()
+    subprocess.run(["git", "-C", str(repo), "update-index", "--add", "--cacheinfo",
+                    f"120000,{blob},link.py"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "link"], check=True, capture_output=True)
+    sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    with pytest.raises(ValueError, match="symlinks"):
+        review_runner._export_commit(repo, sha, tmp_path / "export")
+
+
+def test_core_doc_directory_is_rejected(tmp_path):
+    repo, sha = _repo(tmp_path)
+    (repo / "Docs" / "Adr").mkdir(parents=True)
+    (repo / "Docs" / "Adr" / "a.md").write_text("a\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "dir"], check=True, capture_output=True)
+    sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    with pytest.raises(ValueError, match="not a regular file"):
+        review_runner.discover_core_docs(repo, sha, ["Docs/Adr"])
+
+
 def test_pi_environment_drops_provider_keys(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or")
     monkeypatch.setenv("QWENCLOUD_API_KEY", "sk-qwen")

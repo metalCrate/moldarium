@@ -3,14 +3,12 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
-import io
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
-import tarfile
 import tempfile
 import threading
 import time
@@ -276,25 +274,31 @@ CORE_DOC_CANDIDATES = ("Docs/Architecture.md", "AGENTS.md", "CLAUDE.md", "Docs/M
 _CORE_DOC_BYTES = 96_000
 
 
-def _commit_blob_size(project, commit, rel):
-    """Size in bytes of a file at a commit, or None if the path is absent there."""
+def _git_bytes(project, *args, stdin=None):
     result = subprocess.run(
-        ["git", "--no-replace-objects", "-C", str(project), "cat-file", "-s", f"{commit}:{rel}"],
-        capture_output=True, timeout=30,
+        ["git", "--no-replace-objects", "--no-pager", "-C", str(project), *args],
+        input=stdin, capture_output=True, timeout=300,
     )
     if result.returncode:
-        return None
-    return int(result.stdout.strip())
-
-
-def _commit_blob(project, commit, rel):
-    result = subprocess.run(
-        ["git", "--no-replace-objects", "-C", str(project), "show", f"{commit}:{rel}"],
-        capture_output=True, timeout=30,
-    )
-    if result.returncode:
-        raise ValueError(f"Core-rules document is missing at the reviewed commit: {rel}")
+        raise ValueError(f"Git could not read the reviewed commit ({args[0]})")
     return result.stdout
+
+
+def _commit_entry(project, commit, rel):
+    """(mode, sha, size) for a regular file at ``commit``, or None if absent.
+
+    Directories, submodules and symlinks are rejected so a core-rule path can
+    only name a regular file.
+    """
+    out = _git_bytes(project, "ls-tree", "-z", "--full-tree", commit, "--", rel)
+    if not out:
+        return None
+    meta, _, _ = out.rstrip(b"\0").partition(b"\t")
+    mode, kind, sha = meta.decode().split()
+    if kind != "blob" or mode not in ("100644", "100755"):
+        raise ValueError(f"Core-rules path is not a regular file at the reviewed commit: {rel}")
+    size = int(_git_bytes(project, "cat-file", "-s", sha).strip())
+    return mode, sha, size
 
 
 def _safe_rel(rel):
@@ -316,42 +320,66 @@ def discover_core_docs(project, commit, requested=()):
     if requested:
         paths = [_safe_rel(rel) for rel in requested]
     else:
-        paths = [rel for rel in CORE_DOC_CANDIDATES if _commit_blob_size(project, commit, rel) is not None]
+        paths = [rel for rel in CORE_DOC_CANDIDATES if _commit_entry(project, commit, rel) is not None]
     if not paths:
         raise ValueError("No core-rules document found at the reviewed commit; pass core_docs")
     docs, total = [], 0
     for rel in paths:
-        size = _commit_blob_size(project, commit, rel)
-        if size is None:
+        entry = _commit_entry(project, commit, rel)
+        if entry is None:
             raise ValueError(f"Core-rules document is missing at the reviewed commit: {rel}")
+        _, sha, size = entry
         if size > _CORE_DOC_BYTES:
             raise ValueError(f"Core-rules document exceeds 96 KB: {rel}")
         total += size
         if total > _CORE_DOC_BYTES:
             raise ValueError("Core-rules documents exceed 96 KB in total; pass fewer core_docs")
-        text = _commit_blob(project, commit, rel).decode("utf-8", errors="replace")
+        text = _git_bytes(project, "cat-file", "blob", sha).decode("utf-8", errors="replace")
         docs.append((rel, text))
     return docs
 
 
 def _export_commit(project, commit, destination):
-    """Extract ``commit`` into ``destination`` with no .git metadata, so the reviewer cannot reach the repository."""
-    archive = subprocess.run(
-        ["git", "--no-replace-objects", "-C", str(project), "archive", "--format=tar", commit],
-        capture_output=True, timeout=300,
-    )
-    if archive.returncode:
-        raise ValueError("Git could not export the reviewed commit")
+    """Write the regular files of ``commit`` into ``destination`` with no .git metadata.
+
+    The tree is read with ls-tree and cat-file rather than git archive, so
+    .gitattributes (export-ignore, export-subst) cannot hide or rewrite files.
+    Symlinks are rejected with a clear error; submodule entries are skipped.
+    """
     root = Path(destination).resolve()
-    with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tar:
-        for member in tar.getmembers():
-            name = PurePosixPath(member.name)
-            if name.is_absolute() or ".." in name.parts or not (member.isfile() or member.isdir()):
-                raise ValueError("Reviewed commit archive contains an unsafe entry")
-            target = (root / Path(*name.parts)).resolve()
-            if target != root and root not in target.parents:
-                raise ValueError("Reviewed commit archive escapes its destination")
-        tar.extractall(root, filter="data") if hasattr(tarfile, "data_filter") else tar.extractall(root)
+    root.mkdir(parents=True, exist_ok=True)
+    listing = _git_bytes(project, "ls-tree", "-r", "-z", "--full-tree", commit)
+    files = []
+    for record in listing.split(b"\0"):
+        if not record:
+            continue
+        meta, _, name = record.partition(b"\t")
+        mode, kind, sha = meta.decode().split()
+        if mode == "120000":
+            raise ValueError(f"Red-team export does not support symlinks: {name.decode(errors='replace')}")
+        if kind != "blob":
+            continue  # submodule (commit) entries have no blob content here
+        path = PurePosixPath(name.decode("utf-8", errors="strict"))
+        if path.is_absolute() or ".." in path.parts or not path.parts:
+            raise ValueError("Reviewed commit contains an unsafe path")
+        target = (root / Path(*path.parts)).resolve()
+        if root not in target.parents:
+            raise ValueError("Reviewed commit path escapes its destination")
+        files.append((target, sha, mode))
+    if files:
+        request = "".join(f"{sha}\n" for _, sha, _ in files).encode()
+        batch = _git_bytes(project, "cat-file", "--batch", stdin=request)
+        cursor = 0
+        for target, sha, mode in files:
+            header_end = batch.index(b"\n", cursor)
+            header = batch[cursor:header_end].split()
+            size = int(header[2])
+            body = batch[header_end + 1:header_end + 1 + size]
+            cursor = header_end + 1 + size + 1
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(body)
+            if mode == "100755" and os.name != "nt":
+                target.chmod(0o755)
     return root
 
 
