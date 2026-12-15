@@ -45,7 +45,7 @@ def test_default_review_uses_no_tools(tmp_path: Path, monkeypatch):
             return False
 
         def communicate(self, timeout=None):
-            return b"APPROVED\nLooks good.\n", b""
+            return b"APPROVED\nLooks good.\n\n```findings\n[]\n```\n", b""
 
     with patch.object(review_runner.subprocess, "Popen", FakePopen):
         res = review_runner._invoke_pi(
@@ -85,7 +85,7 @@ def test_allow_tools_creates_and_cleans_worktree(tmp_path: Path, monkeypatch):
                 return False
 
             def communicate(self, timeout=None):
-                return b"APPROVED\nVerified in worktree.\n", b""
+                return b"APPROVED\nVerified in worktree.\n\n```findings\n[]\n```\n", b""
 
         return _Proc()
 

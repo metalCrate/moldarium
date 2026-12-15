@@ -512,28 +512,51 @@ def _kill_tree(process):
         process.wait(timeout=10)
 
 
-def _verdict_supported(verdict, body):
-    """Reject a handoff whose body contradicts its verdict line (fix 7).
+FINDINGS_SEVERITIES = ("critical", "high", "medium", "low", "info")
+_FINDINGS_BLOCK = re.compile(r"```findings[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL)
+_MAX_FINDINGS = 200
 
-    This is a heuristic and fails closed: any numbered or headed line that
-    mentions a severity word, or a "Severity:" line, counts as a finding, and
-    a critical/high mention blocks APPROVED. Some harmless text is rejected
-    rather than a real finding being approved. Structured findings would be
-    the proper fix (see the note in the handoff).
+
+def parse_findings(body):
+    """Return the structured findings list from a handoff body, or raise ValueError.
+
+    The handoff must end with a fenced block tagged ``findings`` holding a JSON
+    array of {"severity", "title", "location"} objects. Missing or malformed
+    blocks are rejected rather than guessed at.
     """
-    num = r"^\s*(?:#{2,}\s*\d+\.|\d+\.\s|[-*]\s)"
-    sev = r"(?:critical|high|medium|low)"
-    crit = r"(?:critical|high)"
-    sev_label = r"^\s*[-*]?\s*\**severity\**\s*:?\s*\**"
-    finding = re.compile(rf"(?mi)^\s*#{{2,}}\s*\d+\.|(?:{num}.*\b{sev}\b)|(?:{sev_label}{sev}\b)")
-    severe = re.compile(rf"(?mi)(?:{num}.*\b{crit}\b)|(?:{sev_label}{crit}\b)")
-    if verdict == "findings":
-        return bool(finding.search(body))
-    if verdict == "no_findings":
-        return not finding.search(body)
-    if verdict == "approved":
-        return not severe.search(body)
-    return True
+    blocks = _FINDINGS_BLOCK.findall(body)
+    if not blocks:
+        raise ValueError("Pi handoff has no findings block")
+    try:
+        items = json.loads(blocks[-1])
+    except ValueError as exc:
+        raise ValueError("Pi findings block is not valid JSON") from exc
+    if not isinstance(items, list) or len(items) > _MAX_FINDINGS:
+        raise ValueError("Pi findings block must be a JSON array of at most 200 items")
+    findings = []
+    for item in items:
+        if not isinstance(item, dict) or item.get("severity") not in FINDINGS_SEVERITIES:
+            raise ValueError("Pi findings entry has an unknown severity")
+        title = item.get("title")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("Pi findings entry has no title")
+        findings.append({"severity": item["severity"], "title": title.strip()[:200],
+                         "location": str(item.get("location", ""))[:200]})
+    return findings
+
+
+def check_verdict(verdict, findings):
+    """Reject a verdict that the structured findings contradict."""
+    actual = [f for f in findings if f["severity"] != "info"]
+    severe = [f for f in actual if f["severity"] in ("critical", "high")]
+    if verdict == "findings" and not actual:
+        raise ValueError("Pi verdict FINDINGS but its findings block lists none")
+    if verdict == "no_findings" and actual:
+        raise ValueError("Pi verdict NO_FINDINGS but its findings block lists findings")
+    if verdict == "approved" and severe:
+        raise ValueError("Pi verdict APPROVED but its findings block lists critical or high findings")
+    if verdict == "changes_requested" and not actual:
+        raise ValueError("Pi verdict CHANGES_REQUESTED but its findings block lists none")
 
 
 def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
@@ -581,7 +604,10 @@ def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
                         + ". Then write "
                         "a Markdown handoff with scope, findings and file references, evidence, and "
                         "verification limits. Use INCONCLUSIVE when the supplied evidence is "
-                        "insufficient."]
+                        "insufficient. End the handoff with exactly one fenced block tagged findings "
+                        "containing a JSON array; each item is an object with severity (one of critical, "
+                        "high, medium, low, info), title, and location (path:line). Use [] when there are "
+                        "no findings. Every finding in the prose must appear in this array."]
                 tree = {} if os.name == "nt" else {"start_new_session": True}
                 with subprocess.Popen(args, cwd=cwd, env=_pi_environment(), stdin=subprocess.DEVNULL,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -609,8 +635,8 @@ def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
         if verdict.strip() not in allowed or not body.strip() or len(raw) > 100_000:
             raise ValueError("Pi returned an invalid review handoff")
         normalized = verdict.strip().lower()
-        if not _verdict_supported(normalized, body):
-            raise ValueError("Pi's verdict line contradicts its handoff body")
+        if normalized != "inconclusive":
+            check_verdict(normalized, parse_findings(body))
         return raw
     except (OSError, ValueError, subprocess.SubprocessError):
         if cancel.is_set():

@@ -73,7 +73,7 @@ def test_review_persists_handoff_from_assigned_commit(tmp_path, monkeypatch):
         "assert sys.argv[sys.argv.index('--model') + 1] == "
         "'openrouter/deepseek/deepseek-v4.1-flash-1214'\n"
         "assert '+committed evidence' in pathlib.Path('evidence.txt').read_text()\n"
-        "print('APPROVED\\nReviewed committed evidence.')\n",
+        "print('APPROVED\\nReviewed committed evidence.\\n\\n```findings\\n[]\\n```')\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(review_runner, "_pi", lambda: [sys.executable, str(fake)])

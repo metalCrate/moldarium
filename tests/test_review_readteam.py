@@ -149,7 +149,7 @@ def test_redteam_invocation_uses_fixed_tools_and_verdicts(tmp_path, monkeypatch)
             pass
 
         def communicate(self, timeout=None):
-            return b"FINDINGS\n## Verified findings\n\n### 1. Issue\nOne issue at x.py:1.\n", b""
+            return b"FINDINGS\n## Verified findings\n\n### 1. Issue\nOne issue at x.py:1.\n\n```findings\n[{\"severity\": \"medium\", \"title\": \"Issue\", \"location\": \"x.py:1\"}]\n```\n", b""
 
     run = {"run_id": "r1", "kind": "redteam", "commit": sha, "thinking": "low", "allow_tools": True}
     with patch.object(review_runner.subprocess, "Popen", _only_pi(FakePopen)):
@@ -187,28 +187,43 @@ def test_redteam_rejects_review_verdict(tmp_path, monkeypatch):
             review_runner._invoke_pi(run, review_runner.threading.Event(), ["pi"], "ev", "x", project=repo)
 
 
-def test_verdict_must_match_body():
-    from agent_sync.review_runner import _verdict_supported
-    assert _verdict_supported("findings", "### 1. Bad thing at x.py:3\n")
-    assert not _verdict_supported("findings", "Looks mostly fine, nothing listed.\n")
-    assert _verdict_supported("no_findings", "Commands run:\n1. pytest (exit 0)\n")
-    assert not _verdict_supported("no_findings", "### 2. Still broken\n")
-    assert not _verdict_supported("approved", "1. High - data loss at a.py:1\n")
-    assert not _verdict_supported("approved", "### 1. Critical - secret leak\n")
-    assert _verdict_supported("approved", "1. Low - nit at a.py:1\n")
-    assert _verdict_supported("approved", "### 1. Low - nit at a.py:1\n")
-    assert _verdict_supported("approved", "## 1. Summary\nLooks good.\n")
-    assert _verdict_supported("findings", "## 1. Medium - unchecked path at a.py:9\n")
-    # Fail closed: harmless numbered lines that mention a severity word block no_findings.
-    assert not _verdict_supported("no_findings", "Checks:\n1. Ran high-coverage tests\n")
-    assert _verdict_supported("no_findings", "Checks:\n1. Ran the test suite\n")
-    assert not _verdict_supported("no_findings", "1. Authentication bypass is critical at a.py:1\n")
-    assert not _verdict_supported("approved", "1. Authentication bypass is critical at a.py:1\n")
-    assert not _verdict_supported("approved", "Severity: **High**\n")
-    assert not _verdict_supported("approved", "1. **Severity:** High\n")
-    assert not _verdict_supported("approved", "1. Secret leak at a.py:1 (Critical)\n")
-    assert not _verdict_supported("approved", "1. Leak at a.py:1\n   Severity: High\n")
-    assert not _verdict_supported("no_findings", "1. Leak at a.py:1 (High)\n")
+def test_findings_block_is_required_and_checked():
+    from agent_sync.review_runner import check_verdict, parse_findings
+
+    def block(items):
+        import json
+        return "Body text.\n\n```findings\n" + json.dumps(items) + "\n```\n"
+
+    assert parse_findings(block([])) == []
+    with pytest.raises(ValueError, match="no findings block"):
+        parse_findings("### 1. Bad thing, no block\n")
+    with pytest.raises(ValueError, match="not valid JSON"):
+        parse_findings("```findings\n[oops\n```")
+    with pytest.raises(ValueError, match="unknown severity"):
+        parse_findings(block([{"severity": "urgent", "title": "x", "location": ""}]))
+    medium = parse_findings(block([{"severity": "medium", "title": "Path", "location": "a.py:9"}]))
+    high = parse_findings(block([{"severity": "high", "title": "Leak", "location": "a.py:1"}]))
+
+    check_verdict("findings", medium)
+    check_verdict("no_findings", [])
+    check_verdict("approved", medium)
+    check_verdict("changes_requested", medium)
+    with pytest.raises(ValueError, match="none"):
+        check_verdict("findings", [])
+    with pytest.raises(ValueError, match="lists findings"):
+        check_verdict("no_findings", medium)
+    with pytest.raises(ValueError, match="critical or high"):
+        check_verdict("approved", high)
+    with pytest.raises(ValueError, match="none"):
+        check_verdict("changes_requested", [])
+
+
+def test_info_items_do_not_count_as_findings():
+    from agent_sync.review_runner import check_verdict
+    info = [{"severity": "info", "title": "note", "location": ""}]
+    check_verdict("no_findings", info)
+    with pytest.raises(ValueError):
+        check_verdict("findings", info)
 
 
 def test_title_is_cleaned_before_evidence():
