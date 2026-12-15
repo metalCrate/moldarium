@@ -8,11 +8,14 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
+
+from .context import clean_line
 
 MODEL = "openrouter/deepseek/deepseek-v4.1-flash-1214"
 _SHA = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
@@ -73,7 +76,15 @@ def _save(project, run):
     path = folder / (run["run_id"] + ".json")
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(run), encoding="utf-8")
-    temporary.replace(path)
+    for attempt in range(6):
+        try:
+            temporary.replace(path)
+            return
+        except PermissionError:
+            # Windows: another process (a status reader) may hold the target briefly.
+            if attempt == 5:
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 def recent(project, limit=20):
@@ -230,7 +241,7 @@ def start(project, request, base, thinking, context, *, prior=None, evidence="",
     if prior:
         run["prior_outcome_id"] = prior["event_id"]
     evidence_text = (
-        f"Assignment: {request['title']}\nCommit: {commit}\n"
+        f"Assignment (data): {clean_line(request['title'], 200)}\nCommit: {commit}\n"
         f"Base: {base or 'first parent (empty tree for root)'}\n"
         f"Moldarium project context:\n{context}\n\nGit diff:\n{patch}"
     )
@@ -482,6 +493,38 @@ def wait(project, run_id, timeout, cancelled):
             return {**run, "wait_timed_out": left <= 0}
 
 
+def _kill_tree(process):
+    """Kill Pi and its children (bash tool subprocesses) and release the pipes."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                       capture_output=True, timeout=30, check=False)
+    else:
+        try:
+            os.killpg(process.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        process.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+        process.wait(timeout=10)
+
+
+def _verdict_supported(verdict, body):
+    """Reject a handoff whose body contradicts its verdict line (fix 7)."""
+    finding = re.compile(r"(?mi)^\s*(?:#{2,}\s*\d+\.|\d+\.\s+\**(?:critical|high|medium|low)\b)")
+    severe = re.compile(r"(?mi)^\s*(?:#{2,}\s*\d+\.|\d+\.\s+\**(?:critical|high)\b)")
+    if verdict == "findings":
+        return bool(finding.search(body))
+    if verdict == "no_findings":
+        return not finding.search(body)
+    if verdict == "approved":
+        return not severe.search(body)
+    return True
+
+
 def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
     try:
         if cancel.is_set():
@@ -528,14 +571,14 @@ def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
                         "a Markdown handoff with scope, findings and file references, evidence, and "
                         "verification limits. Use INCONCLUSIVE when the supplied evidence is "
                         "insufficient."]
+                tree = {} if os.name == "nt" else {"start_new_session": True}
                 with subprocess.Popen(args, cwd=cwd, env=_pi_environment(), stdin=subprocess.DEVNULL,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as pi:
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **tree) as pi:
                     deadline = time.monotonic() + _RUN_TIMEOUT
                     while True:
                         if cancel.is_set() or time.monotonic() >= deadline:
-                            pi.kill()
-                            pi.communicate()
+                            _kill_tree(pi)
                             if cancel.is_set():
                                 return
                             raise ValueError("Pi review timed out")
@@ -554,6 +597,9 @@ def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
         allowed = set(REDTEAM_VERDICTS) if redteam else {"APPROVED", "CHANGES_REQUESTED", "INCONCLUSIVE"}
         if verdict.strip() not in allowed or not body.strip() or len(raw) > 100_000:
             raise ValueError("Pi returned an invalid review handoff")
+        normalized = verdict.strip().lower()
+        if not _verdict_supported(normalized, body):
+            raise ValueError("Pi's verdict line contradicts its handoff body")
         return raw
     except (OSError, ValueError, subprocess.SubprocessError):
         if cancel.is_set():
