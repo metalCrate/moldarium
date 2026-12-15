@@ -513,11 +513,18 @@ def _kill_tree(process):
 
 
 def _verdict_supported(verdict, body):
-    """Reject a handoff whose body contradicts its verdict line (fix 7)."""
-    # A finding is a numbered heading, or a numbered item that names a severity.
-    finding = re.compile(r"(?mi)^\s*(?:#{2,}\s*\d+\.|\d+\.\s.*\b(?:critical|high|medium|low)\b)")
-    # Only critical/high findings contradict an APPROVED verdict (heading or numbered item).
-    severe = re.compile(r"(?mi)^\s*(?:#{2,}\s*\d+\.\s*\**(?:critical|high)\b|\d+\.\s+\**(?:critical|high)\b)")
+    """Reject a handoff whose body contradicts its verdict line (fix 7).
+
+    A finding is a numbered heading ("### 1. ..."), or a numbered line that leads
+    with a severity word ("1. High - ..."), or names one in parentheses or as
+    "Severity: X". Free text such as "1. Ran high-coverage tests" is not a finding.
+    """
+    num = r"^\s*(?:#{2,}\s*\d+\.|\d+\.\s)"
+    sev = r"(?:critical|high|medium|low)"
+    crit = r"(?:critical|high)"
+    sev_line = r"^\s*[-*]?\s*\**severity\**\s*:?\s*"
+    finding = re.compile(rf"(?mi)^\s*#{{2,}}\s*\d+\.|(?:{num}\s*\**\s*{sev}\b)|(?:{num}.*(?:\(\s*{sev}\s*\)|severity\W{{0,3}}{sev}\b))|(?:{sev_line}{sev}\b)")
+    severe = re.compile(rf"(?mi)(?:{num}\s*\**\s*{crit}\b)|(?:{num}.*(?:\(\s*{crit}\s*\)|severity\W{{0,3}}{crit}\b))|(?:{sev_line}{crit}\b)")
     if verdict == "findings":
         return bool(finding.search(body))
     if verdict == "no_findings":

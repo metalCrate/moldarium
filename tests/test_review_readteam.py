@@ -199,6 +199,10 @@ def test_verdict_must_match_body():
     assert _verdict_supported("approved", "### 1. Low - nit at a.py:1\n")
     assert _verdict_supported("approved", "## 1. Summary\nLooks good.\n")
     assert _verdict_supported("findings", "## 1. Medium - unchecked path at a.py:9\n")
+    assert _verdict_supported("no_findings", "Checks:\n1. Ran high-coverage tests\n2. Reviewed low latency path\n")
+    assert not _verdict_supported("approved", "1. Secret leak at a.py:1 (Critical)\n")
+    assert not _verdict_supported("approved", "1. Leak at a.py:1\n   Severity: High\n")
+    assert not _verdict_supported("no_findings", "1. Leak at a.py:1 (High)\n")
 
 
 def test_title_is_cleaned_before_evidence():
