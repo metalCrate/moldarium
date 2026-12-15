@@ -949,7 +949,7 @@ _REVIEW_RUN_TOOLS = (
         "allow_tools": {"type": "boolean", "description": "Opt-in: run Pi with read/search/bash tools in a disposable git worktree at the reviewed commit. Requires MOLDARIUM_REVIEW_TOOLS=1."},
         "evidence": {"type": "string", "description": "Relevant evidence excerpts and references sent to the reviewer. External links cannot be opened by Pi."},
     }, ("request_id",), write=True),
-    _bookkeeping_tool("review_readteam", "Run an adversarial, tool-enabled red-team review of the project against its core rules (read/grep/find/ls/bash in a disposable worktree; no write tools). Core rules come from core_docs, or are auto-discovered from Docs/Architecture.md, AGENTS.md, CLAUDE.md, Docs/Moldarium.md, README.md. Obtain user authorization before calling.", {
+    _bookkeeping_tool("review_readteam", "Run an adversarial, tool-enabled red-team review of the project against its core rules (read/grep/find/ls/bash in a disposable export of the commit without .git; bash is not sandboxed, so no-write and no-network are prompt-enforced only; see D39). Core rules come from core_docs, or are auto-discovered from Docs/Architecture.md, AGENTS.md, CLAUDE.md, Docs/Moldarium.md, README.md. Obtain user authorization before calling.", {
         "scope": {"type": "string", "description": "What to focus on, in plain words. Max 4 KB."},
         "core_docs": {"type": "array", "items": {"type": "string"}, "description": "Optional project-relative paths of core-rule documents; overrides auto-discovery."},
         "revision": {"type": "string", "description": "Optional commit to review; defaults to HEAD."},

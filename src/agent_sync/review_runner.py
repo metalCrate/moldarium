@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
+import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -274,30 +276,99 @@ CORE_DOC_CANDIDATES = ("Docs/Architecture.md", "AGENTS.md", "CLAUDE.md", "Docs/M
 _CORE_DOC_BYTES = 96_000
 
 
-def discover_core_docs(project, requested=()):
-    """Return (relative_path, text) pairs for the project's core-rule documents."""
-    root = Path(project).resolve()
+def _commit_blob_size(project, commit, rel):
+    """Size in bytes of a file at a commit, or None if the path is absent there."""
+    result = subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(project), "cat-file", "-s", f"{commit}:{rel}"],
+        capture_output=True, timeout=30,
+    )
+    if result.returncode:
+        return None
+    return int(result.stdout.strip())
+
+
+def _commit_blob(project, commit, rel):
+    result = subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(project), "show", f"{commit}:{rel}"],
+        capture_output=True, timeout=30,
+    )
+    if result.returncode:
+        raise ValueError(f"Core-rules document is missing at the reviewed commit: {rel}")
+    return result.stdout
+
+
+def _safe_rel(rel):
+    """Return a normalized project-relative POSIX path, or raise ValueError."""
+    if not isinstance(rel, str) or not rel.strip():
+        raise ValueError("core_docs must be non-empty project-relative paths")
+    path = PurePosixPath(rel.strip().replace("\\", "/"))
+    if path.is_absolute() or any(part in ("..", "") for part in path.parts) or ":" in rel:
+        raise ValueError(f"core_docs path must stay inside the project: {rel}")
+    return path.as_posix()
+
+
+def discover_core_docs(project, commit, requested=()):
+    """Return (relative_path, text) pairs for the core-rule documents at ``commit``.
+
+    Documents are read from the reviewed commit, not the working tree, and an
+    oversized document is rejected rather than truncated.
+    """
     if requested:
-        paths = list(requested)
+        paths = [_safe_rel(rel) for rel in requested]
     else:
-        paths = [rel for rel in CORE_DOC_CANDIDATES if (root / rel).is_file()]
+        paths = [rel for rel in CORE_DOC_CANDIDATES if _commit_blob_size(project, commit, rel) is not None]
     if not paths:
-        raise ValueError("No core-rules document found; pass core_docs with project-relative paths")
+        raise ValueError("No core-rules document found at the reviewed commit; pass core_docs")
     docs, total = [], 0
     for rel in paths:
-        if not isinstance(rel, str) or not rel.strip() or Path(rel).is_absolute():
-            raise ValueError("core_docs must be project-relative paths")
-        target = (root / rel).resolve()
-        if target != root and root not in target.parents:
-            raise ValueError(f"core_docs path escapes the project: {rel}")
-        if not target.is_file():
-            raise ValueError(f"core_docs path is not a file: {rel}")
-        text = target.read_bytes()[:_CORE_DOC_BYTES].decode("utf-8", errors="replace")
-        total += len(text.encode("utf-8"))
+        size = _commit_blob_size(project, commit, rel)
+        if size is None:
+            raise ValueError(f"Core-rules document is missing at the reviewed commit: {rel}")
+        if size > _CORE_DOC_BYTES:
+            raise ValueError(f"Core-rules document exceeds 96 KB: {rel}")
+        total += size
         if total > _CORE_DOC_BYTES:
-            raise ValueError("Core-rules documents exceed 96 KB; pass fewer core_docs")
-        docs.append((Path(rel).as_posix(), text))
+            raise ValueError("Core-rules documents exceed 96 KB in total; pass fewer core_docs")
+        text = _commit_blob(project, commit, rel).decode("utf-8", errors="replace")
+        docs.append((rel, text))
     return docs
+
+
+def _export_commit(project, commit, destination):
+    """Extract ``commit`` into ``destination`` with no .git metadata, so the reviewer cannot reach the repository."""
+    archive = subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(project), "archive", "--format=tar", commit],
+        capture_output=True, timeout=300,
+    )
+    if archive.returncode:
+        raise ValueError("Git could not export the reviewed commit")
+    root = Path(destination).resolve()
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tar:
+        for member in tar.getmembers():
+            name = PurePosixPath(member.name)
+            if name.is_absolute() or ".." in name.parts or not (member.isfile() or member.isdir()):
+                raise ValueError("Reviewed commit archive contains an unsafe entry")
+            target = (root / Path(*name.parts)).resolve()
+            if target != root and root not in target.parents:
+                raise ValueError("Reviewed commit archive escapes its destination")
+        tar.extractall(root, filter="data") if hasattr(tarfile, "data_filter") else tar.extractall(root)
+    return root
+
+
+_PI_KEY_ENV = ("OPENROUTER_API_KEY",)  # the only provider key Pi's configured model needs
+
+
+def _pi_environment():
+    """Minimal environment for Pi and its tools.
+
+    Only system/profile variables and the OpenRouter key Pi needs are passed. Other
+    provider keys and user secrets are not. Pi's bash tool can still read the key;
+    see D39 for this residual risk.
+    """
+    keep = ("PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "WINDIR", "TEMP", "TMP",
+            "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PI_CODING_AGENT_DIR",
+            "LANG", "LC_ALL", "TERM", *_PI_KEY_ENV)
+    return {name: os.environ[name] for name in keep if name in os.environ}
 
 
 def start_redteam(project, scope, core_docs, thinking, context, *, evidence="", revision=None):
@@ -310,7 +381,7 @@ def start_redteam(project, scope, core_docs, thinking, context, *, evidence="", 
     if len(scope.encode("utf-8")) > 4_000:
         raise ValueError("Scope exceeds 4 KB")
     commit = _git(project, "rev-parse", "--verify", f"{revision or 'HEAD'}^{{commit}}").decode().strip()
-    docs = discover_core_docs(project, core_docs)
+    docs = discover_core_docs(project, commit, core_docs)
     rules = "\n\n".join(f"### {rel}\n{text}" for rel, text in docs)
     if len((rules + evidence + context).encode("utf-8")) > 256_000:
         raise ValueError("Core rules, context and evidence exceed 256 KB")
@@ -396,18 +467,12 @@ def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
             cwd = directory
             try:
                 if use_tools:
-                    wt_dir = Path(directory) / "worktree"
-                    wt_res = subprocess.run(
-                        ["git", "-C", str(project), "worktree", "add", "--detach", str(wt_dir), run["commit"]],
-                        capture_output=True, text=True, check=False,
-                    )
-                    if wt_res.returncode:
-                        raise ValueError(f"Git could not create disposable worktree: {wt_res.stderr.strip()}")
+                    wt_dir = _export_commit(project, run["commit"], Path(directory) / "worktree")
                     cwd = str(wt_dir)
                     tool_flags = ["--tools", ",".join(REDTEAM_TOOLS) if redteam else "read,grep,find,ls,bash"]
                     if redteam:
                         tool_prompt = (
-                            f"You are a hostile red-team reviewer in a disposable git worktree at commit "
+                            f"You are a hostile red-team reviewer in a disposable export of commit "
                             f"{run['commit']}. Your only tools are read, grep, find, ls and bash. Use bash "
                             "only to run tests and read-only checks; never modify files, install packages, "
                             "or access the network. Report exact commands run, exit codes, and observed "
@@ -415,7 +480,7 @@ def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
                         )
                     else:
                         tool_prompt = (
-                            f"You are running in a disposable git worktree at commit {run['commit']}. "
+                            f"You are running in a disposable export of commit {run['commit']}. "
                             "You may use read, grep, find, ls, and bash to inspect files and run tests/checks. "
                             "Report exact commands run, exit codes, and observed output. "
                             "Do not claim to have run anything you did not execute."
@@ -435,7 +500,7 @@ def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
                         "a Markdown handoff with scope, findings and file references, evidence, and "
                         "verification limits. Use INCONCLUSIVE when the supplied evidence is "
                         "insufficient."]
-                with subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL,
+                with subprocess.Popen(args, cwd=cwd, env=_pi_environment(), stdin=subprocess.DEVNULL,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as pi:
                     deadline = time.monotonic() + _RUN_TIMEOUT
@@ -455,10 +520,7 @@ def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
                         raise ValueError(_pi_failure(pi.returncode, stderr))
             finally:
                 if wt_dir is not None:
-                    subprocess.run(
-                        ["git", "-C", str(project), "worktree", "remove", "--force", str(wt_dir)],
-                        capture_output=True, text=True, check=False,
-                    )
+                    shutil.rmtree(wt_dir, ignore_errors=True)
         raw = output.decode("utf-8", errors="replace").strip()
         verdict, _, body = raw.partition("\n")
         allowed = set(REDTEAM_VERDICTS) if redteam else {"APPROVED", "CHANGES_REQUESTED", "INCONCLUSIVE"}

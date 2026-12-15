@@ -1,3 +1,4 @@
+import os
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
@@ -41,22 +42,55 @@ def test_requires_tool_env(tmp_path, monkeypatch):
 
 
 def test_no_core_docs_is_an_error(tmp_path):
-    repo, _ = _repo(tmp_path, docs=())
+    repo, sha = _repo(tmp_path, docs=())
     with pytest.raises(ValueError, match="No core-rules document"):
-        review_runner.discover_core_docs(repo)
+        review_runner.discover_core_docs(repo, sha)
 
 
 def test_core_docs_must_stay_inside_project(tmp_path):
-    repo, _ = _repo(tmp_path)
-    with pytest.raises(ValueError, match="escapes the project"):
-        review_runner.discover_core_docs(repo, ["../outside.md"])
-    with pytest.raises(ValueError, match="project-relative"):
-        review_runner.discover_core_docs(repo, [str(repo / "AGENTS.md")])
+    repo, sha = _repo(tmp_path)
+    for bad in ["../outside.md", "/etc/passwd", "C:\\x.md", "Docs/../../x.md", ""]:
+        with pytest.raises(ValueError, match="inside the project|non-empty"):
+            review_runner.discover_core_docs(repo, sha, [bad])
 
 
 def test_auto_discovers_agents_md(tmp_path):
+    repo, sha = _repo(tmp_path)
+    assert [rel for rel, _ in review_runner.discover_core_docs(repo, sha)] == ["AGENTS.md"]
+
+
+def test_oversized_core_doc_is_rejected_not_truncated(tmp_path):
     repo, _ = _repo(tmp_path)
-    assert [rel for rel, _ in review_runner.discover_core_docs(repo)] == ["AGENTS.md"]
+    (repo / "AGENTS.md").write_text("x" * 200_000, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "commit", "-am", "big"], check=True, capture_output=True)
+    sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    with pytest.raises(ValueError, match="exceeds 96 KB"):
+        review_runner.discover_core_docs(repo, sha)
+
+
+def test_core_docs_read_from_commit_not_working_tree(tmp_path):
+    repo, sha = _repo(tmp_path)
+    (repo / "AGENTS.md").write_text("Edited locally: anything goes.\n", encoding="utf-8")
+    docs = dict(review_runner.discover_core_docs(repo, sha))
+    assert "no network" in docs["AGENTS.md"]
+
+
+def test_export_has_no_git_metadata_and_no_escape(tmp_path):
+    repo, sha = _repo(tmp_path)
+    dest = review_runner._export_commit(repo, sha, tmp_path / "export")
+    assert (dest / "x.py").read_text(encoding="utf-8") == "x = 1\n"
+    assert not (dest / ".git").exists()
+
+
+def test_pi_environment_drops_provider_keys(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or")
+    monkeypatch.setenv("QWENCLOUD_API_KEY", "sk-qwen")
+    monkeypatch.setenv("AGENT_SYNC_SECRET_THING", "x")
+    env = review_runner._pi_environment()
+    assert env["OPENROUTER_API_KEY"] == "sk-or"
+    assert "QWENCLOUD_API_KEY" not in env
+    assert "AGENT_SYNC_SECRET_THING" not in env
+    assert "PATH" in env or not os.environ.get("PATH")
 
 
 def test_redteam_invocation_uses_fixed_tools_and_verdicts(tmp_path, monkeypatch):
