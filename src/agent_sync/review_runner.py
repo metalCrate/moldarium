@@ -515,16 +515,18 @@ def _kill_tree(process):
 def _verdict_supported(verdict, body):
     """Reject a handoff whose body contradicts its verdict line (fix 7).
 
-    A finding is a numbered heading ("### 1. ..."), or a numbered line that leads
-    with a severity word ("1. High - ..."), or names one in parentheses or as
-    "Severity: X". Free text such as "1. Ran high-coverage tests" is not a finding.
+    This is a heuristic and fails closed: any numbered or headed line that
+    mentions a severity word, or a "Severity:" line, counts as a finding, and
+    a critical/high mention blocks APPROVED. Some harmless text is rejected
+    rather than a real finding being approved. Structured findings would be
+    the proper fix (see the note in the handoff).
     """
-    num = r"^\s*(?:#{2,}\s*\d+\.|\d+\.\s)"
+    num = r"^\s*(?:#{2,}\s*\d+\.|\d+\.\s|[-*]\s)"
     sev = r"(?:critical|high|medium|low)"
     crit = r"(?:critical|high)"
-    sev_line = r"^\s*[-*]?\s*\**severity\**\s*:?\s*"
-    finding = re.compile(rf"(?mi)^\s*#{{2,}}\s*\d+\.|(?:{num}\s*\**\s*{sev}\b)|(?:{num}.*(?:\(\s*{sev}\s*\)|severity\W{{0,3}}{sev}\b))|(?:{sev_line}{sev}\b)")
-    severe = re.compile(rf"(?mi)(?:{num}\s*\**\s*{crit}\b)|(?:{num}.*(?:\(\s*{crit}\s*\)|severity\W{{0,3}}{crit}\b))|(?:{sev_line}{crit}\b)")
+    sev_label = r"^\s*[-*]?\s*\**severity\**\s*:?\s*\**"
+    finding = re.compile(rf"(?mi)^\s*#{{2,}}\s*\d+\.|(?:{num}.*\b{sev}\b)|(?:{sev_label}{sev}\b)")
+    severe = re.compile(rf"(?mi)(?:{num}.*\b{crit}\b)|(?:{sev_label}{crit}\b)")
     if verdict == "findings":
         return bool(finding.search(body))
     if verdict == "no_findings":
