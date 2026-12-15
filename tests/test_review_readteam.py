@@ -194,7 +194,11 @@ def test_verdict_must_match_body():
     assert _verdict_supported("no_findings", "Commands run:\n1. pytest (exit 0)\n")
     assert not _verdict_supported("no_findings", "### 2. Still broken\n")
     assert not _verdict_supported("approved", "1. High - data loss at a.py:1\n")
+    assert not _verdict_supported("approved", "### 1. Critical - secret leak\n")
     assert _verdict_supported("approved", "1. Low - nit at a.py:1\n")
+    assert _verdict_supported("approved", "### 1. Low - nit at a.py:1\n")
+    assert _verdict_supported("approved", "## 1. Summary\nLooks good.\n")
+    assert _verdict_supported("findings", "## 1. Medium - unchecked path at a.py:9\n")
 
 
 def test_title_is_cleaned_before_evidence():

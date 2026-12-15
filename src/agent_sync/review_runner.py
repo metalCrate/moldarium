@@ -514,8 +514,10 @@ def _kill_tree(process):
 
 def _verdict_supported(verdict, body):
     """Reject a handoff whose body contradicts its verdict line (fix 7)."""
-    finding = re.compile(r"(?mi)^\s*(?:#{2,}\s*\d+\.|\d+\.\s+\**(?:critical|high|medium|low)\b)")
-    severe = re.compile(r"(?mi)^\s*(?:#{2,}\s*\d+\.|\d+\.\s+\**(?:critical|high)\b)")
+    # A finding is a numbered heading, or a numbered item that names a severity.
+    finding = re.compile(r"(?mi)^\s*(?:#{2,}\s*\d+\.|\d+\.\s.*\b(?:critical|high|medium|low)\b)")
+    # Only critical/high findings contradict an APPROVED verdict (heading or numbered item).
+    severe = re.compile(r"(?mi)^\s*(?:#{2,}\s*\d+\.\s*\**(?:critical|high)\b|\d+\.\s+\**(?:critical|high)\b)")
     if verdict == "findings":
         return bool(finding.search(body))
     if verdict == "no_findings":
