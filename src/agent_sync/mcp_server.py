@@ -949,6 +949,13 @@ _REVIEW_RUN_TOOLS = (
         "allow_tools": {"type": "boolean", "description": "Opt-in: run Pi with read/search/bash tools in a disposable git worktree at the reviewed commit. Requires MOLDARIUM_REVIEW_TOOLS=1."},
         "evidence": {"type": "string", "description": "Relevant evidence excerpts and references sent to the reviewer. External links cannot be opened by Pi."},
     }, ("request_id",), write=True),
+    _bookkeeping_tool("review_readteam", "Run an adversarial, tool-enabled red-team review of the project against its core rules (read/grep/find/ls/bash in a disposable worktree; no write tools). Core rules come from core_docs, or are auto-discovered from Docs/Architecture.md, AGENTS.md, CLAUDE.md, Docs/Moldarium.md, README.md. Obtain user authorization before calling.", {
+        "scope": {"type": "string", "description": "What to focus on, in plain words. Max 4 KB."},
+        "core_docs": {"type": "array", "items": {"type": "string"}, "description": "Optional project-relative paths of core-rule documents; overrides auto-discovery."},
+        "revision": {"type": "string", "description": "Optional commit to review; defaults to HEAD."},
+        "thinking": {"type": "string", "enum": ["low", "high"]},
+        "evidence": {"type": "string", "description": "Optional supplemental evidence excerpts sent as data."},
+    }, ("scope",), write=True),
     _bookkeeping_tool("review_status", "Read a review run in this MCP server.", {
         "run_id": {"type": "string"},
     }, ("run_id",)),
@@ -1001,7 +1008,7 @@ def _moldarium_tools(project: Path | None, *, log_search: bool = False, read_onl
     if project is not None and not read_only and review_runner.enabled():
         tools += deepcopy(_REVIEW_RUN_TOOLS + _AGENT_RUN_TOOLS + _AUDIT_TOOLS)
         for tool in tools:
-            if tool["name"] in {"review_run", "audit_run"}:
+            if tool["name"] in {"review_run", "review_readteam", "audit_run"}:
                 tool["annotations"].update(openWorldHint=True, idempotentHint=False)
     for tool in tools:
         props = tool["inputSchema"]["properties"]
@@ -1288,6 +1295,23 @@ def _review_run(arguments, cancelled):
         raise ValidationError("review_run", str(exc)) from exc
 
 
+def _review_readteam(arguments, cancelled):
+    import subprocess
+
+    from . import review_runner
+
+    project = arguments["project"]
+    context = _context({"project": project}, cancelled, moldarium=True)["snapshot"]
+    try:
+        return review_runner.start_redteam(
+            project, arguments["scope"], arguments.get("core_docs", []),
+            arguments.get("thinking", "low"), context,
+            evidence=arguments.get("evidence", ""), revision=arguments.get("revision"),
+        )
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise ValidationError("review_readteam", str(exc)) from exc
+
+
 def _audit_prepare(arguments, cancelled):
     from . import audit_plan
 
@@ -1398,6 +1422,7 @@ _HANDLERS = {
     "review_list_pending": _review_list_pending,
     "review_record_outcome": _review_record_outcome,
     "review_run": _review_run,
+    "review_readteam": _review_readteam,
     "review_status": lambda args, cancel: _review_run_inspect(args),
     "review_wait": _agent_wait,
     "agent_wait": _agent_wait,

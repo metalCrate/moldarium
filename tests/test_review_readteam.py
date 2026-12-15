@@ -1,0 +1,117 @@
+import subprocess
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from agent_sync import review_runner
+
+
+_REAL_POPEN = subprocess.Popen
+
+
+def _only_pi(fake):
+    """Route only the Pi invocation to the fake; git worktree calls stay real."""
+    def factory(args, *a, **k):
+        if args[0] == "pi":
+            return fake(args, *a, **k)
+        return _REAL_POPEN(args, *a, **k)
+    return factory
+
+
+def _repo(tmp_path: Path, docs=("AGENTS.md",)) -> tuple[Path, str]:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (["init"], ["config", "user.email", "t@example.com"], ["config", "user.name", "T"]):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+    for rel in docs:
+        (repo / rel).write_text("Core rule: no network.\n", encoding="utf-8")
+    (repo / "x.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+    sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    return repo, sha
+
+
+def test_requires_tool_env(tmp_path, monkeypatch):
+    monkeypatch.delenv("MOLDARIUM_REVIEW_TOOLS", raising=False)
+    repo, _ = _repo(tmp_path)
+    with pytest.raises(ValueError, match="MOLDARIUM_REVIEW_TOOLS=1"):
+        review_runner.start_redteam(repo, "scope", [], "low", "ctx")
+
+
+def test_no_core_docs_is_an_error(tmp_path):
+    repo, _ = _repo(tmp_path, docs=())
+    with pytest.raises(ValueError, match="No core-rules document"):
+        review_runner.discover_core_docs(repo)
+
+
+def test_core_docs_must_stay_inside_project(tmp_path):
+    repo, _ = _repo(tmp_path)
+    with pytest.raises(ValueError, match="escapes the project"):
+        review_runner.discover_core_docs(repo, ["../outside.md"])
+    with pytest.raises(ValueError, match="project-relative"):
+        review_runner.discover_core_docs(repo, [str(repo / "AGENTS.md")])
+
+
+def test_auto_discovers_agents_md(tmp_path):
+    repo, _ = _repo(tmp_path)
+    assert [rel for rel, _ in review_runner.discover_core_docs(repo)] == ["AGENTS.md"]
+
+
+def test_redteam_invocation_uses_fixed_tools_and_verdicts(tmp_path, monkeypatch):
+    monkeypatch.setenv("MOLDARIUM_REVIEW_TOOLS", "1")
+    repo, sha = _repo(tmp_path)
+    captured = {}
+
+    class FakePopen:
+        def __init__(self, args, cwd=None, **kwargs):
+            captured["args"] = args
+            self.returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def kill(self):
+            pass
+
+        def communicate(self, timeout=None):
+            return b"FINDINGS\nOne issue at x.py:1.\n", b""
+
+    run = {"run_id": "r1", "kind": "redteam", "commit": sha, "thinking": "low", "allow_tools": True}
+    with patch.object(review_runner.subprocess, "Popen", _only_pi(FakePopen)):
+        res = review_runner._invoke_pi(run, review_runner.threading.Event(), ["pi"], "ev", "Red-team.", project=repo)
+    assert res.startswith("FINDINGS")
+    args = captured["args"]
+    assert args[args.index("--tools") + 1] == "read,grep,find,ls,bash"
+    assert "FINDINGS or NO_FINDINGS or INCONCLUSIVE" in args[-1]
+    assert "hostile red-team reviewer" in args[-1]
+
+
+def test_redteam_rejects_review_verdict(tmp_path, monkeypatch):
+    monkeypatch.setenv("MOLDARIUM_REVIEW_TOOLS", "1")
+    repo, sha = _repo(tmp_path)
+
+    class FakePopen:
+        def __init__(self, args, cwd=None, **kwargs):
+            self.returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def kill(self):
+            pass
+
+        def communicate(self, timeout=None):
+            return b"APPROVED\nlooks fine\n", b""
+
+    run = {"run_id": "r2", "kind": "redteam", "commit": sha, "thinking": "low", "allow_tools": True}
+    with patch.object(review_runner.subprocess, "Popen", _only_pi(FakePopen)):
+        with pytest.raises(ValueError, match="invalid review handoff"):
+            review_runner._invoke_pi(run, review_runner.threading.Event(), ["pi"], "ev", "x", project=repo)
