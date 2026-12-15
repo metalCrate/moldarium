@@ -247,3 +247,67 @@ def test_save_survives_transient_permission_error(tmp_path, monkeypatch):
     r._save(tmp_path, {"run_id": "abc", "status": "completed"})
     assert calls["n"] == 2
     assert (tmp_path / ".agent-sync" / "runtime" / "review-runs" / "abc.json").exists()
+
+
+def test_format_failure_gets_one_text_only_restructure_pass(tmp_path, monkeypatch):
+    """A missing findings block is fixed by one no-tools restructuring call, not a full re-review."""
+    monkeypatch.delenv("MOLDARIUM_REVIEW_TOOLS", raising=False)
+    repo, sha = _repo(tmp_path)
+    calls = []
+
+    class FakePopen:
+        def __init__(self, args, cwd=None, **kwargs):
+            calls.append(args)
+            evidence = Path(next(a for a in args if a.startswith("@"))[1:]).read_text(encoding="utf-8")
+            self.repaired = "Previous handoff:" in evidence
+            self.returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def kill(self):
+            pass
+
+        def communicate(self, timeout=None):
+            if self.repaired:
+                return b"APPROVED\nLooks good.\n\n```findings\n[]\n```\n", b""
+            return b"APPROVED\nLooks good, no block though.\n", b""
+
+    run = {"run_id": "r9", "kind": "review", "commit": sha, "thinking": "low", "allow_tools": False}
+    with patch.object(review_runner.subprocess, "Popen", FakePopen):
+        res = review_runner._invoke_pi(run, review_runner.threading.Event(), ["pi"], "ev", "Review.", project=repo)
+    assert res.startswith("APPROVED") and "```findings" in res
+    assert len(calls) == 2
+    assert "--no-tools" in calls[1]
+
+
+def test_repair_is_attempted_only_once(tmp_path, monkeypatch):
+    monkeypatch.delenv("MOLDARIUM_REVIEW_TOOLS", raising=False)
+    repo, sha = _repo(tmp_path)
+    calls = []
+
+    class FakePopen:
+        def __init__(self, args, cwd=None, **kwargs):
+            calls.append(args)
+            self.returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def kill(self):
+            pass
+
+        def communicate(self, timeout=None):
+            return b"APPROVED\nNo block ever.\n", b""
+
+    run = {"run_id": "r10", "kind": "review", "commit": sha, "thinking": "low", "allow_tools": False}
+    with patch.object(review_runner.subprocess, "Popen", FakePopen):
+        with pytest.raises(ValueError, match="no findings block"):
+            review_runner._invoke_pi(run, review_runner.threading.Event(), ["pi"], "ev", "Review.", project=repo)
+    assert len(calls) == 2
