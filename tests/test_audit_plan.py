@@ -32,7 +32,7 @@ def test_scoped_audit_previews_and_sends_only_pinned_inputs(tmp_path, monkeypatc
         "import json, pathlib\n"
         "data = json.loads(pathlib.Path('evidence.txt').read_text())\n"
         "assert [item['text'] for item in data['files']] == ['reference text', 'committed source']\n"
-        "print('APPROVED\\nReviewed the scoped source.')\n",
+        "print('APPROVED\\nReviewed the scoped source.\\n\\n```findings\\n[]\\n```')\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(review_runner, "_pi", lambda: [sys.executable, str(fake)])
@@ -62,7 +62,7 @@ def test_repository_audit_preserves_partial_passes(tmp_path, monkeypatch):
     def simulate(run, cancel, command, payload, assignment):
         if '"role": "source"' in payload and '"path": "b.py"' in payload:
             raise ValueError("simulated failure")
-        return "APPROVED\nFinding preserved."
+        return "APPROVED\nFinding preserved.\n\n```findings\n[]\n```"
 
     monkeypatch.setattr(review_runner, "_invoke_pi", simulate)
     run = audit_plan.launch(tmp_path, plan["plan_id"])
@@ -83,7 +83,7 @@ def test_repository_audit_preserves_partial_passes(tmp_path, monkeypatch):
 
     def succeed(run, cancel, command, payload, assignment):
         invoked.append(payload)
-        return "APPROVED\nRetry evidence."
+        return "APPROVED\nRetry evidence.\n\n```findings\n[]\n```"
 
     monkeypatch.setattr(review_runner, "_invoke_pi", succeed)
     retry = audit_plan.launch(tmp_path, plan["plan_id"], retry_run_id=run["run_id"])
