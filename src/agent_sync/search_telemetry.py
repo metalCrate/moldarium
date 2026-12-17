@@ -1,9 +1,18 @@
-"""Local usage measurements for cross-workspace search."""
+"""Local usage measurements for Moldarium MCP calls.
+
+Every tool call is logged as metrics: tool, outcome, timing, sizes, client
+(harness), self-reported caller model, a hashed workspace ID, the category
+and status of written records and a short error class. Query text is kept
+only in ``queries`` mode and only for search tools. Record text, paths and
+session IDs are never stored. Rows beyond ``MOLDARIUM_TELEMETRY_MAX_ROWS``
+(default 200,000) are pruned oldest first.
+"""
 
 from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,6 +27,9 @@ from .workspace_registry import local_path
 ENV_VAR = "MOLDARIUM_SEARCH_TELEMETRY"
 TOOL_NAME = "search_registered_projects"
 CALLER_TYPES = ("agent", "human", "automation", "unknown")
+SEARCH_TOOLS = frozenset({TOOL_NAME, "knowledge_search"})
+MAX_ROWS_ENV = "MOLDARIUM_TELEMETRY_MAX_ROWS"
+DEFAULT_MAX_ROWS = 200_000
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS search_calls (
@@ -45,7 +57,11 @@ CREATE TABLE IF NOT EXISTS search_calls (
     caller_model_version TEXT,
     query_kind TEXT,
     search_mode TEXT,
-    session_id TEXT
+    session_id TEXT,
+    workspace_id TEXT,
+    record_category TEXT,
+    record_status TEXT,
+    error_class TEXT
 )
 """
 
@@ -60,6 +76,10 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         ("query_kind", "TEXT"),
         ("search_mode", "TEXT"),
         ("session_id", "TEXT"),
+        ("workspace_id", "TEXT"),
+        ("record_category", "TEXT"),
+        ("record_status", "TEXT"),
+        ("error_class", "TEXT"),
     ]
     for col_name, col_def in migrations:
         if col_name not in cols:
@@ -75,6 +95,30 @@ def _text(value: object) -> str | None:
     if not isinstance(value, str):
         return None
     return value.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+def workspace_id(project: object) -> str | None:
+    """The same opaque ID the MCP server reports for a workspace; never a path."""
+    if not isinstance(project, str) or not project:
+        return None
+    try:
+        root = local_path(str(Path(project).resolve()))
+    except (AgentSyncError, OSError, RuntimeError, ValueError):
+        return None
+    return "ws_" + hashlib.sha256(os.fsencode(os.path.normcase(str(root)))).hexdigest()[:24]
+
+
+def _short(value: object, limit: int = 64) -> str | None:
+    text = _text(value)
+    return text[:limit] if text else None
+
+
+def _max_rows() -> int:
+    try:
+        value = int(os.environ.get(MAX_ROWS_ENV, DEFAULT_MAX_ROWS))
+    except ValueError:
+        return DEFAULT_MAX_ROWS
+    return value if value >= 100 else DEFAULT_MAX_ROWS
 
 
 def _secure_database_file(path: Path) -> None:
@@ -106,7 +150,7 @@ def _infer_caller_model(client_info: dict) -> str:
 def record_call(
     logging_mode: str, *, tool_name: str = TOOL_NAME, arguments: dict, result: dict | None,
     invalid_message: str | None, duration_ms: float, client_info: dict, bound: bool,
-    server_mode: str | None = None,
+    server_mode: str | None = None, error_class: str | None = None,
 ) -> None:
     caller = arguments.get("caller_type")
     caller_model = _text(
@@ -115,7 +159,7 @@ def record_call(
     caller_model_version = _text(
         arguments.get("caller_model_version") or os.environ.get("MOLDARIUM_CALLER_MODEL_VERSION")
     )
-    query = _text(arguments.get("query"))
+    query = _text(arguments.get("query")) if tool_name in SEARCH_TOOLS else None
     limit = arguments.get("limit")
     # Query mode keeps only the query text; paths and session IDs are never stored.
     project_path = None
@@ -133,6 +177,10 @@ def record_call(
     category = arguments.get("category")
     if tool_name in ("knowledge_search", TOOL_NAME) and isinstance(category, list) and category:
         query_kind = _text("category:" + ",".join(sorted(str(item) for item in category)))
+    record = arguments.get("record") if tool_name == "knowledge_put" else None
+    record_category = _short(record.get("category")) if isinstance(record, dict) else None
+    record_status = _short(record.get("status")) if isinstance(record, dict) else None
+    workspace = workspace_id(arguments.get("project"))
     search_mode = None
     hits = other_hits = research_hits = searched = unavailable = None
     if result is None:
@@ -190,6 +238,11 @@ def record_call(
         query_kind,
         search_mode,
         session_id,
+        workspace,
+        record_category,
+        record_status,
+        ("invalid_params" if result is None
+         else _short(error_class) if result.get("isError") else None),
     )
     try:
         directory = local_path(str(Path.home())) / ".moldarium"
@@ -207,9 +260,16 @@ def record_call(
                        outcome, duration_ms, response_bytes, estimated_returned_tokens,
                        hit_count, other_workspace_hits, research_hits,
                        searched_workspaces, unavailable_workspaces, project_path,
-                       caller_model, caller_model_version, query_kind, search_mode, session_id
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       caller_model, caller_model_version, query_kind, search_mode, session_id,
+                       workspace_id, record_category, record_status, error_class
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                             ?, ?, ?, ?)""",
                 row,
+            )
+            conn.execute(
+                "DELETE FROM search_calls WHERE call_id <= "
+                "(SELECT MAX(call_id) FROM search_calls) - ?",
+                (_max_rows(),),
             )
     except (OSError, RuntimeError, sqlite3.Error, ValidationError) as exc:
         # Never put call content or paths on stderr. A logging failure must
@@ -267,6 +327,22 @@ def _workspace_entries(workspaces) -> list[tuple[str, Path, str]]:
     return entries
 
 
+def _workspace_names() -> dict[str, str]:
+    """Registered workspace names by telemetry workspace ID."""
+    from . import workspace_registry
+
+    try:
+        registered = workspace_registry.load_workspaces()
+    except (AgentSyncError, OSError, RuntimeError, ValueError):
+        return {}
+    names = {}
+    for ws in registered:
+        key = workspace_id(str(ws.path))
+        if key:
+            names[key] = ws.name
+    return names
+
+
 def gather_telemetry(
     *, include_workspaces: bool = True, recent_limit: int = 20, workspaces=None
 ) -> dict:
@@ -285,6 +361,11 @@ def gather_telemetry(
         "by_tool": [],
         "by_model": [],
         "by_mode": [],
+        "by_client": [],
+        "by_workspace": [],
+        "by_error": [],
+        "by_write": [],
+        "first_recorded_at": None,
         "recent_calls": [],
     }
     if db_path.is_file():
@@ -302,6 +383,43 @@ def gather_telemetry(
                     ).fetchone()
                     mcp_summary["total_calls"] = totals["calls"]
                     mcp_summary["total_estimated_tokens"] = totals["tokens"]
+                    mcp_summary["first_recorded_at"] = conn.execute(
+                        "SELECT MIN(recorded_at) FROM search_calls").fetchone()[0]
+                    mcp_summary["by_client"] = [
+                        dict(row) for row in conn.execute(
+                            "SELECT COALESCE(client_name, 'unknown') AS client_name, server_mode, "
+                            "COUNT(*) AS calls, "
+                            "SUM(outcome IN ('error', 'invalid_params')) AS error_calls, "
+                            "MAX(recorded_at) AS last_seen "
+                            "FROM search_calls GROUP BY 1, 2 ORDER BY calls DESC")
+                    ]
+                    if {"workspace_id", "error_class", "record_category"} <= cols:
+                        names = _workspace_names()
+                        mcp_summary["by_workspace"] = [
+                            {**dict(row), "name": names.get(row["workspace_id"])}
+                            for row in conn.execute(
+                                "SELECT workspace_id, COUNT(*) AS calls, "
+                                "SUM(outcome IN ('error', 'invalid_params')) AS error_calls, "
+                                "SUM(tool_name = 'knowledge_put') AS writes, "
+                                "MAX(recorded_at) AS last_seen "
+                                "FROM search_calls WHERE workspace_id IS NOT NULL "
+                                "GROUP BY workspace_id ORDER BY calls DESC")
+                        ]
+                        mcp_summary["by_error"] = [
+                            dict(row) for row in conn.execute(
+                                "SELECT tool_name, error_class, COUNT(*) AS calls, "
+                                "MAX(recorded_at) AS last_seen "
+                                "FROM search_calls WHERE error_class IS NOT NULL "
+                                "GROUP BY tool_name, error_class ORDER BY calls DESC LIMIT 50")
+                        ]
+                        mcp_summary["by_write"] = [
+                            dict(row) for row in conn.execute(
+                                "SELECT record_category, record_status, COUNT(*) AS calls, "
+                                "SUM(outcome = 'ok') AS ok_calls "
+                                "FROM search_calls WHERE tool_name = 'knowledge_put' "
+                                "AND record_category IS NOT NULL "
+                                "GROUP BY record_category, record_status ORDER BY calls DESC")
+                        ]
                     mcp_summary["by_tool"] = [
                         dict(row)
                         for row in conn.execute(
@@ -339,6 +457,9 @@ def gather_telemetry(
                     proj_col = "project_path" if "project_path" in cols else "NULL AS project_path"
                     kind_col = "query_kind" if "query_kind" in cols else "NULL AS query_kind"
                     mode_col = "search_mode" if "search_mode" in cols else "NULL AS search_mode"
+                    extra = ", ".join(
+                        name if name in cols else f"NULL AS {name}"
+                        for name in ("error_class", "record_category"))
                     mcp_summary["recent_calls"] = [
                         dict(row)
                         for row in conn.execute(
@@ -347,7 +468,7 @@ def gather_telemetry(
                             f"{model_col} AS caller_model, {ver_col} AS caller_model_version, "
                             f"outcome, hit_count, estimated_returned_tokens, "
                             f"ROUND(duration_ms, 2) AS duration_ms, query_text, {proj_col}, "
-                            f"{kind_col}, {mode_col} "
+                            f"{kind_col}, {mode_col}, {extra} "
                             f"FROM search_calls ORDER BY call_id DESC LIMIT ?",
                             (recent_limit,),
                         )

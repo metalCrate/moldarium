@@ -81,7 +81,8 @@ A `procedure` records how this project reproduces, validates, profiles or review
 | `MOLDARIUM_MCP_READ_ONLY` | `1` or `project` | Disables all write and review/audit tools (`1` also disables search telemetry). |
 | `MOLDARIUM_PI_REVIEWS` | `1` | Exposes `review_run`, `review_readteam`, `audit_prepare`, `audit_run`, and status/wait/cancel tools (requires bound `--project` and non-read-only). |
 | `MOLDARIUM_REVIEW_TOOLS` | `1` | Enables `allow_tools=True` on `review_run` so Pi can inspect files and run tests inside a disposable `git worktree` at the reviewed commit. |
-| `MOLDARIUM_SEARCH_TELEMETRY` | `off`, `metrics`, `queries` | Controls local MCP usage logging to `~/.moldarium/search-telemetry.db`. |
+| `MOLDARIUM_SEARCH_TELEMETRY` | `off`, `metrics`, `queries` | Controls local MCP usage logging of every tool call to `~/.moldarium/search-telemetry.db`. `queries` also keeps search query text. |
+| `MOLDARIUM_TELEMETRY_MAX_ROWS` | integer ≥ 100 | Rows the usage log keeps, newest first (default 200000). |
 
 ---
 

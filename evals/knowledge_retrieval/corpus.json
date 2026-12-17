@@ -116,10 +116,10 @@
     },
     {
       "id": "telemetry-logged-tools",
-      "question": "Which MCP search tools log usage telemetry by default, and is query text included?",
-      "query": "telemetry logs calls search_registered_projects knowledge_search query text",
+      "question": "Which MCP tool calls log usage telemetry by default, and for which tools is query text kept?",
+      "query": "logs every MCP tool call search_registered_projects knowledge_search query text",
       "answer_doc": "Docs/Moldarium.md",
-      "must_contain": ["search_registered_projects", "knowledge_search", "including query text"]
+      "must_contain": ["logs every MCP tool call", "search_registered_projects", "it also keeps the"]
     },
     {
       "id": "hybrid-retrieval-evaluation",
