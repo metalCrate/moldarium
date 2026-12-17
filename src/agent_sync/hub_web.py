@@ -170,6 +170,31 @@ class HubReadRoutes:
             return
         self._send_json(200, document)
 
+    def _api_handoff(self, query: str) -> None:
+        from . import review_runner
+
+        try:
+            params = self._query_params(query)
+            project_id = params.get("project")
+            rel_path = params.get("path")
+            if not project_id or not rel_path:
+                raise ValidationError("handoff", "project and path are required")
+            project = next(
+                (p for p in hub.project_index(self.server.roots, cache=self.server.cache) if p["id"] == project_id),
+                None,
+            )
+            if project is None:
+                self._send_error_json(404, "unknown project")
+                return
+            content = review_runner.read_handoff(project["root"], rel_path)
+        except ValidationError as exc:
+            self._send_error_json(400, str(exc))
+            return
+        except (ValueError, OSError) as exc:
+            self._send_error_json(404, str(exc))
+            return
+        self._send_json(200, {"path": rel_path, "content": content})
+
     def _api_history(self, query: str) -> None:
         try:
             params = self._query_params(query)
@@ -366,6 +391,8 @@ class _HubHandler(HubReadRoutes, BaseHTTPRequestHandler):
             self._api_transcript(parts.query)
         elif path == "/api/prompts":
             self._api_prompts()
+        elif path == "/api/handoff":
+            self._api_handoff(parts.query)
         else:
             self._send_error_json(404, "not found")
 

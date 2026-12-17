@@ -2,6 +2,8 @@ import subprocess
 import sys
 import threading
 
+import pytest
+
 from agent_sync import mcp_server, review_runner
 
 
@@ -53,6 +55,87 @@ def test_wait_timeout_leaves_run_active(tmp_path, monkeypatch):
     assert result["wait_timed_out"]
     assert result["status"] == "running"
     assert not cancel.is_set()
+
+
+def test_review_run_record_over_16kb_round_trips(tmp_path):
+    run_id = "a" * 32
+    run = {
+        "run_id": run_id, "kind": "review", "status": "completed",
+        "verdict": "approved", "handoff": "Docs/Handoffs/x.md",
+        "findings": [
+            {"severity": "info", "title": "x" * 200, "location": "a" * 200}
+            for _ in range(120)
+        ],
+    }
+    review_runner._save(tmp_path, run)
+    path = tmp_path / ".agent-sync" / "runtime" / "review-runs" / f"{run_id}.json"
+    assert path.stat().st_size > 16_384
+    assert review_runner.saved_run(tmp_path, run_id) == run
+    assert review_runner.recent(tmp_path)[0] == run
+
+
+def test_oversized_review_run_record_is_an_explicit_error(tmp_path, monkeypatch):
+    run_id = "b" * 32
+    review_runner._save(tmp_path, {"run_id": run_id, "status": "completed"})
+    monkeypatch.setattr(review_runner, "_RUN_FILE_MAX_BYTES", 32)
+    try:
+        review_runner.saved_run(tmp_path, run_id)
+    except ValueError as exc:
+        assert "exceeds" in str(exc)
+    else:
+        raise AssertionError("oversized run record was not rejected")
+    entry = review_runner.recent(tmp_path)[0]
+    assert entry["status"] == "failed"
+    assert "exceeds" in entry["error"]
+
+
+def test_read_handoff_is_bounded_and_confined(tmp_path):
+    handoffs = tmp_path / "Docs" / "Handoffs"
+    handoffs.mkdir(parents=True)
+    note = handoffs / "note.md"
+    note.write_text("hello", encoding="utf-8")
+    assert review_runner.read_handoff(tmp_path, "Docs/Handoffs/note.md") == "hello"
+
+    note.write_text("x" * 100_010, encoding="utf-8")
+    assert len(review_runner.read_handoff(tmp_path, "Docs/Handoffs/note.md")) == 100_000
+
+    outside = tmp_path / "outside.md"
+    outside.write_text("not a handoff", encoding="utf-8")
+    for bad in (
+        "",
+        "outside.md",
+        "../outside.md",
+        "Docs/Handoffs/../../outside.md",
+        "Docs/Handoffs/missing.md",
+    ):
+        with pytest.raises(ValueError):
+            review_runner.read_handoff(tmp_path, bad)
+
+
+def test_recent_enriches_legacy_run_from_handoff_and_duration(tmp_path):
+    run_id = "c" * 32
+    handoffs = tmp_path / "Docs" / "Handoffs"
+    handoffs.mkdir(parents=True)
+    (handoffs / "auto.md").write_text(
+        "# Automated review\n\n"
+        "Commit: " + "a" * 40 + "\n\n"
+        "Model: test (low)\n\n"
+        "APPROVED\n\n"
+        "## Summary\n"
+        "Scoped change is correct.\n\n"
+        "## Findings\n"
+        "```findings\n[]\n```\n",
+        encoding="utf-8",
+    )
+    review_runner._save(tmp_path, {
+        "run_id": run_id, "kind": "review", "status": "completed",
+        "verdict": "approved", "handoff": "Docs/Handoffs/auto.md",
+        "started_at": 100.0, "completed_at": 142.5,
+    })
+    run = review_runner.recent(tmp_path)[0]
+    assert run["duration_s"] == 42.5
+    assert run["findings"] == []
+    assert run["summary"] == "Scoped change is correct."
 
 
 def test_review_persists_handoff_from_assigned_commit(tmp_path, monkeypatch):

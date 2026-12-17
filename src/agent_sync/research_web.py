@@ -116,7 +116,7 @@ class _Handler(hub_web.HubReadRoutes, BaseHTTPRequestHandler):
             self._json(HTTPStatus.FORBIDDEN, {"error": "Open the localhost URL printed by Moldarium."})
             return
         path, _, query = self.path.partition("?")
-        if path in ("/hub/api/overview", "/hub/api/history", "/hub/api/transcript"):
+        if path in ("/hub/api/overview", "/hub/api/history", "/hub/api/transcript", "/hub/api/handoff"):
             if not self._authorized() or self.headers.get("Origin") not in (None, self.server.origin):
                 self._json(HTTPStatus.FORBIDDEN, {"error": "Open the full URL printed by Moldarium."})
             elif len(self.path) > hub_web.MAX_URI_CHARS:
@@ -125,6 +125,8 @@ class _Handler(hub_web.HubReadRoutes, BaseHTTPRequestHandler):
                 self._api_overview()
             elif path == "/hub/api/history":
                 self._api_history(query)
+            elif path == "/hub/api/handoff":
+                self._api_handoff(query)
             else:
                 self._api_transcript(query)
         elif self.path == "/hub":
@@ -488,7 +490,7 @@ def serve(project: Path | None = None) -> None:
     if not library:
         raise UsageError("Select an initialized workspace with --project PATH.")
     with ResearchServer(roots, library) as server:
-        print(f"Open the research importer at {server.origin}/#{server.token}", flush=True)
+        print(f"Open the Moldarium UI at {server.origin}/#{server.token}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

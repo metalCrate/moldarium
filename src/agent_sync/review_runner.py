@@ -64,6 +64,57 @@ _RUN_TIMEOUT = 600
 _AUDIT_BATCH_SIZE = 16
 
 
+def _extract_summary(text):
+    in_section = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("## "):
+            heading = line[3:].strip().lower()
+            in_section = heading in {"scope", "summary", "findings"}
+            continue
+        if line.startswith("#") or line.startswith("```"):
+            if in_section and line.startswith("```"):
+                break
+            continue
+        if line.startswith(("Commit:", "Model:", "APPROVED", "CHANGES_REQUESTED", "INCONCLUSIVE", "FINDINGS", "NO_FINDINGS")):
+            continue
+        if in_section or not line.startswith(("-", "*")):
+            cleaned = line.lstrip("-* ").strip()
+            if cleaned:
+                return cleaned[:220] + ("..." if len(cleaned) > 220 else "")
+    return ""
+
+
+def read_handoff(project, rel_path):
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        raise ValueError("Handoff path is required")
+    root = Path(project).resolve()
+    handoffs_dir = (root / "Docs" / "Handoffs").resolve()
+    candidate = (root / rel_path).resolve()
+    if not candidate.is_relative_to(handoffs_dir) or candidate.is_symlink() or not candidate.is_file():
+        raise ValueError("Unknown or invalid handoff path")
+    return candidate.read_text(encoding="utf-8", errors="replace")[:100_000]
+
+
+_RUN_FILE_MAX_BYTES = 8 * 1024 * 1024
+_RUN_FILE_TOO_LARGE = "Agent run record exceeds 8 MB"
+
+
+class _RunRecordTooLarge(ValueError):
+    pass
+
+
+def _read_run_file(path):
+    """Read one run JSON record, bounded by _RUN_FILE_MAX_BYTES."""
+    with path.open("rb") as stream:
+        raw = stream.read(_RUN_FILE_MAX_BYTES + 1)
+    if len(raw) > _RUN_FILE_MAX_BYTES:
+        raise _RunRecordTooLarge(_RUN_FILE_TOO_LARGE)
+    return json.loads(raw.decode("utf-8"))
+
+
 def _run_directory(project):
     return Path(project) / ".agent-sync" / "runtime" / "review-runs"
 
@@ -102,12 +153,29 @@ def recent(project, limit=20):
         if path.is_symlink():
             continue
         try:
-            with path.open(encoding="utf-8") as stream:
-                run = json.loads(stream.read(16_384))
+            run = _read_run_file(path)
             if not isinstance(run, dict) or run.get("run_id") != path.stem:
                 continue
             if _is_stale_running(run):
                 run.update(status="interrupted")
+            if run.get("status") != "running" and "duration_s" not in run and isinstance(run.get("started_at"), (int, float)):
+                end_ts = run.get("completed_at") or run.get("updated_at") or path.stat().st_mtime
+                if isinstance(end_ts, (int, float)):
+                    run["duration_s"] = max(0.0, round(float(end_ts) - float(run["started_at"]), 1))
+            if ("findings" not in run or "summary" not in run) and isinstance(run.get("handoff"), str):
+                try:
+                    text = read_handoff(root, run["handoff"])
+                    if "findings" not in run and run.get("verdict") in {"changes_requested", "findings", "approved", "no_findings"}:
+                        try:
+                            run["findings"] = parse_findings(text)
+                        except ValueError:
+                            pass
+                    if "summary" not in run:
+                        summary = _extract_summary(text)
+                        if summary:
+                            run["summary"] = summary
+                except (OSError, ValueError):
+                    pass
             if run.get("kind") == "audit" and run.get("failed_passes") and "failure_reasons" not in run:
                 # Older runs recorded pass failures only in checkpoints.
                 count = run.get("total_passes", 0)
@@ -122,6 +190,11 @@ def recent(project, limit=20):
                             checkpoints.append(checkpoint)
                     run["failure_reasons"] = _failure_reasons(checkpoints)
             runs.append(run)
+        except _RunRecordTooLarge as exc:
+            runs.append({
+                "run_id": path.stem, "kind": "review", "status": "failed",
+                "error": str(exc),
+            })
         except (OSError, ValueError, TypeError):
             continue
     return runs
@@ -135,9 +208,10 @@ def saved_run(project, run_id):
     if path.resolve() != path:
         return None
     try:
-        with path.open(encoding="utf-8") as stream:
-            data = json.loads(stream.read(16_384))
+        data = _read_run_file(path)
         return data if isinstance(data, dict) and data.get("run_id") == run_id else None
+    except _RunRecordTooLarge:
+        raise
     except (OSError, ValueError):
         return None
 
@@ -234,7 +308,8 @@ def start(project, request, base, thinking, context, *, prior=None, evidence="",
     patch = _evidence(project, commit, base)
     run_id = uuid.uuid4().hex
     run = {
-        "run_id": run_id, "kind": "review", "request_id": request["id"], "commit": commit,
+        "run_id": run_id, "kind": "review", "request_id": request["id"],
+        "title": clean_line(request["title"], 200), "commit": commit,
         "base_commit": base, "thinking": thinking, "model": MODEL, "status": "running",
         "started_at": time.time(), "allow_tools": bool(allow_tools),
     }
@@ -245,8 +320,16 @@ def start(project, request, base, thinking, context, *, prior=None, evidence="",
         f"Base: {base or 'first parent (empty tree for root)'}\n"
         f"Moldarium project context:\n{context}\n\nGit diff:\n{patch}"
     )
-    return _launch(project, run, evidence_text,
-                   "Review the supplied Git diff for correctness, regressions and task compliance.")
+    return _launch(
+        project,
+        run,
+        evidence_text,
+        "Perform an investigative, adversarial review of the supplied Git diff and related specs/contracts. "
+        "Actively hunt for bugs, order-dependent or missing input validation, cross-file unit/field inconsistencies, "
+        "dead or unwired helpers, divergence from referenced specs/contracts, and faulty or misleading test fixtures "
+        "(verify what tests actually assert rather than trusting test names). "
+        "Only report concrete, evidence-backed findings; if thorough inspection finds no real issues, return APPROVED.",
+    )
 
 
 def start_audit(project, plan_id, manifest, evidence, *, resume_run_id=None, retry_run_id=None):
@@ -515,6 +598,7 @@ def _kill_tree(process):
 FINDINGS_SEVERITIES = ("critical", "high", "medium", "low", "info")
 _FINDINGS_BLOCK = re.compile(r"```findings[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL)
 _MAX_FINDINGS = 200
+_MAX_FINDINGS_BYTES = 256_000
 
 
 def parse_findings(body):
@@ -527,6 +611,8 @@ def parse_findings(body):
     blocks = _FINDINGS_BLOCK.findall(body)
     if not blocks:
         raise ValueError("Pi handoff has no findings block")
+    if len(blocks[-1].encode("utf-8")) > _MAX_FINDINGS_BYTES:
+        raise ValueError("Pi findings block exceeds the serialized size limit")
     try:
         items = json.loads(blocks[-1])
     except ValueError as exc:
@@ -568,6 +654,73 @@ REPAIR_ASSIGNMENT = (
 )
 
 
+def _parse_pi_json_output(raw_text):
+    """Extract final assistant text and summed token/cost usage from Pi --mode json output.
+
+    Falls back to (raw_text, None) when output is plain text (e.g. unit-test mocks).
+    """
+    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    events = []
+    for line in lines:
+        if not line.startswith("{"):
+            return raw_text, None
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            return raw_text, None
+        if not isinstance(ev, dict) or "type" not in ev:
+            return raw_text, None
+        events.append(ev)
+    if not events:
+        return raw_text, None
+
+    usage_totals = {
+        "input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
+        "reasoning": 0, "total_tokens": 0, "cost": 0.0,
+    }
+    saw_usage = False
+    last_text = ""
+    for ev in events:
+        if ev.get("type") == "turn_end":
+            msg = ev.get("message") or {}
+            if msg.get("role") == "assistant":
+                parts = [
+                    p.get("text", "") for p in (msg.get("content") or [])
+                    if isinstance(p, dict) and p.get("type") == "text"
+                ]
+                joined = "".join(parts).strip()
+                if joined:
+                    last_text = joined
+                u = msg.get("usage")
+                if isinstance(u, dict):
+                    saw_usage = True
+                    usage_totals["input"] += int(u.get("input") or 0)
+                    usage_totals["output"] += int(u.get("output") or 0)
+                    usage_totals["cache_read"] += int(u.get("cacheRead") or 0)
+                    usage_totals["cache_write"] += int(u.get("cacheWrite") or 0)
+                    usage_totals["reasoning"] += int(u.get("reasoning") or 0)
+                    usage_totals["total_tokens"] += int(u.get("totalTokens") or 0)
+                    cost = u.get("cost")
+                    if isinstance(cost, dict) and isinstance(cost.get("total"), (int, float)):
+                        usage_totals["cost"] += float(cost["total"])
+    if saw_usage:
+        usage_totals["cost"] = round(usage_totals["cost"], 6)
+        return last_text, usage_totals
+    return last_text or raw_text, None
+
+
+def _merge_usage(run, usage):
+    if not usage:
+        return
+    existing = run.get("usage")
+    if not isinstance(existing, dict):
+        run["usage"] = dict(usage)
+        return
+    for key in ("input", "output", "cache_read", "cache_write", "reasoning", "total_tokens"):
+        existing[key] = int(existing.get(key, 0)) + int(usage.get(key, 0))
+    existing["cost"] = round(float(existing.get("cost", 0.0)) + float(usage.get("cost", 0.0)), 6)
+
+
 def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
     try:
         if cancel.is_set():
@@ -602,7 +755,7 @@ def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
                 else:
                     tool_flags = ["--no-tools"]
                     tool_prompt = "You have no commands or write tools. Do not claim to have run tests."
-                args = [*command, "--print", "--no-session", *tool_flags, "--no-mcp",
+                args = [*command, "--print", "--no-session", "--mode", "json", *tool_flags, "--no-mcp",
                         "--no-extensions", "--no-context-files", "--no-skills",
                         "--no-prompt-templates", "--no-themes", "--no-approve",
                         "--model", MODEL, "--thinking", run["thinking"], f"@{evidence}",
@@ -638,7 +791,10 @@ def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
             finally:
                 if wt_dir is not None:
                     shutil.rmtree(wt_dir, ignore_errors=True)
-        raw = output.decode("utf-8", errors="replace").strip()
+        raw_stdout = output.decode("utf-8", errors="replace").strip()
+        raw, usage = _parse_pi_json_output(raw_stdout)
+        _merge_usage(run, usage)
+        raw = raw.strip()
         verdict, _, body = raw.partition("\n")
         allowed = set(REDTEAM_VERDICTS) if redteam else {"APPROVED", "CHANGES_REQUESTED", "INCONCLUSIVE"}
         if verdict.strip() not in allowed or not body.strip() or len(raw) > 100_000:
@@ -782,9 +938,16 @@ def _execute(project, run, cancel, command, evidence_text, assignment):
                        f"Model: {MODEL} ({run['thinking']})\n\n{raw}\n").encode("utf-8")
             with report.open("xb") as stream:
                 stream.write(content)
+            parsed_findings = None
+            try:
+                parsed_findings = parse_findings(raw.partition("\n")[2])
+            except ValueError:
+                pass
             run.update(status=status, verdict=raw.partition("\n")[0].strip().lower(),
                        handoff=report.relative_to(project).as_posix(),
                        sha256=hashlib.sha256(content).hexdigest())
+            if parsed_findings is not None:
+                run["findings"] = parsed_findings
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         with _LOCK:
             run.update(status="failed", error=str(exc))
@@ -792,6 +955,10 @@ def _execute(project, run, cancel, command, evidence_text, assignment):
         with _LOCK:
             if run["status"] == "running":
                 run["status"] = "cancelled" if cancel.is_set() else "paused" if status == "paused" else "failed"
+            finished = time.time()
+            run["completed_at"] = finished
+            if isinstance(run.get("started_at"), (int, float)):
+                run["duration_s"] = max(0.0, round(finished - run["started_at"], 1))
             try:
                 _save(project, run)
             except (OSError, ValueError) as exc:

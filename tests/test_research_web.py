@@ -103,6 +103,27 @@ def test_integrated_hub_reads_authorized_workspace_history(importer):
     )[0] == 404
 
 
+def test_integrated_hub_serves_confined_handoff_content(importer):
+    server, roots = importer
+    handoffs = roots[0] / "Docs" / "Handoffs"
+    handoffs.mkdir(parents=True)
+    (handoffs / "note.md").write_text("# Note\nBounded preview body.", encoding="utf-8")
+    (roots[0] / "outside.md").write_text("not a handoff", encoding="utf-8")
+    auth = {"X-Moldarium-Import": server.token}
+    status, _, body = _request(server, "GET", "/hub/api/overview", headers=auth)
+    assert status == 200
+    project = next(
+        item for item in json.loads(body)["projects"] if Path(item["root"]) == roots[0].resolve()
+    )
+    query = urlencode({"project": project["id"], "path": "Docs/Handoffs/note.md"})
+    status, _, body = _request(server, "GET", f"/hub/api/handoff?{query}", headers=auth)
+    assert status == 200
+    assert json.loads(body)["content"] == "# Note\nBounded preview body."
+    bad_query = urlencode({"project": project["id"], "path": "Docs/Handoffs/../../outside.md"})
+    assert _request(server, "GET", f"/hub/api/handoff?{bad_query}", headers=auth)[0] == 404
+    assert _request(server, "GET", f"/hub/api/handoff?{query}")[0] == 403
+
+
 def test_web_creates_and_imports_into_nested_report_folders(importer):
     server, roots = importer
     auth = {"X-Moldarium-Import": server.token}

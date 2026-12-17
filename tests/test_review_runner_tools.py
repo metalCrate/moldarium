@@ -111,3 +111,33 @@ def test_pid_alive_non_destructive():
     import os
     assert review_runner._pid_alive(os.getpid()) is True
     assert review_runner._pid_alive(-1) is False
+
+
+def test_parse_pi_json_output_and_fallback():
+    import json
+
+    t1 = json.dumps({
+        "type": "turn_end",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Checking files"}],
+            "usage": {"input": 100, "output": 20, "cacheRead": 5, "cacheWrite": 0, "reasoning": 2, "totalTokens": 127, "cost": {"total": 0.001}},
+        },
+    })
+    t2 = json.dumps({
+        "type": "turn_end",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "APPROVED\nAll good.\n```findings\n[]\n```"}],
+            "usage": {"input": 200, "output": 30, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0, "totalTokens": 230, "cost": {"total": 0.002}},
+        },
+    })
+    text, usage = review_runner._parse_pi_json_output(f"{t1}\n{t2}\n")
+    assert text.startswith("APPROVED\nAll good.")
+    assert usage == {
+        "input": 300, "output": 50, "cache_read": 5, "cache_write": 0,
+        "reasoning": 2, "total_tokens": 357, "cost": 0.003,
+    }
+    plain_text, plain_usage = review_runner._parse_pi_json_output("APPROVED\nPlain.\n```findings\n[]\n```")
+    assert plain_text.startswith("APPROVED")
+    assert plain_usage is None

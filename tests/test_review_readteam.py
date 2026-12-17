@@ -218,6 +218,16 @@ def test_findings_block_is_required_and_checked():
         check_verdict("changes_requested", [])
 
 
+def test_findings_block_serialized_size_is_capped(monkeypatch):
+    from agent_sync import review_runner
+
+    body = "Body.\n\n```findings\n" + "[{\"severity\": \"info\", \"title\": \"x\", \"location\": \"\"}]" + "\n```\n"
+    assert review_runner.parse_findings(body)
+    monkeypatch.setattr(review_runner, "_MAX_FINDINGS_BYTES", 8)
+    with pytest.raises(ValueError, match="serialized size"):
+        review_runner.parse_findings(body)
+
+
 def test_info_items_do_not_count_as_findings():
     from agent_sync.review_runner import check_verdict
     info = [{"severity": "info", "title": "note", "location": ""}]

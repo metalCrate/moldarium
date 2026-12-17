@@ -821,20 +821,128 @@
             outcome ? h("p", { text: outcome.verdict.replace(/_/g, " ") + " · " + outcome.reviewer + " · " + outcome.report }) : "",
             outcome ? h("ul", {}, (outcome.evidence_needed || []).map(function (item) {
               return h("li", { text: item });
-            })) : ""));
+            })) : "",
+            outcome ? findingsPeekNode(outcome.findings) : ""));
+        })));
+    }
+    function findingsPeekNode(findings) {
+      if (!Array.isArray(findings) || !findings.length) return "";
+      return h("details", { class: "findings-peek" },
+        h("summary", { text: "Peek findings (" + findings.length + ")" }),
+        h("ul", {}, findings.map(function (f) {
+          var sev = f && f.severity ? "[" + f.severity + "] " : "";
+          var title = f && f.title ? f.title : String(f || "");
+          var loc = f && f.location ? " — " + f.location : "";
+          return h("li", { text: sev + title + loc });
         })));
     }
     var reviewRuns = (project.review_runs || []).filter(function (run) { return run.kind !== "audit"; });
     var auditRuns = (project.review_runs || []).filter(function (run) { return run.kind === "audit"; });
+    function formatDuration(seconds) {
+      var total = Math.max(0, Math.floor(Number(seconds) || 0));
+      var h = Math.floor(total / 3600);
+      var m = Math.floor((total % 3600) / 60);
+      var s = total % 60;
+      if (h > 0) return h + "h " + m + "m";
+      if (m > 0) return m + "m " + s + "s";
+      return s + "s";
+    }
+    function runDurationNode(run) {
+      if (run.status === "running" && typeof run.started_at === "number") {
+        var span = h("span", { "data-started-at": String(run.started_at), text: formatDuration(Date.now() / 1000 - run.started_at) });
+        return span;
+      }
+      if (typeof run.duration_s === "number") {
+        return h("span", { text: formatDuration(run.duration_s) });
+      }
+      return null;
+    }
+    function severitySummaryText(findings) {
+      if (!Array.isArray(findings)) return "";
+      if (!findings.length) return " · 0 findings";
+      var order = ["critical", "high", "medium", "low", "info"];
+      var counts = {};
+      findings.forEach(function (f) {
+        var sev = (f && f.severity) || "info";
+        counts[sev] = (counts[sev] || 0) + 1;
+      });
+      var parts = [];
+      order.forEach(function (sev) {
+        if (counts[sev]) parts.push(counts[sev] + " " + sev);
+      });
+      return parts.length ? " · " + parts.join(", ") : "";
+    }
+    function handoffPreviewNode(handoffPath) {
+      if (!handoffPath) return "";
+      var pre = h("pre", { class: "handoff-preview", text: "Loading..." });
+      var loaded = false;
+      var details = h("details", {
+        class: "handoff-peek",
+        ontoggle: function () {
+          if (!details.open || loaded) return;
+          loaded = true;
+          fetch(apiBase + "handoff?project=" + encodeURIComponent(projectKey)
+            + "&path=" + encodeURIComponent(handoffPath), { headers: apiHeaders() })
+            .then(function (res) {
+              if (!res.ok) throw new Error("HTTP " + res.status);
+              return res.json();
+            })
+            .then(function (data) {
+              pre.textContent = (data && data.content) || "(empty)";
+            })
+            .catch(function (err) {
+              pre.textContent = "Could not load handoff: " + err.message;
+            });
+        },
+      }, h("summary", { text: "View handoff (" + handoffPath + ")" }), pre);
+      return details;
+    }
+    function formatTokens(n) {
+      var v = Number(n) || 0;
+      if (v >= 1000000) return (v / 1000000).toFixed(1) + "M tok";
+      if (v >= 1000) return (v / 1000).toFixed(1) + "k tok";
+      return v + " tok";
+    }
+    function runUsageText(run) {
+      var u = run && run.usage;
+      if (!u || typeof u.total_tokens !== "number" || u.total_tokens <= 0) return "";
+      var out = " · " + formatTokens(u.total_tokens);
+      if (typeof u.cost === "number" && u.cost > 0) {
+        out += " ($" + u.cost.toFixed(4) + ")";
+      }
+      return out;
+    }
+    function runUsageTitle(run) {
+      var u = run && run.usage;
+      if (!u || typeof u.total_tokens !== "number") return "";
+      return "in: " + (u.input || 0) + " · out: " + (u.output || 0) + " · cache_read: " + (u.cache_read || 0);
+    }
     if (reviewRuns.length) {
       cards.push(sectionCard("Pi reviews", reviewRuns.length,
         reviewRuns.map(function (run) {
           var label = String(run.verdict || run.status).replace(/_/g, " ");
+          var titleText = run.title || run.scope || (run.kind === "redteam" ? "Red-team" : "Request #" + run.request_id);
+          var toolsText = run.allow_tools ? "tools: on" : "no-tools";
+          var shortCommit = run.commit ? String(run.commit).slice(0, 7) : "";
+          var dur = runDurationNode(run);
           return h("li", {}, h("div", { class: "row-body" },
             badge(run.status === "completed" ? "ok" : "warn", label),
-            h("p", { text: "Request #" + run.request_id + " · " + run.model + " · " + run.thinking }),
-            h("p", { class: "section-note", text: run.commit + " · " + run.run_id }),
-            run.handoff ? h("p", { text: run.handoff }) : "",
+            h("p", { text: titleText }),
+            h("p", {
+              class: "section-note",
+              title: runUsageTitle(run),
+              text: (run.kind === "redteam" ? "Red-team" : "Request #" + run.request_id)
+                + " · " + run.model + " · " + run.thinking + " · " + toolsText
+                + severitySummaryText(run.findings) + runUsageText(run),
+            }, dur ? [" · ", dur] : []),
+            shortCommit ? h("p", {
+              class: "section-note",
+              title: (run.commit || "") + " · " + (run.run_id || ""),
+              text: "Commit " + shortCommit + " · " + String(run.run_id || "").slice(0, 8),
+            }) : "",
+            run.summary ? h("p", { class: "section-note", text: run.summary }) : "",
+            findingsPeekNode(run.findings),
+            handoffPreviewNode(run.handoff),
             run.error ? h("p", { text: run.error }) : ""));
         })));
     }
@@ -843,10 +951,11 @@
         auditRuns.map(function (run) {
           var progress = run.total_passes ? " · " + run.completed_passes + "/" + run.total_passes
             + " passes completed" + (run.failed_passes ? " · " + run.failed_passes + " failed" : "") : "";
+          var dur = runDurationNode(run);
           return h("li", {}, h("div", { class: "row-body" },
             badge(run.status === "completed" ? "ok" : "warn",
               String(run.status === "partial" ? "partial" : run.verdict || run.status).replace(/_/g, " ")),
-            h("p", { text: run.file_count + " files · " + run.model + " · " + run.thinking + progress }),
+            h("p", { text: run.file_count + " files · " + run.model + " · " + run.thinking + progress + runUsageText(run) }, dur ? [" · ", dur] : []),
             h("p", { class: "section-note", text: run.commit + " · " + run.run_id }),
             run.handoff ? h("p", { text: run.handoff }) : "",
             (run.failure_reasons || []).length ? h("ul", {}, run.failure_reasons.map(function (failure) {
@@ -1257,6 +1366,21 @@
     setInterval(function () {
       if (!document.hidden) pollOverview();
     }, OVERVIEW_POLL_MS);
+    setInterval(function () {
+      if (document.hidden) return;
+      var nodes = document.querySelectorAll("[data-started-at]");
+      if (!nodes.length) return;
+      var now = Date.now() / 1000;
+      nodes.forEach(function (el) {
+        var started = Number(el.getAttribute("data-started-at"));
+        if (!started) return;
+        var total = Math.max(0, Math.floor(now - started));
+        var hVal = Math.floor(total / 3600);
+        var mVal = Math.floor((total % 3600) / 60);
+        var sVal = total % 60;
+        el.textContent = hVal > 0 ? hVal + "h " + mVal + "m" : mVal > 0 ? mVal + "m " + sVal + "s" : sVal + "s";
+      });
+    }, 1000);
   }
 
   if (document.readyState === "loading") {

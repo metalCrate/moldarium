@@ -945,6 +945,14 @@ def _web_entry(entry: dict, key: str) -> dict:
     from . import review_runner
 
     review_runs = review_runner.recent(entry["root"])
+    titles_by_req = {
+        req["id"]: req["title"]
+        for req in entry.get("pending_reviews", [])
+        if isinstance(req.get("id"), int) and isinstance(req.get("title"), str)
+    }
+    for run in review_runs:
+        if "title" not in run and run.get("request_id") in titles_by_req:
+            run["title"] = titles_by_req[run["request_id"]]
     return {
         "id": key,
         "root": entry["root"],
