@@ -191,6 +191,10 @@ def search(sync, query, *, kind=None, doc_kind=None, folder=None, recursive=True
     """Rank a consistent live snapshot, including files absent from the index."""
     if not query.strip():
         raise ValidationError("query", "must be a non-blank string")
+    if kind == "record" and (doc_kind is not None or folder is not None):
+        raise ValidationError(
+            "kind", "record cannot be combined with folder or doc_kind"
+        )
     prefix = relative_path(folder) if folder else None
     entries = []
     if kind != "doc" and not doc_kind and not prefix:

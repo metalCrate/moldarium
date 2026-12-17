@@ -560,6 +560,8 @@ class TestBudget:
     def test_omission_line_fits_the_reserve(self):
         line = context.omission_line(10**9, 10**9)
         assert len(line) <= 300
+        moldarium = context.omission_line(10**9, 10**9, moldarium_mcp=True)
+        assert len(moldarium) <= 300
 
     def test_total_never_exceeds_limit_with_everything_at_once(self):
         records = [record(f"r{i:04}", "s" * 4000, status="accepted" if i % 3 == 0 else "hypothesis")
@@ -914,4 +916,16 @@ class TestClosingContract:
         assert "Bounded snapshot" in omission
         assert "agent-sync knowledge list --all" in omission
         assert "agent-sync knowledge search" in omission
+        assert len(omission) <= context.ITEM_LIMIT
+
+    def test_moldarium_omission_line_uses_mcp_tools_not_agent_sync(self):
+        text = context.build_snapshot(data(
+            updates=[event(i, f"e{i}") for i in range(1, 41)],
+        ), moldarium_mcp=True)
+        omission = next(l for l in text.split("\n") if "item(s) omitted;" in l)
+        assert "agent-sync " not in text
+        assert "agent-sync changes" not in text
+        assert "agent-sync knowledge" not in text
+        assert "event_list" in omission
+        assert "knowledge_search" in omission
         assert len(omission) <= context.ITEM_LIMIT

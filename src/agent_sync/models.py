@@ -34,8 +34,9 @@ EVENT_TYPES = frozenset(
         "external_change_detected",
     }
 )
-# D19: created only by knowledge writes (knowledge_updated, decision_*) or
-# change detection (external_change_detected); publish_event rejects them.
+# D19: created only by knowledge writes (knowledge_updated, decision_*),
+# change detection (external_change_detected) or the review workflow
+# (review_*); publish_event rejects them.
 RESERVED_EVENT_TYPES = frozenset(
     {
         "knowledge_updated",
@@ -43,6 +44,10 @@ RESERVED_EVENT_TYPES = frozenset(
         "decision_accepted",
         "decision_superseded",
         "external_change_detected",
+        "review_requested",
+        "review_commit_set",
+        "review_resolved",
+        "review_outcome_recorded",
     }
 )
 PRIORITIES = ("low", "normal", "high")

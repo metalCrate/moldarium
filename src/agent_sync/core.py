@@ -301,6 +301,49 @@ class AgentSync:
         session_id: str | None = None,
         author_kind: str = "unknown",
     ) -> PublishResult:
+        return self._publish_event(
+            event,
+            session_id=session_id,
+            author_kind=author_kind,
+            allow_reserved=False,
+        )
+
+    def _publish_review_event(
+        self,
+        event: dict,
+        *,
+        session_id: str | None = None,
+    ) -> PublishResult:
+        """Internal path for review_requests to create reserved review events.
+
+        Only the four review workflow event types are accepted here; public
+        publish_event still rejects every reserved type (D19).
+        """
+        event_type = event.get("type") if isinstance(event, dict) else None
+        if event_type not in {
+            "review_requested",
+            "review_commit_set",
+            "review_resolved",
+            "review_outcome_recorded",
+        }:
+            raise ValidationError(
+                "type", "internal review path accepts only review workflow events"
+            )
+        return self._publish_event(
+            event,
+            session_id=session_id,
+            author_kind="unknown",
+            allow_reserved=True,
+        )
+
+    def _publish_event(
+        self,
+        event: dict,
+        *,
+        session_id: str | None,
+        author_kind: str,
+        allow_reserved: bool,
+    ) -> PublishResult:
         if author_kind not in PUBLISH_AUTHOR_KINDS:
             raise ValidationError(
                 "author_kind",
@@ -312,13 +355,15 @@ class AgentSync:
                 "cannot combine session_id with an explicit author_kind",
             )
         normalized = validate_event(event)
-        if normalized["type"] in RESERVED_EVENT_TYPES:
-            # D19: these types belong to knowledge writes and detection only.
-            origin = (
-                "change detection"
-                if normalized["type"] == "external_change_detected"
-                else "knowledge writes"
-            )
+        if normalized["type"] in RESERVED_EVENT_TYPES and not allow_reserved:
+            # D19: these types belong to knowledge writes, detection and the
+            # review workflow only.
+            if normalized["type"] == "external_change_detected":
+                origin = "change detection"
+            elif normalized["type"].startswith("review_"):
+                origin = "review workflow"
+            else:
+                origin = "knowledge writes"
             raise ValidationError(
                 "type",
                 f"{normalized['type']} is reserved for {origin} (D19); "

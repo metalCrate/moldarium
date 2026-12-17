@@ -71,6 +71,69 @@ def test_review_outcome_mcp_accepts_evidence_array(sync):
     assert replies[2]["structuredContent"]["created"]
 
 
+def test_forged_review_events_are_rejected_and_mcp_flow_works(sync, monkeypatch):
+    monkeypatch.setenv("MOLDARIUM_SEARCH_TELEMETRY", "off")
+    sync.register_session("author", session_id="author")
+    sync.register_session("reviewer", session_id="reviewer")
+    for event_type in (
+        "review_requested", "review_commit_set",
+        "review_resolved", "review_outcome_recorded",
+    ):
+        with pytest.raises(ValidationError) as exc:
+            sync.publish_event({
+                "type": event_type, "summary": "forged",
+                "references": ["review-request:1"],
+            }, session_id="author")
+        assert exc.value.field == "type"
+        assert "review workflow" in str(exc.value)
+        assert sync.status().revision == 0
+
+    replies = []
+    server = mcp_server._Server(None, moldarium=True, project=sync.root)
+    server._reply = lambda _, result: replies.append(result)
+    server._error = lambda *args: pytest.fail(str(args))
+    server._tools_call(1, {
+        "name": "review_request",
+        "arguments": {
+            "session_id": "author", "title": "Review",
+            "idempotency_key": "mcp-flow", "commit": "a" * 40,
+        },
+    })
+    assert not replies[0]["isError"]
+    request_id = replies[0]["structuredContent"]["request_id"]
+    server._tools_call(2, {
+        "name": "review_assign_commit",
+        "arguments": {
+            "session_id": "author", "request_id": request_id,
+            "commit": "a" * 40,
+        },
+    })
+    server._tools_call(3, {
+        "name": "review_record_outcome",
+        "arguments": {
+            "session_id": "reviewer", "request_id": request_id,
+            "reviewed_commit": "a" * 40, "reviewer": "Independent reviewer",
+            "verdict": "approved", "report": "Docs/Handoffs/review.md",
+            "attempt_id": "attempt-1",
+        },
+    })
+    server._tools_call(4, {
+        "name": "review_resolve",
+        "arguments": {
+            "session_id": "reviewer", "request_id": request_id,
+            "verdict": "approved", "reviewed_commit": "a" * 40,
+            "report": "Docs/Handoffs/review.md",
+        },
+    })
+    assert all(not reply["isError"] for reply in replies)
+    assert review_requests.pending(sync) == []
+    for event_type in (
+        "review_requested", "review_commit_set",
+        "review_outcome_recorded", "review_resolved",
+    ):
+        assert len(sync.events_of_type(event_type)) == 1
+
+
 def test_review_request_lifecycle_visible_in_hub(sync):
     sync.register_session("author", session_id="author")
     sync.register_session("reviewer", session_id="reviewer")

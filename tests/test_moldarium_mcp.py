@@ -712,6 +712,25 @@ def test_bound_mcp_announces_without_agent_calls_and_honors_opt_out(tmp_path, mo
     assert workspace_registry.load_workspaces() == []
 
 
+def test_retrieval_rejects_record_kind_with_folder_or_doc_kind(tmp_path):
+    from agent_sync import retrieval
+    from agent_sync.errors import ValidationError
+
+    with AgentSync.init(tmp_path / "proj") as sync:
+        sync.put_knowledge({
+            "id": "a.one", "category": "decision", "status": "proposed",
+            "statement": "Decoder rejects unknown fields",
+        }, expected_revision=0, author_kind="user")
+        for kwargs in (
+            {"kind": "record", "folder": "src"},
+            {"kind": "record", "doc_kind": "report"},
+        ):
+            with pytest.raises(ValidationError) as exc:
+                retrieval.search(sync, "decoder", **kwargs)
+            assert exc.value.field == "kind"
+            assert "cannot be combined" in str(exc.value)
+
+
 def test_knowledge_search_classifies_and_filters_doc_kinds(tmp_path):
     root = tmp_path / "doc-kinds"
     with AgentSync.init(root) as sync:

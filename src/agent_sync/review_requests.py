@@ -20,7 +20,7 @@ def request(sync, session_id, title, idempotency_key, *, commit=None, reviewer=N
         if not any(item.event_id == prior_outcome_id for item in sync.events_of_type("review_outcome_recorded")):
             raise ValidationError("prior_outcome_id", "unknown review outcome")
         references.append(f"review-outcome:{prior_outcome_id}")
-    return sync.publish_event({
+    return sync._publish_review_event({
         "type": "review_requested", "summary": title, "idempotency_key": "review-request:" + idempotency_key,
         "details": json.dumps({"commit": _sha(commit) if commit is not None else None, "reviewer": reviewer}),
         "references": list(references),
@@ -46,7 +46,7 @@ def assign_commit(sync, session_id, request_id, commit):
     commit = _sha(commit)
     if entry["commit"] and entry["commit"] != commit:
         raise ValidationError("commit", "cancel this request and create a new one for a different commit")
-    return sync.publish_event({
+    return sync._publish_review_event({
         "type": "review_commit_set", "summary": f"Assigned commit to review #{request_id}",
         "idempotency_key": f"review-commit:{request_id}", "details": commit,
         "references": [f"review-request:{request_id}"],
@@ -164,7 +164,7 @@ def record_outcome(sync, session_id, request_id, *, reviewed_commit, reviewer,
             "attempt_id": attempt_id}
     identity = f"digest:{report_digest}" if report_digest else f"attempt:{attempt_id}"
     key = hashlib.sha256(f"{request_id}:{identity}".encode()).hexdigest()
-    return sync.publish_event({
+    return sync._publish_review_event({
         "type": "review_outcome_recorded", "summary": f"Review #{request_id} {verdict}",
         "idempotency_key": f"review-outcome:{key}", "references": references,
         "details": json.dumps(data),
@@ -189,7 +189,7 @@ def resolve(sync, session_id, request_id, verdict, *, reviewed_commit=None, repo
             raise ValidationError("report", "provide the review report path or commit")
         if not event.author.session_id or event.author.session_id == session_id:
             raise ValidationError("session_id", "use an independent reviewer session")
-    return sync.publish_event({
+    return sync._publish_review_event({
         "type": "review_resolved", "summary": f"Review #{request_id} {verdict}",
         "idempotency_key": f"review-resolution:{request_id}",
         "references": [f"review-request:{request_id}"],

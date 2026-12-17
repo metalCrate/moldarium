@@ -381,7 +381,12 @@ def format_task(task: dict) -> list[str]:
     return lines
 
 
-def omission_line(count: int, cursor: int = 0) -> str:
+def omission_line(count: int, cursor: int = 0, *, moldarium_mcp: bool = False) -> str:
+    if moldarium_mcp:
+        return clean_line(
+            f"Bounded snapshot; {count} item(s) omitted; see them with: "
+            f"event_list (since {cursor}) or knowledge_search QUERY"
+        )
     return clean_line(
         f"Bounded snapshot; {count} item(s) omitted; see them with: "
         f"agent-sync changes --since {cursor}, agent-sync knowledge list --all "
@@ -804,7 +809,7 @@ def build_snapshot_detailed(data: dict, *, moldarium_mcp: bool = False) -> tuple
     if any_data:
         out.append(DATA_END)
     if omitted:
-        out.append(omission_line(omitted, cursor))
+        out.append(omission_line(omitted, cursor, moldarium_mcp=moldarium_mcp))
     text = "\n".join(out)
     # Safety net: cut whole lines only, and never the reserved contract.
     limit = TOTAL_LIMIT - contract_need

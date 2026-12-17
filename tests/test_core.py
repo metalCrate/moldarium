@@ -379,8 +379,12 @@ class TestEventsAndStatus:
 
 
 class TestValidation:
-    def test_all_14_types_accepted(self, sync):
-        assert len(EVENT_TYPES) == 14
+    def test_all_18_types_accepted(self, sync):
+        assert len(EVENT_TYPES) == 18
+        assert {
+            "review_requested", "review_commit_set",
+            "review_resolved", "review_outcome_recorded",
+        } <= RESERVED_EVENT_TYPES
         for i, event_type in enumerate(sorted(EVENT_TYPES)):
             if event_type in RESERVED_EVENT_TYPES:
                 # TASK-004/D19: publish rejects the reserved types.
