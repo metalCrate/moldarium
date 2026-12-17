@@ -368,6 +368,20 @@ def _pre_tool_use(data: dict) -> dict | None:
     }
 
 
+CONTEXT_ENV = "AGENT_SYNC_INJECT_CONTEXT"
+
+
+def _speaks() -> bool:
+    """Whether hooks may add text to this session (opt-in for main sessions).
+
+    Delegated sessions keep their task card and snapshot. A main session gets
+    no injected context, update feed or publish reminder unless
+    ``AGENT_SYNC_INJECT_CONTEXT=1``. Bookkeeping (session registration,
+    change detection, tracked edits) runs either way."""
+    return (os.environ.get("AGENT_SYNC_DELEGATED") == "1"
+            or os.environ.get(CONTEXT_ENV) == "1")
+
+
 def _start_flow(data: dict, root: Path, sid: str, event: str) -> dict | None:
     """SessionStart, and UserPromptSubmit for an unregistered session."""
     from . import context
@@ -387,6 +401,8 @@ def _start_flow(data: dict, root: Path, sid: str, event: str) -> dict | None:
                     f"stale publication failed: {type(exc).__name__}: {exc}",
                 )
         note = _detect(sync, root, event, sid)
+        if not _speaks():
+            return None
         snapshot = _snapshot_data(sync, root, sid, data.get("cwd"))
         if note:
             snapshot["note"] = note
@@ -430,6 +446,8 @@ def _user_prompt_submit(data: dict) -> dict | None:
         return _start_flow(data, root, sid, "UserPromptSubmit")
     with AgentSync.open(root) as sync:
         note = _detect(sync, root, "UserPromptSubmit", sid)
+        if not _speaks():
+            return None
         # ascending event_id; task_started is never injected (TASK-042), so it
         # neither consumes the prompt budget nor breaks the contiguous prefix.
         updates = [
@@ -572,7 +590,7 @@ def _post_tool_use(data: dict) -> dict | None:
 
 
 def _stop(data: dict) -> dict | None:
-    if data.get("stop_hook_active"):
+    if data.get("stop_hook_active") or not _speaks():
         return None
     root = _find_project(data)
     sid = _session_id(data)

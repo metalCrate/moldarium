@@ -130,6 +130,9 @@ def record_call(
             query_kind = "record"
     elif tool_name == TOOL_NAME:
         query_kind = "cross_workspace_record"
+    category = arguments.get("category")
+    if tool_name in ("knowledge_search", TOOL_NAME) and isinstance(category, list) and category:
+        query_kind = _text("category:" + ",".join(sorted(str(item) for item in category)))
     search_mode = None
     hits = other_hits = research_hits = searched = unavailable = None
     if result is None:

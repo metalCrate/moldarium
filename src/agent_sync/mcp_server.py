@@ -1039,14 +1039,15 @@ def _moldarium_tools(project: Path | None, *, log_search: bool = False, read_onl
             "type": "string",
             "description": "Optional calling model version/variant (e.g. 6.2 Astra, 5.5 Haiku).",
         })
-        if tool["name"] == "knowledge_search":
-            props.update(_SEARCH_SCOPE)
+        if tool["name"] in ("knowledge_search", "search_registered_projects"):
             props["category"] = {
                 "type": "array", "minItems": 1, "uniqueItems": True,
                 "items": {"type": "string", "enum": list(KNOWLEDGE_CATEGORIES)},
                 "description": "Return only records of these categories, for example [\"procedure\"]. "
                                "Documents are unaffected.",
             }
+        if tool["name"] == "knowledge_search":
+            props.update(_SEARCH_SCOPE)
             props["query"]["description"] = (
                 "Search terms or a natural-language description. Results may include partial matches."
             )
@@ -1159,6 +1160,10 @@ def _search_registered_projects(arguments: dict, cancelled: threading.Event) -> 
     scope = arguments.get("scope", "all")
     offset = arguments.get("offset", 0)
     semantic = SemanticQuery(query) if arguments.get("mode") == "hybrid" else None
+    category = retrieval.categories(arguments.get("category"))
+    if category is not None and (arguments.get("source_kind") == "doc" or arguments.get("doc_kind")
+                                 or arguments.get("folder")):
+        raise ValidationError("category", "filters records; do not combine it with documents only")
     workspaces = workspace_registry.load_workspaces()
     current_database = database_path(current).resolve() if workspaces else None
     databases = set()
@@ -1211,6 +1216,8 @@ def _search_registered_projects(arguments: dict, cancelled: threading.Event) -> 
                 kind = arguments.get("source_kind")
                 doc_kind = arguments.get("doc_kind")
                 default_scope = not any((kind, doc_kind, arguments.get("folder"), all_docs, selected))
+                if category is not None and not all_docs:
+                    kind, default_scope = "record", False
                 if default_scope:
                     if source["workspace_type"] != "research":
                         kind = "record"
@@ -1220,7 +1227,7 @@ def _search_registered_projects(arguments: dict, cancelled: threading.Event) -> 
                     sync, query, kind=kind, doc_kind=doc_kind, folder=arguments.get("folder"),
                     recursive=arguments.get("recursive", True),
                     reports_only=default_scope,
-                    semantic=semantic,
+                    semantic=semantic, category=category,
                 )
                 databases.add(database)
         except (AgentSyncError, OSError, RuntimeError, sqlite3.Error, json.JSONDecodeError) as exc:
@@ -1707,7 +1714,8 @@ class _Server:
         else:
             if self._project is not None:
                 arguments = {**arguments, "project": str(self._project)}
-            result = _call_tool(name, arguments, threading.Event(), structured=self._moldarium)
+            result = _call_tool(name, arguments, threading.Event(), structured=self._moldarium,
+                                enabled=self._memory_features)
             self._reply(request_id, result)
         search_telemetry.record_call(
             logging_mode, tool_name=name, arguments=arguments, result=result,

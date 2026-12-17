@@ -112,3 +112,60 @@ def test_template_example_parses(tmp_path):
     candidate, = knowledge_promote.extract_candidates(tmp_path / "h.md", tmp_path)
     assert candidate["category"] == "procedure"
     assert "1. run python -m pytest" in candidate["statement"]
+
+
+def test_registered_search_filters_procedures_across_workspaces(tmp_path, monkeypatch):
+    import json
+    from test_moldarium_mcp import _call as rpc_call, _document, _rpc
+
+    monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
+    monkeypatch.setenv("MOLDARIUM_SEARCH_TELEMETRY", "off")
+    one, two = tmp_path / "one", tmp_path / "two"
+    for root, kind in ((one, "procedure"), (two, "experiment")):
+        with AgentSync.init(root) as store:
+            store.put_knowledge({"id": f"{root.name}.rec", "category": kind, "status": "proposed",
+                                 "statement": "Unique calibration routine for the solver",
+                                 "evidence": ["2026-12-18"]},
+                                expected_revision=0, author_kind="user")
+    registry = tmp_path / ".moldarium" / "workspaces.json"
+    registry.parent.mkdir(exist_ok=True)
+    registry.write_text(json.dumps({"workspaces": [
+        {"name": "one", "path": str(one), "type": "project"},
+        {"name": "two", "path": str(two), "type": "project"},
+    ]}), encoding="utf-8")
+    tools, unfiltered, filtered, refused = _rpc(
+        "agent_sync.moldarium", ["--project", "."],
+        ("tools/list", {}),
+        rpc_call("search_registered_projects", query="Unique calibration routine"),
+        rpc_call("search_registered_projects", query="Unique calibration routine",
+                 category=["procedure"]),
+        rpc_call("search_registered_projects", query="Unique calibration routine",
+                 category=["procedure"], source_kind="doc"),
+        cwd=one,
+    )
+    schema = {t["name"]: t for t in tools["result"]["tools"]}["search_registered_projects"]
+    assert "category" in schema["inputSchema"]["properties"]
+    assert {h["record_id"] for h in _document(unfiltered)["hits"]} == {"one.rec", "two.rec"}
+    hits = _document(filtered)["hits"]
+    assert [(h["record_id"], h["category"]) for h in hits] == [("one.rec", "procedure")]
+    assert refused["result"]["isError"]
+
+
+def test_search_telemetry_records_category_filter(tmp_path, monkeypatch):
+    import sqlite3
+    from test_moldarium_mcp import _call as rpc_call, _rpc
+
+    monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
+    monkeypatch.setenv("MOLDARIUM_SEARCH_TELEMETRY", "metrics")
+    root = tmp_path / "proj"
+    with AgentSync.init(root) as store:
+        store.put_knowledge(procedure(files=[]), expected_revision=0, author_kind="user")
+    _rpc("agent_sync.moldarium", ["--project", "."],
+         rpc_call("knowledge_search", query="python", category=["procedure"]),
+         rpc_call("knowledge_put", session_id="none", expected_revision=0,
+                  record=procedure(id="other.proc", files=[])),
+         cwd=root)
+    with sqlite3.connect(tmp_path / ".moldarium" / "search-telemetry.db") as conn:
+        rows = conn.execute("SELECT tool_name, query_kind, query_text FROM search_calls").fetchall()
+    # Searches are logged with their category filter; writes are not logged.
+    assert rows == [("knowledge_search", "category:procedure", None)]

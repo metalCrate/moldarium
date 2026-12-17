@@ -39,6 +39,9 @@ def cli_env() -> dict:
     env["PYTHONIOENCODING"] = "utf-8"
     env.pop("AGENT_SYNC_SESSION", None)
     env.pop("AGENT_SYNC_DB", None)
+    env.pop("AGENT_SYNC_DELEGATED", None)
+    # Most hook tests check injected text; the opt-out default has its own tests.
+    env["AGENT_SYNC_INJECT_CONTEXT"] = "1"
     return env
 
 
@@ -78,3 +81,11 @@ def run_git(args, cwd):
         errors="replace",
         timeout=60,
     )
+
+
+@pytest.fixture(autouse=True)
+def _hooks_speak(monkeypatch):
+    """Hook output is opt-in for main sessions; most tests check that output.
+    Tests of the silent default delete AGENT_SYNC_INJECT_CONTEXT themselves."""
+    monkeypatch.setenv("AGENT_SYNC_INJECT_CONTEXT", "1")
+    monkeypatch.delenv("AGENT_SYNC_DELEGATED", raising=False)
