@@ -41,8 +41,8 @@ D34 to D37 are binding and describe the implemented knowledge plan.
 
 | Phase | Status | Current state and next step |
 | --- | --- | --- |
-| 0 Baseline and decisions | `done` | D34 to D37 are recorded. `evals/knowledge_retrieval/` holds 20 fixed questions; the plain-substring baseline scores 14/20 documents in the top 3 (0.70). |
-| 1 Ranked recall index | `done` | TASK-047 adds the derived `index.db`, `agent-sync index` and ranked `knowledge search --all-docs`; read-only callers fall back cleanly when the index or FTS5 is missing. Indexes 168 docs and hits 14/20 top-3 (0.70) across the full corpus; doc-kind boost tuning can raise this further. |
+| 0 Baseline and decisions | `done` | D34 to D37 are recorded. `evals/knowledge_retrieval/` holds 20 fixed questions over the retained public docs; the plain-substring baseline scores 15/20 documents in the top 3 (0.75). |
+| 1 Ranked recall index | `done` | TASK-047 adds the derived `index.db`, `agent-sync index` and ranked `knowledge search --all-docs`; read-only callers fall back cleanly when the index or FTS5 is missing. The derived index is measured separately as an advisory check in the offline eval. |
 | 2 Promotion and dedup | `done` | TASK-050 adds `knowledge_promote.py` and `agent-sync knowledge promote PATH [--apply]` (D36): deterministic extraction from `## Knowledge to record`, exact normalized fingerprint dedup, similar-record surfacing, dry-run by default, and create-only idempotent `--apply` (`status="proposed"`). |
 | 3 Content anchors | `done` | TASK-049 adds migration M5 (`knowledge_anchors`, `SCHEMA_VERSION = 5`, D37), content digests recorded at `put_knowledge`, read-only `anchor_changed` verification, and re-anchoring on confirmation. |
 | 4 Freshness and core card | `deferred` | Freshness classes and a user-curated `CORE.md`. Go/no-go after Phase 1 to 3 usage. |
@@ -51,7 +51,7 @@ D34 to D37 are binding and describe the implemented knowledge plan.
 ## Next, in order
 
 1. `planned` — Headless Antigravity (`agy`) runner.
-2. `planned` — Tune FTS5 doc-kind boosts in `knowledge_index.py` so the 168-doc eval beats the 8-doc 0.70 baseline.
+2. `planned` — Tune FTS5 doc-kind boosts in `knowledge_index.py` so the indexed evaluation improves on the plain-substring baseline.
 3. `deferred` — KNOWLEDGE-001 Phases 4 and 5 (go/no-go after using Phases 1 to 3).
 
 ## Known bugs

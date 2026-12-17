@@ -14,7 +14,8 @@ dist/
 
 # Local bookkeeping, dogfood records, research notes, and reports are not product sources.
 /.agent-sync/
-/Docs/Tasks/
+/Docs/Tasks/*
+!/Docs/Tasks/TEMPLATE.md
 /Docs/Handoffs/
 /Docs/Plans/
 /Docs/research/
