@@ -17,7 +17,8 @@ Parsing rules (deterministic, BOM-safe per D12):
   ``constraint``, ``architecture``, ``convention``; real category names from
   ``models.KNOWLEDGE_CATEGORIES`` also pass). Aliases map to the stored
   categories: fact->finding, constraint->invariant, architecture->decision,
-  convention->specification. The default category is ``finding``.
+  convention->specification, runbook/howto/how_to->procedure. The default category
+  is ``finding``.
 - ``id:`` / ``category:`` / ``files:`` / ``statement:`` / ``rationale:``
   fields are read from sub-bullets, or inline when the bullet itself starts
   with a recognized ``key:`` marker (values may span continuation lines).
@@ -58,6 +59,9 @@ _CATEGORY_ALIASES = {
     "constraint": "invariant",
     "architecture": "decision",
     "convention": "specification",
+    "runbook": "procedure",
+    "howto": "procedure",
+    "how_to": "procedure",
 }
 
 # Surrounding punctuation stripped by normalize_statement: ASCII punctuation

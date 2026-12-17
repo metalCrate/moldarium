@@ -53,6 +53,8 @@ Reuse strength, status, needs_review and coverage in [retrieval.py](../src/agent
 
 ## Procedural memory (added 2026-12-17, ahead of the pilot)
 
+**Implemented 2026-12-17:** `procedure` category, `category` filter on knowledge_search, `[procedure]`, `[runbook]`, `[howto]` and `[how_to]` handoff promotion, a template example and an MCP.md worked example. Still deferred: category filtering in cross-workspace search (the derived index stores no category), repeated-work detection and outcome tracking.
+
 **Ranked above the pilot by user decision.** Procedures ("how we reproduce, validate, profile or review X here") transfer between tasks better than remembered patches, and Moldarium has no place to store them. Today procedural knowledge exists only as hand-written, Moldarium-specific files: the delegation skills, `Docs/Tasks/TEMPLATE.md`, the handoff format and `AGENTS.md`.
 
 Minimal version, no new tool or migration:

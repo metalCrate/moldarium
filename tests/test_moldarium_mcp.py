@@ -914,8 +914,9 @@ def test_documented_mcp_only_profile_and_examples(tmp_path, monkeypatch):
                    *(_call("knowledge_put", **example) for example in examples),
                    *(_call("knowledge_get", id=e["record"]["id"]) for e in examples),
                    _call("session_end", session_id="trial"), cwd=root)
-    assert len(examples) == 2
-    assert len(replies) == 8
+    assert len(examples) == 3
+    assert [e["record"]["category"] for e in examples] == ["experiment", "rejected_approach", "procedure"]
+    assert len(replies) == 4 + 2 * len(examples)
     from agent_sync import installer
     for path, event in ((installer.settings_path(root), "UserPromptSubmit"),
                         (installer.agy_hooks_path(root), "PreInvocation")):
@@ -925,7 +926,7 @@ def test_documented_mcp_only_profile_and_examples(tmp_path, monkeypatch):
         assert not path.exists()
     for reply in replies[2:]:
         assert not reply["result"]["isError"], reply
-    for example, reply in zip(examples, replies[5:7]):
+    for example, reply in zip(examples, replies[3 + len(examples):3 + 2 * len(examples)]):
         record = _document(reply)["record"]
         for field, value in example["record"].items():
             assert record[field] == value

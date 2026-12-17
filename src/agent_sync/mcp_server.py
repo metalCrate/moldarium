@@ -26,6 +26,7 @@ from . import __version__, completion, context, delegate, memory_checks, search_
 from .core import AgentSync
 from .db import SCHEMA_VERSION, connect
 from .errors import AgentSyncError, DatabaseError, DelegationError, ValidationError
+from .models import KNOWLEDGE_CATEGORIES
 from .paths import database_path, find_root
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -718,6 +719,7 @@ def _knowledge_search(
                 sync, query, kind=source_kind, doc_kind=doc_kind,
                 folder=arguments.get("folder"), recursive=arguments.get("recursive", True),
                 semantic=SemanticQuery(query) if arguments.get("mode") == "hybrid" else None,
+                category=arguments.get("category"),
             )
             hits = result.pop("hits")
             root = sync.root
@@ -1039,6 +1041,12 @@ def _moldarium_tools(project: Path | None, *, log_search: bool = False, read_onl
         })
         if tool["name"] == "knowledge_search":
             props.update(_SEARCH_SCOPE)
+            props["category"] = {
+                "type": "array", "minItems": 1, "uniqueItems": True,
+                "items": {"type": "string", "enum": list(KNOWLEDGE_CATEGORIES)},
+                "description": "Return only records of these categories, for example [\"procedure\"]. "
+                               "Documents are unaffected.",
+            }
             props["query"]["description"] = (
                 "Search terms or a natural-language description. Results may include partial matches."
             )
@@ -1050,7 +1058,8 @@ def _moldarium_tools(project: Path | None, *, log_search: bool = False, read_onl
                 "Use all_docs for both, or set source_kind, doc_kind or folder. "
                 "Hybrid mode adds approximate matches. Match strength measures relevance only. "
                 "Check review_reason_codes for record warnings. knowledge_get shows evidence "
-                "and document_read shows source passages. Index gaps do not limit live text search."
+                "and document_read shows source passages. Index gaps do not limit live text search. "
+                "Use category procedure to find how this project reproduces, validates or reviews things."
             )
         if log_search:
             tool["description"] += " Local usage logging is enabled on this server."

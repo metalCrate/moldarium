@@ -49,6 +49,18 @@ These fictional examples assume a writable server and an active session named `t
 }}
 ```
 
+A `procedure` records how this project reproduces, validates, profiles or reviews something. Put numbered steps in statement, the preconditions and limits of scope in rationale, and the checking script or test in files. Citing the script means a later change to it flags the procedure with `files_changed`. Record each use as evidence, or as a structured observation (see [Memory diagnostics](#memory-diagnostics)). Find procedures with `knowledge_search` and `"category":["procedure"]`. Prefer an executable check over prose where one can exist. This example comes from Moldarium itself: an ambient `AGENT_SYNC_ROUTE` once changed full-suite results.
+
+```json
+{"session_id":"trial","expected_revision":0,"record":{
+  "id":"tests.isolated-suite","category":"procedure","status":"proposed",
+  "statement":"1. In PowerShell, remove AGENT_SYNC_ROUTE and AGENT_SYNC_DB from the environment. 2. Run python -m pytest from the repository root. 3. Compare pass and skip counts with the last recorded run before trusting a regression.",
+  "rationale":"Windows and POSIX. Ambient routing or database variables leak into delegation and hook tests. Not needed for single-module runs that set their own environment.",
+  "files":["tests/test_delegate.py","tests/test_hooks.py"],
+  "evidence":["2026-12-17, commit 1bd1ee0: 1986 passed, 17 skipped"]
+}}
+```
+
 ## 1. Server Entrypoints & Modes
 
 | Mode | Command | Capabilities |
@@ -144,7 +156,7 @@ You can add multiple entries (e.g. `"moldarium"` and `"moldarium-other-repo"`) f
 - `context` — Compact session-start snapshot (active knowledge, open questions, pending reviews).
 - `workspace_list` — List registered workspaces visible to the server.
 - `document_list` / `document_read` — List and read tracked Markdown documents (`Docs/`, `AGENTS.md`, `README.md`).
-- `knowledge_search` — Keyword or hybrid search over records and workspace Markdown (`all_docs=True` scans current Markdown even if the FTS5 index is stale).
+- `knowledge_search` — Keyword or hybrid search over records and workspace Markdown (`all_docs=True` scans current Markdown even if the FTS5 index is stale; `category=["procedure"]` limits record hits to those categories).
 - `knowledge_get` — Read the current revision of one knowledge record, its evidence and review flags.
 - `event_list` — List recent AgentSync timeline events.
 - `search_registered_projects` — Search across registered workspaces that allow discovery.

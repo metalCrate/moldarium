@@ -8,6 +8,7 @@ import sqlite3
 
 from . import knowledge_index as index
 from .errors import ValidationError
+from .models import KNOWLEDGE_CATEGORIES
 
 
 def relative_path(value):
@@ -186,11 +187,28 @@ def _semantic_passage(lines, sections, match):
     return line, heading, index._fallback_snippet(fragment or piece, [])
 
 
+def categories(value):
+    """Normalize an optional record category filter to a frozenset or None."""
+    if value is None:
+        return None
+    items = [value] if isinstance(value, str) else value
+    if (not isinstance(items, list) or not items or len(items) > len(KNOWLEDGE_CATEGORIES)
+            or any(item not in KNOWLEDGE_CATEGORIES for item in items)):
+        raise ValidationError("category", "use one or more of: " + ", ".join(KNOWLEDGE_CATEGORIES))
+    return frozenset(items)
+
+
 def search(sync, query, *, kind=None, doc_kind=None, folder=None, recursive=True, reports_only=False,
-           semantic=None):
-    """Rank a consistent live snapshot, including files absent from the index."""
+           semantic=None, category=None):
+    """Rank a consistent live snapshot, including files absent from the index.
+
+    ``category`` restricts record hits to those categories; document hits are unaffected.
+    """
     if not query.strip():
         raise ValidationError("query", "must be a non-blank string")
+    wanted = categories(category)
+    if wanted is not None and (kind == "doc" or doc_kind is not None or folder is not None):
+        raise ValidationError("category", "filters records; do not combine it with documents only")
     if kind == "record" and (doc_kind is not None or folder is not None):
         raise ValidationError(
             "kind", "record cannot be combined with folder or doc_kind"
@@ -199,7 +217,8 @@ def search(sync, query, *, kind=None, doc_kind=None, folder=None, recursive=True
     entries = []
     if kind != "doc" and not doc_kind and not prefix:
         entries.extend(("record", r.id, r.id, index._record_body(r), r)
-                       for r in sync.list_knowledge())
+                       for r in sync.list_knowledge()
+                       if wanted is None or r.category in wanted)
     if kind != "record":
         entries.extend(("doc", path, title, body, None)
                        for path, title, body in index._iter_docs(sync.root)
@@ -257,6 +276,7 @@ def search(sync, query, *, kind=None, doc_kind=None, folder=None, recursive=True
                 line, section, hit["snippet"] = _semantic_passage(lines, sections, semantic_match)
         if record:
             hit.update(record_id=path, revision=record.revision, status=status,
+                       category=record.category,
                        needs_review=bool(record.disputed_by or record.review_reasons),
                        review_reason_codes=[item["reason"] for item in record.review_reasons])
         else:

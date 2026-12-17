@@ -70,6 +70,15 @@ in the handoff and propose them with `agent-sync knowledge put`; acceptance
 is the user's decision, never the agent's. Remove this section when there
 is nothing to record.>
 
+Example of a reusable procedure (how this project reproduces, validates or
+reviews something), recorded with its checking script:
+
+- [procedure] Reproduce the Windows lock flake before changing locks.py:
+  1. run python -m pytest tests/test_provider_queue.py -x 20 times;
+  2. any failure reproduces it, zero failures proves nothing.
+  - files: tests/test_provider_queue.py
+  - rationale: Windows only; needs two processes. Not for POSIX lock bugs.
+
 ## Stop conditions
 
 - <When to stop and report instead of continuing, e.g. an unverifiable
