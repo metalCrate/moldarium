@@ -1,5 +1,7 @@
 # Moldarium retrieval roadmap
 
+See the [model-initiated memory roadmap](Memory-Roadmap.md) for proposed MCP improvements ranked by expected gain per engineering day.
+
 The DeepSeek trials exposed an incomplete research workflow. Agents could identify likely MilSim reports through snippets, but could neither browse the corpus nor read the passage. Unrelated workspaces and stale indexes also hid relevant results.
 
 | Phase | Deliverables |

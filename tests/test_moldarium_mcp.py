@@ -890,3 +890,42 @@ def test_registered_search_includes_research_reports_by_default(tmp_path, monkey
 
     all_hits = _document(all_docs_reply)["hits"]
     assert len(all_hits) == 2
+
+def test_documented_mcp_only_profile_and_examples(tmp_path, monkeypatch):
+    import re
+    from pathlib import Path
+
+    monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
+    monkeypatch.delenv("MOLDARIUM_MCP_READ_ONLY", raising=False)
+    guide = (Path(__file__).resolve().parents[1] / "Docs/MCP.md").read_text(encoding="utf-8")
+    config, *examples = [json.loads(block) for block in re.findall(
+        r"```json\n(.*?)\n```", guide.split("## 1. Server")[0], re.S)]
+    assert list(config) == ["mcpServers"]
+    assert set(config["mcpServers"]) == {"moldarium"}
+    profile = config["mcpServers"]["moldarium"]
+    assert set(profile) == {"command", "args"}
+    assert profile["args"][:-1] == ["-P", "-m", "agent_sync.moldarium", "mcp", "--project"]
+    root = tmp_path / "My Project"
+    with AgentSync.init(root):
+        pass
+    replies = _rpc("agent_sync.moldarium", ["--project", str(root)],
+                   ("initialize", {"protocolVersion": "2025-06-18"}), ("tools/list", {}),
+                   _call("session_start", session_id="trial", agent="test"),
+                   *(_call("knowledge_put", **example) for example in examples),
+                   *(_call("knowledge_get", id=e["record"]["id"]) for e in examples),
+                   _call("session_end", session_id="trial"), cwd=root)
+    assert len(examples) == 2
+    assert len(replies) == 8
+    from agent_sync import installer
+    for path, event in ((installer.settings_path(root), "UserPromptSubmit"),
+                        (installer.agy_hooks_path(root), "PreInvocation")):
+        row = next(line for line in guide.splitlines()
+                   if path.relative_to(root).as_posix() in line)
+        assert event in row and "SessionStart" in row
+        assert not path.exists()
+    for reply in replies[2:]:
+        assert not reply["result"]["isError"], reply
+    for example, reply in zip(examples, replies[5:7]):
+        record = _document(reply)["record"]
+        for field, value in example["record"].items():
+            assert record[field] == value

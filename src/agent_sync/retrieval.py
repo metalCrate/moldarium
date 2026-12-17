@@ -257,7 +257,8 @@ def search(sync, query, *, kind=None, doc_kind=None, folder=None, recursive=True
                 line, section, hit["snippet"] = _semantic_passage(lines, sections, semantic_match)
         if record:
             hit.update(record_id=path, revision=record.revision, status=status,
-                       needs_review=bool(record.disputed_by or record.review_reasons))
+                       needs_review=bool(record.disputed_by or record.review_reasons),
+                       review_reason_codes=[item["reason"] for item in record.review_reasons])
         else:
             hit.update(doc_kind=index.classify_doc_kind(path), start_line=line + 1,
                        section=section, digest=_digest(body))
@@ -270,7 +271,12 @@ def search(sync, query, *, kind=None, doc_kind=None, folder=None, recursive=True
     result = {"mode": "live_text", "query": query, "hits": hits,
               "coverage": {"eligible_readable": len(entries), "indexed_current": current,
                            "missing_or_stale": len(entries) - current}}
-    if hits and all(hit["strength"] == "partial" for hit in hits):
+    # Summarize the whole query before pagination. Index gaps do not imply
+    # missing lexical results because every readable entry was scanned.
+    result["coverage"]["index_complete"] = current == len(entries)
+    if not hits:
+        result["match"] = "none"
+    elif all(hit["strength"] == "partial" for hit in hits):
         result["match"] = "partial"
     if diagnostic is not None:
         result["semantic"] = diagnostic

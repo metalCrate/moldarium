@@ -24,19 +24,23 @@ def run() -> dict:
     from evals.context_selection.runner import run_context_selection
     from evals.delegation_outcomes.runner import run_delegation_outcomes
     from evals.knowledge_retrieval.runner import run_knowledge_retrieval
+    from evals.memory import run_memory
 
     context_selection = run_context_selection()
     delegation_outcomes = run_delegation_outcomes()
     knowledge_retrieval = run_knowledge_retrieval()
+    memory = run_memory()
     return {
         "ok": bool(
             context_selection["ok"]
             and delegation_outcomes["ok"]
             and knowledge_retrieval["ok"]
+            and memory["ok"]
         ),
         "context_selection": context_selection,
         "delegation_outcomes": delegation_outcomes,
         "knowledge_retrieval": knowledge_retrieval,
+        "memory": memory,
     }
 
 
