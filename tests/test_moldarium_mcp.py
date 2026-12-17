@@ -929,3 +929,19 @@ def test_documented_mcp_only_profile_and_examples(tmp_path, monkeypatch):
         record = _document(reply)["record"]
         for field, value in example["record"].items():
             assert record[field] == value
+
+
+def test_agents_cannot_reach_graph_or_nli(tmp_path, monkeypatch):
+    """Graph associations and NLI conflicts are user-facing web UI features only."""
+    monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
+    monkeypatch.setenv("MOLDARIUM_EXPERIMENTAL_NLI", "1")
+    monkeypatch.setenv("MOLDARIUM_SEARCH_TELEMETRY", "off")
+    AgentSync.init(tmp_path).close()
+    replies = _rpc("agent_sync.moldarium", ["--project", str(tmp_path)], ("tools/list", {}), cwd=tmp_path)
+    text = json.dumps(replies[0]["result"]["tools"]).lower()
+    for word in ("graph", "nli", "association", "entail"):
+        assert word not in text
+    from pathlib import Path
+    source = (Path(__file__).parents[1] / "src" / "agent_sync" / "mcp_server.py").read_text(encoding="utf-8")
+    for module in ("library_graph", "nli", "research_web"):
+        assert f"import {module}" not in source and f".{module} import" not in source

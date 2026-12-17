@@ -1,4 +1,8 @@
-"""Opt-in diagnostics for an explicitly requested knowledge revision."""
+"""Diagnostics for an explicitly requested knowledge revision.
+
+All four are on by default on the bound Moldarium server. Set
+``MOLDARIUM_MEMORY_FEATURES=off`` or a comma-separated subset to narrow them.
+"""
 import json
 import os
 import re
@@ -18,12 +22,15 @@ COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 def features(value=None):
     if value is None:
-        value = os.environ.get("MOLDARIUM_MEMORY_FEATURES", "")
+        value = os.environ.get("MOLDARIUM_MEMORY_FEATURES", "").strip() or "all"
+    if value == "all":
+        return frozenset(FEATURES)
     if value in ("", "off"):
         return frozenset()
     selected = frozenset(value.split(","))
     if not selected <= set(FEATURES):
-        raise ValidationError("MOLDARIUM_MEMORY_FEATURES", "use off or a subset of " + ", ".join(FEATURES))
+        raise ValidationError("MOLDARIUM_MEMORY_FEATURES",
+                              "use all, off or a subset of " + ", ".join(FEATURES))
     return selected
 
 

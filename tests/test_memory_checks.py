@@ -14,7 +14,7 @@ from evals.memory import _call
 def store(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
     monkeypatch.delenv("MOLDARIUM_MCP_READ_ONLY", raising=False)
-    monkeypatch.delenv("MOLDARIUM_MEMORY_FEATURES", raising=False)
+    monkeypatch.setenv("MOLDARIUM_MEMORY_FEATURES", "off")
     monkeypatch.setenv("MOLDARIUM_SEARCH_TELEMETRY", "off")
     with AgentSync.init(tmp_path / "memory checks") as sync:
         sync.register_session("test", session_id="trial")
@@ -229,3 +229,26 @@ def test_nested_sha256(tmp_path):
     with AgentSync.init(repo / "nested project") as nested:
         assert mc.ancestry(nested.root, commit) == "ancestor"
         assert mc.ancestry(nested.root, commit[:40]) == "unknown"
+
+
+@pytest.mark.parametrize("value", [None, "", "  ", "all"])
+def test_default_enables_all(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("MOLDARIUM_MEMORY_FEATURES", raising=False)
+    else:
+        monkeypatch.setenv("MOLDARIUM_MEMORY_FEATURES", value)
+    assert mc.features() == frozenset(mc.FEATURES)
+
+
+def test_off_and_subset(monkeypatch):
+    monkeypatch.setenv("MOLDARIUM_MEMORY_FEATURES", "off")
+    assert mc.features() == frozenset()
+    monkeypatch.setenv("MOLDARIUM_MEMORY_FEATURES", "freshness")
+    assert mc.features() == {"freshness"}
+
+
+def test_default_server_reports_checks(store, monkeypatch):
+    put(store, draft(observation={"inputs": ["data.txt"], "observed": "ok"}))
+    monkeypatch.delenv("MOLDARIUM_MEMORY_FEATURES", raising=False)
+    extra = read(store)["memory_checks"]
+    assert {"observation", "freshness", "ancestry", "dependencies"} <= extra.keys()

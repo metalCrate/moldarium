@@ -73,9 +73,9 @@ These fictional examples assume a writable server and an active session named `t
 
 ---
 
-## Experimental memory diagnostics
+## Memory diagnostics
 
-Set `MOLDARIUM_MEMORY_FEATURES` in the bound server's environment and restart it. Unset, empty or `off` preserves the usual response. Use a comma-separated subset of the four names below. Unknown names reject startup. No changes are needed in global settings. No prompt hook, implicit lookup, automatic promotion or change to ranking is involved.
+All four diagnostics are on by default on the bound server. To narrow them, set `MOLDARIUM_MEMORY_FEATURES` in the server's environment and restart it: `off` restores the plain response, and a comma-separated subset of the four names below enables only those. Unset, empty or `all` enables all four. Unknown names reject startup. No changes are needed in global settings. No prompt hook, implicit lookup, automatic promotion or change to ranking is involved.
 
 | Switch | Extra fields in knowledge_get → memory_checks |
 |---|---|
@@ -164,3 +164,8 @@ You can add multiple entries (e.g. `"moldarium"` and `"moldarium-other-repo"`) f
 
 > [!TIP]
 > Pi runs record `duration_s` and per-turn token/cost usage (`--mode json`) in `.agent-sync/runtime/review-runs/`, visible in the Hub Web UI (`moldarium ui`).
+
+
+## Not exposed to agents
+
+The document graph's similarity links (`library_graph.py`) and the experimental contradiction checker (`nli.py`, `MOLDARIUM_EXPERIMENTAL_NLI`) are user-facing Web UI features. No MCP tool returns them. Manual checks of the contradiction checker found only false positives.

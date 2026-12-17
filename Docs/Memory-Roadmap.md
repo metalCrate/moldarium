@@ -76,7 +76,7 @@ Count a rescue when A fails and B passes, a regression when A passes and B fails
 
 ## Conditional investments
 
-**Phase 3 experimental implementation.** Ranks 6–9 are available independently through [bound MCP configuration](MCP.md#experimental-memory-diagnostics). All are off by default. Use [paired historical reads](../evals/README.md#compare-one-diagnostic-at-a-time) to measure response overhead and confirm isolation. Keep default adoption conditional on later coding trials. No model outcomes have been measured.
+**Phase 3 experimental implementation.** Ranks 6–9 are available independently through [bound MCP configuration](MCP.md#memory-diagnostics). **On by default since 2026-12-17** by user decision, ahead of coding trials; `MOLDARIUM_MEMORY_FEATURES=off` restores the plain response. Use [paired historical reads](../evals/README.md#compare-one-diagnostic-at-a-time) to measure response overhead and confirm isolation. Keep default adoption conditional on later coding trials. No model outcomes have been measured.
 
 ### 6. Explain evidence freshness
 
