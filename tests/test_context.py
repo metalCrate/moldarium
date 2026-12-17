@@ -737,14 +737,25 @@ class TestTaskBlock:
                     "handoff": "Docs/Handoffs/TASK-009.md"},
         )))
         assert "Review of: a1b2c3d4e5f6" in text
+        assert "Implementer report [12] exists. Review first" in text
+        assert "confirmed, contradicted or unchecked" in text
+        assert "TASK-009 implemented; tests pass" not in text
         assert (
-            "Report [12] task_completed (claim, not proof): "
-            "TASK-009 implemented; tests pass" in text
-        )
-        assert (
-            "Report references: Docs/Tasks/TASK-009.md; "
+            "Report references (open after your own findings): Docs/Tasks/TASK-009.md; "
             "handoff: Docs/Handoffs/TASK-009.md" in text
         )
+
+    def test_review_hides_reviewed_report_in_updates(self):
+        updates = [
+            {"event_id": 5, "type": "task_completed", "summary": "IMPL-CLAIM",
+             "references": ["delegation:a1b2c3d4e5f6"], "author": {"kind": "agent"}},
+            {"event_id": 6, "type": "task_completed", "summary": "OTHER-CLAIM",
+             "references": ["delegation:ffffffffffff"], "author": {"kind": "agent"}},
+        ]
+        text = context.build_snapshot(data(updates=updates, task=self.task(review_of="a1b2c3d4e5f6")))
+        assert "IMPL-CLAIM" not in text and "OTHER-CLAIM" in text
+        plain = context.build_snapshot(data(updates=updates))
+        assert "IMPL-CLAIM" in plain
 
     def test_review_without_a_report_says_so(self):
         text = context.build_snapshot(data(task=self.task(review_of="a1b2c3d4e5f6")))

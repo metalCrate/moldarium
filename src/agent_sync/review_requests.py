@@ -53,6 +53,12 @@ def assign_commit(sync, session_id, request_id, commit):
     }, session_id=session_id)
 
 
+def titles(sync):
+    """Every review request's title by request ID, open or resolved."""
+    return {event.event_id: " ".join(event.summary.split())[:200]
+            for event in sync.events_of_type("review_requested")}
+
+
 def pending(sync):
     commits = _assigned_commits(sync)
     latest = {}

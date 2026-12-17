@@ -1024,3 +1024,25 @@ def test_ctrl_c_during_single_snapshot(project_root, monkeypatch, capsys):
     monkeypatch.setattr(hub, "snapshot", interrupted)
     assert cli.main(["hub"]) == 0
     assert capsys.readouterr().out == ""
+
+
+def test_web_review_runs_take_titles_from_resolved_requests(tmp_path, monkeypatch):
+    """Runs saved before titles were recorded show their request's title."""
+    from agent_sync import review_requests, review_runner
+
+    monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
+    with AgentSync.init(tmp_path) as sync:
+        sync.register_session("test", session_id="rev")
+        sync.register_session("reviewer", session_id="other")
+        request = review_requests.request(sync, "rev", "Check the widget parser", "k1").event
+        review_requests.assign_commit(sync, "rev", request.event_id, "a" * 40)
+        review_requests.resolve(sync, "other", request.event_id, "approved", reviewed_commit="a" * 40, report="a" * 40)
+        assert not review_requests.pending(sync)
+    review_runner._save(tmp_path, {"run_id": "c" * 32, "kind": "review", "status": "completed",
+                                   "verdict": "approved", "request_id": request.event_id})
+    review_runner._save(tmp_path, {"run_id": "d" * 32, "kind": "review", "status": "completed",
+                                   "verdict": "approved", "request_id": 9999})
+    runs = hub.web_overview([tmp_path])["projects"][0]["review_runs"]
+    titles = {run["request_id"]: run.get("title") for run in runs}
+    assert titles[request.event_id] == "Check the widget parser"
+    assert titles[9999] is None

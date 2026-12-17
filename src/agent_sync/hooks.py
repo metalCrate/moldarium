@@ -436,6 +436,8 @@ def _user_prompt_submit(data: dict) -> dict | None:
             e for e in sync.get_unnotified_updates(sid)
             if e.type not in context.NON_UPDATE_TYPES
         ]
+        task = _task_context(sync, root, sid, "UserPromptSubmit") if updates else None
+        review_of = (task or {}).get("review_of")
         edits = sync.count_edits(sid)
         if not updates and not edits and note is None:
             return None  # nothing new: inject nothing
@@ -463,7 +465,8 @@ def _user_prompt_submit(data: dict) -> dict | None:
         floor = 0
         dropped = 0
         for i, event in enumerate(updates):
-            line = context.format_event(event.to_json())
+            line = context.format_event(
+                context.redact_review_reports([event.to_json()], review_of)[0])
             if used + len(line) + 1 > budget:
                 dropped = len(updates) - i
                 break

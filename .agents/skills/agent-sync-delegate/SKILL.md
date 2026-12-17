@@ -154,7 +154,8 @@ Use `Docs/Tasks/TEMPLATE.md`. Each task must contain:
   file may be written. `agent-sync finish` links the declared handoff, and
   an unattended launch pre-approves writing exactly that file.
 - For a review task, a top-level `Review of: <12-hex delegation id>` line,
-  so the prior report is injected as context (a claim, not proof).
+  so the reviewer is told the prior report exists and to read it only after
+  forming its own findings (a claim, not proof).
 
 `delegate` prints non-blocking warnings when the handoff declaration, the
 Allowed modifications section or the Acceptance criteria section is missing;
