@@ -159,6 +159,9 @@ def test_redteam_invocation_uses_fixed_tools_and_verdicts(tmp_path, monkeypatch)
     assert args[args.index("--tools") + 1] == "read,grep,find,ls,bash"
     assert "FINDINGS or NO_FINDINGS or INCONCLUSIVE" in args[-1]
     assert "hostile red-team reviewer" in args[-1]
+    assert "authoritative and exhaustive findings list" in args[-1]
+    assert "free-form prose is advisory and is not parsed" in args[-1]
+    assert "Every finding in the prose must appear" not in args[-1]
 
 
 def test_redteam_rejects_review_verdict(tmp_path, monkeypatch):
@@ -234,6 +237,101 @@ def test_info_items_do_not_count_as_findings():
     check_verdict("no_findings", info)
     with pytest.raises(ValueError):
         check_verdict("findings", info)
+
+
+def test_structured_findings_block_is_authoritative_over_prose():
+    from agent_sync.review_runner import check_verdict, parse_findings
+
+    body = (
+        "## Findings\n\n"
+        "### 1. Critical - authentication bypass at a.py:1\n\n"
+        "Narrative prose describes a severe problem, but the structured block is authoritative.\n\n"
+        "```findings\n[]\n```\n"
+    )
+    findings = parse_findings(body)
+    assert findings == []
+    # Both verdicts are consistent with the authoritative empty array; the
+    # advisory prose is not parsed as a second findings list.
+    check_verdict("approved", findings)
+    check_verdict("no_findings", findings)
+
+
+@pytest.mark.parametrize(("kind", "verdict"), [("review", "APPROVED"), ("redteam", "NO_FINDINGS")])
+def test_prose_only_findings_do_not_trigger_repair(tmp_path, monkeypatch, kind, verdict):
+    monkeypatch.delenv("MOLDARIUM_REVIEW_TOOLS", raising=False)
+    repo, sha = _repo(tmp_path)
+    calls = []
+    output = (
+        f"{verdict}\n## Findings\n\n"
+        "### 1. Critical - authentication bypass at a.py:1\n\n"
+        "Advisory narrative only.\n\n```findings\n[]\n```\n"
+    ).encode()
+
+    class FakePopen:
+        def __init__(self, args, cwd=None, **kwargs):
+            calls.append(args)
+            self.returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def kill(self):
+            pass
+
+        def communicate(self, timeout=None):
+            return output, b""
+
+    run = {"run_id": "r-advisory", "kind": kind, "commit": sha, "thinking": "low", "allow_tools": False}
+    with patch.object(review_runner.subprocess, "Popen", _only_pi(FakePopen)):
+        result = review_runner._invoke_pi(
+            run, review_runner.threading.Event(), ["pi"], "ev", "Review.", project=repo,
+        )
+    assert result.startswith(verdict)
+    assert len(calls) == 1
+
+
+def test_contradictory_verdict_gets_one_repair_and_repair_is_authoritative(tmp_path, monkeypatch):
+    monkeypatch.delenv("MOLDARIUM_REVIEW_TOOLS", raising=False)
+    repo, sha = _repo(tmp_path)
+    calls = []
+    evidences = []
+    findings = '[{"severity": "critical", "title": "Auth bypass", "location": "a.py:1"}]'
+    first = f"APPROVED\n## Findings\n\nCritical auth bypass at a.py:1.\n\n```findings\n{findings}\n```\n".encode()
+    repaired = f"CHANGES_REQUESTED\n## Findings\n\nCritical auth bypass at a.py:1.\n\n```findings\n{findings}\n```\n".encode()
+
+    class FakePopen:
+        def __init__(self, args, cwd=None, **kwargs):
+            calls.append(args)
+            evidence = Path(next(a for a in args if a.startswith("@"))[1:]).read_text(encoding="utf-8")
+            evidences.append(evidence)
+            self.repaired = "Previous handoff:" in evidence
+            self.returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def kill(self):
+            pass
+
+        def communicate(self, timeout=None):
+            return repaired if self.repaired else first, b""
+
+    run = {"run_id": "r-structure-repair", "kind": "review", "commit": sha, "thinking": "low", "allow_tools": False}
+    with patch.object(review_runner.subprocess, "Popen", _only_pi(FakePopen)):
+        result = review_runner._invoke_pi(
+            run, review_runner.threading.Event(), ["pi"], "ev", "Review.", project=repo,
+        )
+    assert result.startswith("CHANGES_REQUESTED")
+    assert len(calls) == 2
+    assert "--no-tools" in calls[1]
+    assert "authoritative, exhaustive findings list" in calls[1][-1]
+    assert "critical or high" in evidences[1]
 
 
 def test_title_is_cleaned_before_evidence():
