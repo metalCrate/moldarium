@@ -890,3 +890,59 @@ def test_registered_search_includes_research_reports_by_default(tmp_path, monkey
 
     all_hits = _document(all_docs_reply)["hits"]
     assert len(all_hits) == 2
+
+def test_documented_mcp_only_profile_and_examples(tmp_path, monkeypatch):
+    import re
+    from pathlib import Path
+
+    monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
+    monkeypatch.delenv("MOLDARIUM_MCP_READ_ONLY", raising=False)
+    guide = (Path(__file__).resolve().parents[1] / "Docs/MCP.md").read_text(encoding="utf-8")
+    config, *examples = [json.loads(block) for block in re.findall(
+        r"```json\n(.*?)\n```", guide.split("## 1. Server")[0], re.S)]
+    assert list(config) == ["mcpServers"]
+    assert set(config["mcpServers"]) == {"moldarium"}
+    profile = config["mcpServers"]["moldarium"]
+    assert set(profile) == {"command", "args"}
+    assert profile["args"][:-1] == ["-P", "-m", "agent_sync.moldarium", "mcp", "--project"]
+    root = tmp_path / "My Project"
+    with AgentSync.init(root):
+        pass
+    replies = _rpc("agent_sync.moldarium", ["--project", str(root)],
+                   ("initialize", {"protocolVersion": "2025-06-18"}), ("tools/list", {}),
+                   _call("session_start", session_id="trial", agent="test"),
+                   *(_call("knowledge_put", **example) for example in examples),
+                   *(_call("knowledge_get", id=e["record"]["id"]) for e in examples),
+                   _call("session_end", session_id="trial"), cwd=root)
+    assert len(examples) == 3
+    assert [e["record"]["category"] for e in examples] == ["experiment", "rejected_approach", "procedure"]
+    assert len(replies) == 4 + 2 * len(examples)
+    from agent_sync import installer
+    for path, event in ((installer.settings_path(root), "UserPromptSubmit"),
+                        (installer.agy_hooks_path(root), "PreInvocation")):
+        row = next(line for line in guide.splitlines()
+                   if path.relative_to(root).as_posix() in line)
+        assert event in row and "SessionStart" in row
+        assert not path.exists()
+    for reply in replies[2:]:
+        assert not reply["result"]["isError"], reply
+    for example, reply in zip(examples, replies[3 + len(examples):3 + 2 * len(examples)]):
+        record = _document(reply)["record"]
+        for field, value in example["record"].items():
+            assert record[field] == value
+
+
+def test_agents_cannot_reach_graph_or_nli(tmp_path, monkeypatch):
+    """Graph associations and NLI conflicts are user-facing web UI features only."""
+    monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
+    monkeypatch.setenv("MOLDARIUM_EXPERIMENTAL_NLI", "1")
+    monkeypatch.setenv("MOLDARIUM_SEARCH_TELEMETRY", "off")
+    AgentSync.init(tmp_path).close()
+    replies = _rpc("agent_sync.moldarium", ["--project", str(tmp_path)], ("tools/list", {}), cwd=tmp_path)
+    text = json.dumps(replies[0]["result"]["tools"]).lower()
+    for word in ("graph", "nli", "association", "entail"):
+        assert word not in text
+    from pathlib import Path
+    source = (Path(__file__).parents[1] / "src" / "agent_sync" / "mcp_server.py").read_text(encoding="utf-8")
+    for module in ("library_graph", "nli", "research_web"):
+        assert f"import {module}" not in source and f".{module} import" not in source

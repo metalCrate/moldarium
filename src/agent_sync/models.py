@@ -467,6 +467,7 @@ KNOWLEDGE_CATEGORIES = (
     "defect",
     "experiment",
     "rejected_approach",
+    "procedure",
     "question",
     "preference",
     "finding",

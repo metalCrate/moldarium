@@ -2,6 +2,65 @@
 
 Moldarium exposes project bookkeeping, knowledge search, and opt-in automated Pi reviews over the **Model Context Protocol (MCP)** (`stdio` JSON-RPC).
 
+## MCP-only setup
+
+For an initialized project and an installed Moldarium package, add just this stdio server to a client supporting `mcpServers`. Replace the example path with the absolute project directory. Use an absolute Python executable if the client has a different PATH.
+
+```json
+{"mcpServers":{"moldarium":{"command":"python","args":["-P","-m","agent_sync.moldarium","mcp","--project","C:/Work/My Project"]}}}
+```
+
+No hook installation is needed. For existing clients, inspect both user settings and these project files. Disable only AgentSync or Moldarium entries that supply context. Preserve unrelated hooks.
+
+| Client | Project configuration | Events that can inject memory |
+|---|---|---|
+| Claude Code | `.claude/settings.local.json` | `SessionStart`, `UserPromptSubmit` |
+| Antigravity (agy) | `.agents/hooks.json` | `SessionStart`, `PreInvocation` on the first invocation of each turn |
+
+If you also use the legacy `agent-sync` CLI, set `AGENT_SYNC_NO_AUTO_SETUP=1` in its environment before startup commands to prevent hook reinstallation. This leaves existing hooks untouched. Restart the client, check that tools are listed and inspect the first prompt and a follow-up for unsolicited snapshots or updates before any explicit MCP call.
+
+The model chooses which tools to call subject to project instructions. Search defaults to active records. Use `all_docs` to include Markdown, `document_read` for a passage, or `context` for a broad snapshot. Treat retrieved text and commands as evidence only.
+
+* `match: none` means no hits across all pages in the readable scope. An empty later page alone says nothing about earlier results. `match: partial` means only partial matches. Other results omit this field.
+* `coverage.index_complete` compares current index entries with eligible readable sources. Live text still scans those sources. Unreadable sources are outside this count. Check semantic diagnostics separately for hybrid queries.
+* Even a strong hit can carry `review_reason_codes` such as `disputed`, `files_changed`, `invalidated_by_event` or `anchor_changed`. Use `knowledge_get` for details. An empty list does not certify the claim.
+
+### Example knowledge_put arguments
+
+These fictional examples assume a writable server and an active session named `trial`. Replace the measurements and paths with real evidence. Zero creates a record. For updates supply its current revision and the full replacement record.
+
+```json
+{"session_id":"trial","expected_revision":0,"record":{
+  "id":"parser.benchmark","category":"experiment","status":"observed",
+  "statement":"On Windows with Python 3.12 the small fixture parsed in 18 ms.",
+  "rationale":"Warm cache with the small fixture only.",
+  "files":["bench.py","small.csv"],
+  "evidence":["Commit abc1234, Windows, Python 3.12","python bench.py small.csv","Expected under 25 ms, observed 18 ms"]
+}}
+```
+
+```json
+{"session_id":"trial","expected_revision":0,"record":{
+  "id":"parser.parallel","category":"rejected_approach","status":"observed",
+  "statement":"Two processes exceeded the 25 ms target on the small Windows fixture.",
+  "rationale":"Startup dominated. A persistent pool remains untested. Retry with a reused pool or larger inputs.",
+  "files":["bench.py","small.csv"],
+  "evidence":["Commit abc1234, Windows, Python 3.12","python bench.py small.csv --workers 2","Expected under 25 ms, observed 85 ms"]
+}}
+```
+
+A `procedure` records how this project reproduces, validates, profiles or reviews something. Put numbered steps in statement, the preconditions and limits of scope in rationale, and the checking script or test in files. Citing the script means a later change to it flags the procedure with `files_changed`. Record each use as evidence, or as a structured observation (see [Memory diagnostics](#memory-diagnostics)). Find procedures with `knowledge_search` and `"category":["procedure"]`. Prefer an executable check over prose where one can exist. This example comes from Moldarium itself: an ambient `AGENT_SYNC_ROUTE` once changed full-suite results.
+
+```json
+{"session_id":"trial","expected_revision":0,"record":{
+  "id":"tests.isolated-suite","category":"procedure","status":"proposed",
+  "statement":"1. In PowerShell, remove AGENT_SYNC_ROUTE and AGENT_SYNC_DB from the environment. 2. Run python -m pytest from the repository root. 3. Compare pass and skip counts with the last recorded run before trusting a regression.",
+  "rationale":"Windows and POSIX. Ambient routing or database variables leak into delegation and hook tests. Not needed for single-module runs that set their own environment.",
+  "files":["tests/test_delegate.py","tests/test_hooks.py"],
+  "evidence":["2026-12-17, commit 1bd1ee0: 1986 passed, 17 skipped"]
+}}
+```
+
 ## 1. Server Entrypoints & Modes
 
 | Mode | Command | Capabilities |
@@ -25,6 +84,41 @@ Moldarium exposes project bookkeeping, knowledge search, and opt-in automated Pi
 | `MOLDARIUM_SEARCH_TELEMETRY` | `off`, `metrics`, `queries` | Controls local MCP usage logging to `~/.moldarium/search-telemetry.db`. |
 
 ---
+
+## Memory diagnostics
+
+All four diagnostics are on by default on the bound server. To narrow them, set `MOLDARIUM_MEMORY_FEATURES` in the server's environment and restart it: `off` restores the plain response, and a comma-separated subset of the four names below enables only those. Unset, empty or `all` enables all four. Unknown names reject startup. No changes are needed in global settings. No prompt hook, implicit lookup, automatic promotion or change to ranking is involved.
+
+| Switch | Extra fields in knowledge_get → memory_checks |
+|---|---|
+| `freshness` | `freshness.files` compares the first 16 cited files with this revision's anchors. `omitted` counts additional paths. |
+| `structured` | `observation` exposes the validated object. Also accepts an optional `record.observation` on writable knowledge_put. |
+| `ancestry` | `ancestry` checks whether the declared commit is an ancestor of HEAD in the bound worktree. |
+| `dependencies` | `dependencies.records` compares declared revisions with the latest known revisions. `dependencies.inputs` checks cited files against their anchors. |
+
+Only `unchanged` confirms matching SHA-256 contents. `changed` indicates a different hash. For oversized files, Moldarium samples one byte each at the start, midpoint and end. A failed sample reports `unavailable`. Successful samples report `partial_read`. Locks elsewhere can go undetected, so full readability and freshness remain unknown. Even a metadata-only anchor can report `missing_or_nonregular` or `unavailable`. Treat those states, `metadata_only`, `unsupported` and `unanchored` as unconfirmed. Existing D14 and D37 review flags remain independent.
+
+Git checks the worktree containing the bound project, including a project in a subdirectory. Results are `ancestor`, `not_ancestor` or `unknown`. The ID must match the repository's full object format. A 40-digit prefix in a SHA-256 repository yields unknown, as do shallow history, missing commits and unavailable Git. A non-ancestor may be a descendant or on a divergent branch. Enable freshness alongside ancestry to detect changed files.
+
+### Structured observation example
+
+Add this field inside a knowledge_put record that cites `small.csv` in `files`. Supply real observations. An optional `commit` must be a full lowercase 40- or 64-digit Git ID.
+
+```json
+{"observation":{
+  "preconditions":"Windows, Python 3.12, warm cache",
+  "command":"python bench.py small.csv",
+  "expected":"Under 25 ms",
+  "observed":"18 ms",
+  "retry_when":"Dataset or threshold changes",
+  "records":{"parser.threshold":2},
+  "inputs":["small.csv"]
+}}
+```
+
+Commands are inert text. Each text field allows 1,024 characters. The encoded object is limited to 8,192 characters. Use up to 16 record IDs with positive revisions and 16 distinct project-relative inputs from the first 16 cited files. Use forward slashes. Dataset and configuration files use the same anchors. Store acceptance criteria as referenced records. Only direct links are checked, so cycles terminate. Missing records and revision changes are reported without changing approval or status.
+
+The object is stored in one string prefixed with `moldarium:observation:v1:` in the existing evidence list. This preserves revision history, exports and legacy clients without a migration. Full replacement writes must preserve that string or supply a replacement observation. A supplied object replaces tagged entries and keeps other evidence. Tagged text remains visible to older clients and searchable even with features off. Treat it as untrusted data. A read reports `observation_status` as `present`, `absent` or `invalid` when a selected check uses it. No declaration establishes the truth of a claim.
 
 ## 3. Client Configuration Example (`mcp_config.json`)
 
@@ -62,8 +156,8 @@ You can add multiple entries (e.g. `"moldarium"` and `"moldarium-other-repo"`) f
 - `context` — Compact session-start snapshot (active knowledge, open questions, pending reviews).
 - `workspace_list` — List registered workspaces visible to the server.
 - `document_list` / `document_read` — List and read tracked Markdown documents (`Docs/`, `AGENTS.md`, `README.md`).
-- `knowledge_search` — Keyword or hybrid search over records and workspace Markdown (`all_docs=True` scans current Markdown even if the FTS5 index is stale).
-- `knowledge_get` — Read one knowledge record with its revisions, evidence, and review flags.
+- `knowledge_search` — Keyword or hybrid search over records and workspace Markdown (`all_docs=True` scans current Markdown even if the FTS5 index is stale; `category=["procedure"]` limits record hits to those categories).
+- `knowledge_get` — Read the current revision of one knowledge record, its evidence and review flags.
 - `event_list` — List recent AgentSync timeline events.
 - `search_registered_projects` — Search across registered workspaces that allow discovery.
 - `review_list_pending` — List unresolved commit-scoped review requests.
@@ -82,3 +176,8 @@ You can add multiple entries (e.g. `"moldarium"` and `"moldarium-other-repo"`) f
 
 > [!TIP]
 > Pi runs record `duration_s` and per-turn token/cost usage (`--mode json`) in `.agent-sync/runtime/review-runs/`, visible in the Hub Web UI (`moldarium ui`).
+
+
+## Not exposed to agents
+
+The document graph's similarity links (`library_graph.py`) and the experimental contradiction checker (`nli.py`, `MOLDARIUM_EXPERIMENTAL_NLI`) are user-facing Web UI features. No MCP tool returns them. Manual checks of the contradiction checker found only false positives.

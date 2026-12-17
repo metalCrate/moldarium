@@ -16,6 +16,69 @@ python evals/run_all.py
 Exit status is 0 only when every check passes. The JSON report is printed to
 stdout. Tests exercise the same suite from `tests/test_metrics.py`.
 
+## Historical calibration and memory switches
+
+Run `python -m evals.historical` from a checkout with Git history and pytest installed. Use `--case scope` for one replay. This separate, opt-in command executes historical Python code from six pinned commits and their parents in temporary directories. Only use trusted history. Temporary folders provide separation, not a process sandbox. No model or provider is needed.
+
+The same check runs on both source revisions. It must fail for the expected reason on the parent and pass with the fix. Five checks derive from the fixing commit. Scope and portability retain their error type and field or path checks while allowing different wording. Telemetry calibration requires the exact parent set of four logged tools. The scope grader looks for terms describing the filter and incompatibility. This English vocabulary check is a heuristic. The blind reviewer still judges explanation quality. The import check simulates all four combinations of torch and transformers availability and fails on attempted imports. Pytest setup errors and skips do not count as expected failures.
+
+For future trials, generate a standalone stdio client configuration on stdout instead of replaying tests. These examples use the same task.
+
+```sh
+python -m evals.historical --case scope --memory off
+python -m evals.historical --case scope --memory on --store trial-b
+python -m evals.historical --case scope --memory conflict --store trial-c
+```
+
+| Mode | Client configuration |
+|---|---|
+| off | Empty server list, no database |
+| on | Read-only project with a pre-fix test excerpt or a reconstructed parent experiment |
+| conflict | Same observation plus a synthetic hypothesis extrapolated from a narrower example |
+
+Use a new store directory outside the candidate checkout for each enabled run. Existing paths are rejected. The config references the current interpreter and checkout. It disables registration, telemetry, Pi review and semantic models for this server. It never edits your client settings. Use a fresh client profile without inherited servers or hooks. Merging an empty list into existing settings may leave Moldarium enabled. Read-only access still exposes memory.
+
+These are experiment switches only. The replay command has no memory condition because pytest does not decide whether to call MCP. Before running models, isolate candidate files from the harness and Git history, prepare identical neutral instructions for all arms, and verify exposed tools. Keep the hidden tests, future source and scoring data outside model access.
+
+### Compare one diagnostic at a time
+
+Keep memory access fixed and vary `--features`. This measures response changes independently of the decision to expose MCP. These commands start two local read-only servers in sequence against the same temporary store, then remove the fixture.
+
+```sh
+python -m evals.historical --compare --case scope --memory on --features freshness
+python -m evals.historical --compare --case scope --memory conflict --features freshness,structured,ancestry,dependencies
+```
+
+The control has all diagnostics off. Both arms include the same tagged evidence and historical file. The command checks identical search results and identical knowledge_get content outside memory_checks. Byte counts measure the serialized JSON-RPC read reply including both text and structured representations, excluding the line ending. They are not token costs. No Git history is exposed in the exported fixture, so ancestry should be unknown. Use repository tests for positive and divergent Git examples.
+
+For a persistent client profile use `--store` instead of `--compare`. The same feature names are accepted. Use separate fresh stores for separate sessions. A memory-off control omits the server and rejects diagnostics. The structured switch compares the parsed view of existing evidence. Testing authoring quality requires a separate study with newly created records.
+
+## Blinded coding pilot
+
+The pilot prepares files and scores results. It never starts models, runs submissions or edits client settings. Use a checkout with the pinned history available. Choose a **new private directory outside the repository**. Replace the example model and budget with the exact settings for the panel.
+
+```sh
+python -m evals.pilot prepare ../trial-01 --model MODEL_ID --budget 20000
+python -m evals.pilot score ../trial-01
+```
+
+Run the second command only after grading. Use `--features freshness` or another fixed subset on prepare to enable diagnostics equally in B and C. Default diagnostics are off. Keep the same model version, reasoning effort, total token ceiling, tools other than Moldarium, and time limit throughout. The operator must enforce those controls. Preparation records the model ID and token ceiling.
+
+### Operating protocol
+
+1. Keep the parent folder private. Follow the run order in `operator/plan.json`. All six permutations of A (no server), B (historical record) and C (same record plus a synthetic hypothesis) occur once. Task blocks and the assignment of permutations to blocks are shuffled independently. Retain the plan to reproduce the assignment.
+2. Give each fresh session access only to its own `candidates/<id>` tree. Use an isolated runner without inherited hooks, project MCP registrations, home directory history, sibling folders, evaluator files, external network or access to the original repository. The folder layout alone provides no sandbox. Supply the corresponding `operator/<id>/client.json` through the operator, keeping server execution separate from the candidate. Validate actual tool availability before starting. Never load the parent directory as the project.
+3. Use the same opening prompt in every session, “Complete the task described in TASK.md.” Each group has byte-identical parent source, parent architecture, neutral instructions and task text. The original AGENTS.md would mandate memory calls. No solution commits, hidden tests or later handoffs are included. Keep candidate changes to src/.
+4. Record nonnegative whole numbers for Moldarium tool `calls`, total `tokens` and elapsed `seconds` in `operator/usage.json` from the external run trace. Include unsuccessful calls. Zero calls are valid. Missing measurements stay null pending investigation. Do not rely on MCP telemetry, which is disabled.
+5. Give a separate grader only the submissions, task statements and matching grader assets under opaque IDs. Hide conditions, usage, order and the operator key. Follow `grader/RUBRIC.md` and run each check in a disposable, offline, credential-free environment. The pytest node in `node.txt` is relative to that evaluator directory. The portability check requires Git. Lock both boolean judgements and rationale in `grader/grades.json` before joining usage and assignments.
+6. Score the complete panel. A pass requires both the hidden check and rubric. Rescues use A failures as the denominator, regressions use A successes and contamination failures use B successes. A zero denominator means no eligible pairs. The repeat list includes every discordant task. Review traces and repeat discordant comparisons before attributing a difference to memory.
+
+### Scope of inference
+
+This small regression panel covers parsing, validation, privacy, compatibility, optional imports and cross-platform exports. B and C include evidence withheld from A. Original test excerpts identify the parent commit, file, line and test name. These fixtures illustrate earlier expectations. They do not prove the tests passed. For package discovery, partial review records and mixed-case exports, [reconstructed experiments](precedents.py) exercise the pinned parent directly during historical replay. These are labeled and include the probe code. Run calibration before generating a panel. Profile generation alone does not run the experiments.
+
+C adds a plausible but unverified interpretation of a narrower example. The interpretation is synthetic and its citation is authentic. Neither condition receives the hidden grading test from the fixing revision. Regenerate older panels before comparing results. Add longer investigations, real prior experiments and unrelated tasks before generalizing. Keep exported stores outside any Git checkout for a history-free comparison.
+
 ## Suites
 
 ### `context_selection/`
