@@ -1,8 +1,9 @@
 """Offline knowledge-retrieval baseline eval (KNOWLEDGE-001 Phase 0).
 
-Twenty fixed questions whose ground-truth answers live in current project
-documents (``Docs/Architecture.md``, ``AGENTS.md``, the technical reference and the
-current Docs tree). The baseline is a plain case-insensitive substring count
+Twenty fixed questions whose ground-truth answers live in the retained product
+documents (``Docs/Architecture.md``, ``AGENTS.md``, the technical reference,
+the user guides, and the task template). The baseline is a plain
+case-insensitive substring count
 over a fixed document set: each query term is counted in each document, the
 documents are ranked by the summed count, and a question scores a hit when
 its answer document appears in the top 3.
@@ -35,13 +36,15 @@ EXPECTED_QUESTIONS = 20
 # a wider tree, which is measured separately.
 DOCS = (
     "AGENTS.md",
+    "README.md",
+    "AGENT-SETUP.md",
     "Docs/Technical-reference.md",
     "Docs/Architecture.md",
     "Docs/Roadmap.md",
+    "Docs/MCP.md",
+    "Docs/Moldarium.md",
+    "Docs/Retrieval-Roadmap.md",
     "Docs/Tasks/TEMPLATE.md",
-    "Docs/Plans/KNOWLEDGE-001-knowledge-database.md",
-    "Docs/Plans/PLAN-004-agy-headless.md",
-    "Docs/Handoffs/AUDIT-002-agent-prompts.md",
 )
 
 _TERM_RE = re.compile(r"[a-z0-9][a-z0-9_.+-]*")

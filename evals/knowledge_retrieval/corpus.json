@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Twenty fixed questions for the KNOWLEDGE-001 Phase 0 retrieval baseline. Each answer lives in a current project document; the baseline ranks the fixed document set by plain case-insensitive substring counts and scores 'correct document in the top 3'.",
+  "description": "Twenty fixed questions for the KNOWLEDGE-001 Phase 0 retrieval baseline. Each answer lives in the retained public documentation; the baseline ranks the fixed document set by plain case-insensitive substring counts and scores 'correct document in the top 3'.",
   "questions": [
     {
       "id": "root-discovery",
@@ -115,32 +115,32 @@
       "must_contain": ["Expected handoff:", "project-relative"]
     },
     {
-      "id": "knowledge-empty-store",
-      "question": "What is the main problem the knowledge plan diagnoses?",
-      "query": "knowledge store empty records never gets in found reliably",
-      "answer_doc": "Docs/Plans/KNOWLEDGE-001-knowledge-database.md",
-      "must_contain": ["The knowledge store is", "get knowledge in, find it"]
+      "id": "telemetry-logged-tools",
+      "question": "Which MCP search tools log usage telemetry by default, and is query text included?",
+      "query": "telemetry logs calls search_registered_projects knowledge_search query text",
+      "answer_doc": "Docs/Moldarium.md",
+      "must_contain": ["search_registered_projects", "knowledge_search", "including query text"]
     },
     {
-      "id": "memoryagentbench",
-      "question": "Which benchmark reportedly showed BM25 beating memory systems?",
-      "query": "MemoryAgentBench BM25 Mem0 Cognee MemGPT GraphRAG",
-      "answer_doc": "Docs/Plans/KNOWLEDGE-001-knowledge-database.md",
-      "must_contain": ["MemoryAgentBench", "BM25 beat Mem0"]
+      "id": "hybrid-retrieval-evaluation",
+      "question": "What must hybrid retrieval demonstrate before becoming the default?",
+      "query": "hybrid retrieval local embeddings rank fusion lexical baseline Recall@5 paraphrases",
+      "answer_doc": "Docs/Retrieval-Roadmap.md",
+      "must_contain": ["Hybrid retrieval", "Recall@5", "lexical baseline"]
     },
     {
-      "id": "agy-headless",
-      "question": "What prompt does the planned headless agy runner reuse?",
-      "query": "headless agy runner build_prompt reusable prompt",
-      "answer_doc": "Docs/Plans/PLAN-004-agy-headless.md",
-      "must_contain": ["headless", "build_prompt"]
+      "id": "mcp-read-only-mode",
+      "question": "What does MOLDARIUM_MCP_READ_ONLY=1 disable?",
+      "query": "MOLDARIUM_MCP_READ_ONLY disables write review audit tools telemetry",
+      "answer_doc": "Docs/MCP.md",
+      "must_contain": ["MOLDARIUM_MCP_READ_ONLY", "Disables all write and review/audit tools"]
     },
     {
-      "id": "agy-blanket-allow",
-      "question": "Which audit found the blanket allow in the agy PreToolUse hook?",
-      "query": "agy PreToolUse run_command blanket allow --as-user",
-      "answer_doc": "Docs/Handoffs/AUDIT-002-agent-prompts.md",
-      "must_contain": ["blanket", "run_command"]
+      "id": "mcp-write-boundary",
+      "question": "How does the README describe the boundary on MCP writes?",
+      "query": "MCP writes project boundary bound repository bookkeeping shared unbound read tools",
+      "answer_doc": "README.md",
+      "must_contain": ["MCP writes have a project boundary", "shared, unbound endpoint offers read tools"]
     }
   ]
 }
