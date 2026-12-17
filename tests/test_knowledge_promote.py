@@ -157,6 +157,20 @@ class TestExtract:
         assert candidate["statement"] == "Inline statement spans lines."
         assert candidate["files"] == ["src/c.py"]
 
+    def test_indented_field_continuation_lines(self, project_root):
+        text = (
+            "## Knowledge to record\n"
+            "- [decision] The decoder rejects unknown fields.\n"
+            "  id: arch.decoder\n"
+            "  files: src/decoder.py\n"
+        )
+        path = write_handoff(project_root, text)
+        (candidate,) = kp.extract_candidates(path, project_root)
+        assert candidate["id"] == "arch.decoder"
+        assert candidate["category"] == "decision"
+        assert candidate["statement"] == "The decoder rejects unknown fields."
+        assert candidate["files"] == ["src/decoder.py"]
+
     def test_code_fences_ignored(self, project_root):
         text = (
             "```markdown\n"
@@ -505,7 +519,7 @@ class TestApply:
 
     def test_requires_session_or_user_author(self, sync, project_root):
         path = write_handoff(project_root)
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError, match="pass --session or --as-user"):
             kp.apply_promotions(sync, project_root, path)
         assert sync.list_knowledge() == []
 

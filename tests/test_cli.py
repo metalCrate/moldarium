@@ -685,7 +685,67 @@ class TestKnowledgePromote:
         proc = cli("knowledge", "promote", PROMOTE_HANDOFF, "--apply")
         assert proc.returncode == 1
         assert "Traceback" not in err_text(proc)
+        assert "pass --session or --as-user" in err_text(proc)
         assert out_json(cli("knowledge", "list", "--json"))["records"] == []
+
+    def test_apply_as_user_writes_user_authored_drafts(self, cli, project_root):
+        _write_promote_handoff(project_root)
+        data = out_json(
+            cli("knowledge", "promote", PROMOTE_HANDOFF, "--apply", "--as-user", "--json")
+        )
+        assert data["written"] == 2
+        records = out_json(cli("knowledge", "list", "--json"))["records"]
+        assert len(records) == 2
+        assert all(record["status"] == "proposed" for record in records)
+        assert all(record["author"]["kind"] == "user" for record in records)
+
+    def test_apply_as_user_conflicts_with_session(self, cli, project_root):
+        _write_promote_handoff(project_root)
+        out_json(cli("session", "start", "--agent", "test", "--id", "s5", "--json"))
+        proc = cli(
+            "knowledge", "promote", PROMOTE_HANDOFF, "--apply",
+            "--as-user", "--session", "s5",
+        )
+        assert proc.returncode == 2
+        assert "cannot be combined" in err_text(proc)
+
+    def test_init_template_round_trip_preserves_category_and_files(
+        self, tmp_path, run_cli, cli_env, monkeypatch
+    ):
+        monkeypatch.setenv("MOLDARIUM_AUTO_REGISTER", "off")
+        root = tmp_path / "fresh-repo"
+        env = {**cli_env, "MOLDARIUM_AUTO_REGISTER": "off"}
+        init = subprocess.run(
+            [sys.executable, "-m", "agent_sync.moldarium", "init", "--root", str(root)],
+            cwd=str(tmp_path), env=env, capture_output=True, timeout=120,
+        )
+        assert init.returncode == 0, init.stderr.decode("utf-8", "replace")
+        template = (root / "Docs" / "Tasks" / "TEMPLATE.md").read_text(encoding="utf-8")
+        assert "## Knowledge to record" in template
+        handoff_text = (
+            template
+            .replace("<one durable statement>", "The decoder rejects unknown fields.")
+            .replace("<optional-record.id>", "arch.decoder")
+            .replace("<comma-separated project-relative paths>", "src/decoder.py")
+        )
+        handoff = root / "Docs" / "Handoffs" / "TASK-XXX-short-title.md"
+        handoff.parent.mkdir(parents=True, exist_ok=True)
+        handoff.write_text(handoff_text, encoding="utf-8")
+        proc = run_cli(
+            ["knowledge", "promote", "Docs/Handoffs/TASK-XXX-short-title.md",
+             "--apply", "--as-user", "--json"],
+            root, env={"MOLDARIUM_AUTO_REGISTER": "off"},
+        )
+        data = out_json(proc)
+        assert data["written"] == 1
+        candidate, = data["candidates"]
+        assert candidate["id"] == "arch.decoder"
+        assert candidate["category"] == "decision"
+        assert candidate["files"] == ["src/decoder.py"]
+        stored = out_json(run_cli(["knowledge", "list", "--json"], root))["records"]
+        assert stored[0]["id"] == "arch.decoder"
+        assert stored[0]["category"] == "decision"
+        assert stored[0]["files"] == ["src/decoder.py"]
 
     def test_max_must_be_positive_exit_2(self, cli, project_root):
         _write_promote_handoff(project_root)

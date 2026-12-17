@@ -212,7 +212,7 @@ def _parse_item(item: dict, stem_slug: str, index: int) -> dict | None:
     for line in item["rest"]:
         match = _BULLET_RE.match(line)
         content = (match.group(1) or "").strip() if match else line
-        field = _FIELD_KEY_RE.match(content) if match else None
+        field = _FIELD_KEY_RE.match(content)
         if field:
             fields.setdefault(field.group(1).lower(), field.group(2).strip())
         else:
@@ -406,6 +406,12 @@ def apply_promotions(
         if candidate["fingerprint"] in seen:
             candidate["skip_reason"] = "duplicate"  # repeated in this run
             continue
+        if session_id is None and author_kind != "user":
+            raise ValidationError(
+                "author_kind",
+                "knowledge writes require a session or author_kind='user'; "
+                "pass --session or --as-user",
+            )
         record = {
             "id": candidate["id"],
             "category": candidate["category"],

@@ -516,6 +516,10 @@ def _build_parser(program: str = "agent-sync") -> argparse.ArgumentParser:
         "--max", type=int, default=10, metavar="N",
         help="maximum drafts per run (default: 10)",
     )
+    k_promote.add_argument(
+        "--as-user", action="store_true",
+        help="write as the user; ignores AGENT_SYNC_SESSION",
+    )
 
     sub.add_parser(
         "conflicts", parents=[common],
@@ -1190,14 +1194,21 @@ def _dispatch_promote(args: argparse.Namespace) -> int:
 
     if args.max < 1:
         raise UsageError("promote: --max must be a positive integer")
+    if args.as_user and args.session:
+        raise UsageError("promote: --as-user cannot be combined with --session")
     root = find_root()
     path = Path(args.path)
     if args.apply:
         with AgentSync.open(root) as sync:
-            sid = args.session or os.environ.get("AGENT_SYNC_SESSION") or None
-            result = knowledge_promote.apply_promotions(
-                sync, sync.root, path, max_drafts=args.max, session_id=sid
-            )
+            if args.as_user:
+                result = knowledge_promote.apply_promotions(
+                    sync, sync.root, path, max_drafts=args.max, author_kind="user"
+                )
+            else:
+                sid = args.session or os.environ.get("AGENT_SYNC_SESSION") or None
+                result = knowledge_promote.apply_promotions(
+                    sync, sync.root, path, max_drafts=args.max, session_id=sid
+                )
     else:
         with AgentSync.open_readonly(root) as sync:
             version = sync.schema_version()
@@ -1424,7 +1435,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                         "- Use Moldarium for project bookkeeping (`moldarium status`, `moldarium knowledge search`).\n"
                         "- Record durable decisions, constraints, and non-obvious findings as `proposed` or `observed`\n"
                         "  via `moldarium knowledge put` (with `files` listed) or a `## Knowledge to record` section\n"
-                        "  in handoffs (`moldarium knowledge promote <HANDOFF> --apply`).\n",
+                        "  in handoffs (`moldarium knowledge promote <HANDOFF> --apply --as-user`\n"
+                        "  or `--session ID`).\n",
                         encoding="utf-8",
                     )
                 template_md = sync.root / "Docs" / "Tasks" / "TEMPLATE.md"
@@ -1437,7 +1449,10 @@ def _dispatch(args: argparse.Namespace) -> int:
                         "## Allowed modifications\n\n- <project-relative files>\n\n"
                         "## Acceptance criteria\n\n1. <checkable outcomes>\n\n"
                         "## Knowledge to record\n\n"
-                        "- <statement> (category: decision | finding | constraint, files: <paths>)\n",
+                        "- <one durable statement>\n"
+                        "  - id: <optional-record.id>\n"
+                        "  - category: decision\n"
+                        "  - files: <comma-separated project-relative paths>\n",
                         encoding="utf-8",
                     )
                 try:
