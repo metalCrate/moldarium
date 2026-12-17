@@ -1,5 +1,7 @@
 # AgentSync roadmap
 
+See the [Moldarium retrieval roadmap](Retrieval-Roadmap.md) for the research access and search work prompted by the independent MCP trials.
+
 Status as of 2026-12-09. This is the project-state overview, not a binding
 document: `Docs/Architecture.md` wins where they differ. Milestone labels M1
 to M9 come from `AgentSync_Project_Proposal.md` section 16.

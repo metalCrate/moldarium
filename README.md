@@ -4,7 +4,7 @@
 
 Moldarium is a local project memory for people and coding agents. It keeps two kinds of history together: **what happened** during a session and **what the project learned** from it. A later session can recover a decision, see who proposed it, find the files behind it, and tell when it deserves another look.
 
-[Automatic setup for agents](AGENT-SETUP.md) · [Setup and migration](Docs/Moldarium.md) · [Technical reference](Docs/Technical-reference.md) · [Architecture](Docs/Architecture.md)
+[Automatic setup for agents](AGENT-SETUP.md) · [MCP reference](Docs/MCP.md) · [Setup and migration](Docs/Moldarium.md) · [Technical reference](Docs/Technical-reference.md) · [Architecture](Docs/Architecture.md)
 
 Ask your coding agent to “Set up Moldarium in this repository” and give it the [agent setup guide](AGENT-SETUP.md).
 
@@ -18,7 +18,8 @@ Ask your coding agent to “Set up Moldarium in this repository” and give it t
 | Bring in a downloaded research report | Pick the file and destination in the browser or desktop importer. UTF-8 text reports become searchable source documents. [Import a report](Docs/Moldarium.md#import-a-downloaded-research-report) |
 | Turn a handoff into lasting knowledge | Preview candidate statements from a structured handoff, check them against existing records, and save selected findings as proposals. |
 | Find something you already worked out | Search project records by keyword. A local index can also include project guides, the README, and other Markdown in the docs directory. |
-| Review activity yourself | Browse projects and session activity in the local web Hub. Agents can use the Model Context Protocol (MCP) to work directly with the same records. |
+| Review activity & graph yourself | Launch `moldarium ui` to browse the Knowledge Graph (with embeddings & clustering), import research with collision checks, inspect MCP telemetry, and monitor Hub sessions and Pi runs. |
+| Connect coding agents | Use the [Model Context Protocol (MCP) server](Docs/MCP.md) for bookkeeping, cross-workspace search, and opt-in automated Pi reviews, red-teaming, and whole-repo audits. |
 
 ## How a finding becomes project knowledge
 
@@ -48,4 +49,4 @@ A separate, rebuildable search index ranks keyword matches across records and pr
 | Trust | The CLI trusts a local caller acting in the user role. Separate sessions can belong to the same person or model. These controls are useful for bookkeeping on a trusted machine. |
 | Backup and transfer | Current JSON exports carry knowledge revisions and recorded file fingerprints. Version 1 archives have no saved fingerprints. Use a SQLite-consistent backup when you need the entire project database and event history, and back up the cited files too. |
 
-For a new installation or an existing AgentSync project, follow the [setup and bookkeeping guide](Docs/Moldarium.md). Existing AgentSync integrations have a separate [compatibility reference](Docs/Technical-reference.md).
+For a new installation or an existing AgentSync project, follow the [setup and bookkeeping guide](Docs/Moldarium.md) or run `moldarium workspace register` to add a repository to the registry. For MCP server configuration, environment flags, and tool reference, see [MCP reference](Docs/MCP.md). Existing AgentSync integrations have a separate [compatibility reference](Docs/Technical-reference.md).
