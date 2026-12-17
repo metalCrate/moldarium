@@ -1,6 +1,6 @@
 import os
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
 import pytest
@@ -32,6 +32,25 @@ def _repo(tmp_path: Path, docs=("AGENTS.md",)) -> tuple[Path, str]:
     subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
     sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     return repo, sha
+
+
+def _commit_blobs(repo: Path, blobs, message: str) -> str:
+    """Add regular blobs through plumbing so the test also works on Windows."""
+    for name, content in blobs:
+        blob = subprocess.run(
+            ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+            input=content, capture_output=True, check=True,
+        ).stdout.decode().strip()
+        subprocess.run(
+            ["git", "-C", str(repo), "update-index", "--add", "--cacheinfo",
+             f"100644,{blob},{name}"],
+            check=True, capture_output=True,
+        )
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", message],
+                   check=True, capture_output=True)
+    return subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+    ).strip()
 
 
 def test_requires_tool_env(tmp_path, monkeypatch):
@@ -75,6 +94,23 @@ def test_core_docs_read_from_commit_not_working_tree(tmp_path):
     assert "no network" in docs["AGENTS.md"]
 
 
+def test_redteam_evidence_labels_rules_as_commit_sourced(tmp_path, monkeypatch):
+    monkeypatch.setenv("MOLDARIUM_REVIEW_TOOLS", "1")
+    repo, sha = _repo(tmp_path)
+    captured = {}
+
+    def fake_launch(project, run, evidence, assignment):
+        captured.update(project=project, run=run, evidence=evidence, assignment=assignment)
+        return dict(run)
+
+    monkeypatch.setattr(review_runner, "_launch", fake_launch)
+    review_runner.start_redteam(repo, "scope", [], "low", "ctx")
+    assert captured["run"]["commit"] == sha
+    assert f"read from reviewed commit {sha}" in captured["evidence"]
+    assert "working-tree copies" not in captured["evidence"]
+    assert "Core rule: no network." in captured["evidence"]
+
+
 def test_export_has_no_git_metadata_and_no_escape(tmp_path):
     repo, sha = _repo(tmp_path)
     dest = review_runner._export_commit(repo, sha, tmp_path / "export")
@@ -105,6 +141,46 @@ def test_export_rejects_symlinks(tmp_path):
     sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     with pytest.raises(ValueError, match="symlinks"):
         review_runner._export_commit(repo, sha, tmp_path / "export")
+
+
+def test_export_rejects_case_colliding_files_before_writing(tmp_path):
+    repo, _ = _repo(tmp_path)
+    sha = _commit_blobs(repo, [
+        ("Case.txt", b"FIRST UPPER\n"),
+        ("case.txt", b"SECOND LOWER\n"),
+    ], "case-colliding files")
+    dest = tmp_path / "export"
+    with pytest.raises(ValueError, match="non-portable colliding paths") as exc:
+        review_runner._export_commit(repo, sha, dest)
+    assert "Case.txt" in str(exc.value) and "case.txt" in str(exc.value)
+    assert not dest.exists()
+
+
+def test_export_rejects_case_colliding_directories_before_writing(tmp_path):
+    repo, _ = _repo(tmp_path)
+    sha = _commit_blobs(repo, [
+        ("Dir/One.txt", b"one\n"),
+        ("dir/Two.txt", b"two\n"),
+    ], "case-colliding directories")
+    dest = tmp_path / "export"
+    with pytest.raises(ValueError, match="non-portable colliding paths") as exc:
+        review_runner._export_commit(repo, sha, dest)
+    assert "Dir" in str(exc.value) and "dir" in str(exc.value)
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize(
+    ("name", "message"),
+    [
+        ("CON.txt", "reserved Windows device name"),
+        ("bad:name.txt", "non-portable path component"),
+        ("trailing.", "non-portable path component"),
+        ("bad\x01name.txt", "control characters"),
+    ],
+)
+def test_portable_path_validator_rejects_non_portable_windows_names(name, message):
+    with pytest.raises(ValueError, match=message):
+        review_runner._register_portable_path({}, PurePosixPath(name))
 
 
 def test_core_doc_directory_is_rejected(tmp_path):

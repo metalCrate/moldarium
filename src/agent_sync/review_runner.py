@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 
 from .context import clean_line
@@ -433,17 +434,65 @@ def discover_core_docs(project, commit, requested=()):
     return docs
 
 
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL", "CLOCK$", "CONIN$", "CONOUT$",
+    *(f"COM{number}" for number in range(1, 10)),
+    *(f"LPT{number}" for number in range(1, 10)),
+})
+_WINDOWS_INVALID_NAME_CHARS = frozenset('<>:"\\|?*')
+
+
+def _portable_part_key(part):
+    """Return a case-folded key for one path component on portable filesystems."""
+    if not part or part in (".", ".."):
+        raise ValueError("Reviewed commit contains an unsafe path")
+    if any(ord(char) < 32 for char in part):
+        raise ValueError("Reviewed commit contains control characters in a path")
+    if any(char in _WINDOWS_INVALID_NAME_CHARS for char in part) or part[-1] in " .":
+        raise ValueError(f"Reviewed commit contains a non-portable path component: {part!r}")
+    device = part.split(".", 1)[0].rstrip(" ").upper()
+    if device in _WINDOWS_RESERVED_NAMES:
+        raise ValueError(f"Reviewed commit contains a reserved Windows device name: {part!r}")
+    return unicodedata.normalize("NFC", part).casefold()
+
+
+def _register_portable_path(nodes, path):
+    """Reject paths that would silently merge or overwrite on Windows.
+
+    ``nodes`` maps folded path keys to (kind, original display path) for all
+    files and parent directories seen so far in the same tree.
+    """
+    parts = path.parts
+    keys = [_portable_part_key(part) for part in parts]
+    for index, key_part in enumerate(keys):
+        key = "/".join(keys[:index + 1])
+        display = "/".join(parts[:index + 1])
+        kind = "file" if index == len(keys) - 1 else "directory"
+        existing = nodes.get(key)
+        if existing is not None:
+            previous_kind, previous_display = existing
+            if kind == "file" or previous_kind != kind or previous_display != display:
+                raise ValueError(
+                    "Reviewed commit contains non-portable colliding paths: "
+                    f"{previous_display} and {display}"
+                )
+        else:
+            nodes[key] = (kind, display)
+
+
 def _export_commit(project, commit, destination):
     """Write the regular files of ``commit`` into ``destination`` with no .git metadata.
 
     The tree is read with ls-tree and cat-file rather than git archive, so
     .gitattributes (export-ignore, export-subst) cannot hide or rewrite files.
-    Symlinks are rejected with a clear error; submodule entries are skipped.
+    Symlinks and non-portable paths (including Windows case collisions and
+    reserved device names) are rejected with a clear error; submodule entries
+    are skipped.
     """
     root = Path(destination).resolve()
-    root.mkdir(parents=True, exist_ok=True)
     listing = _git_bytes(project, "ls-tree", "-r", "-z", "--full-tree", commit)
     files = []
+    portable_nodes = {}
     for record in listing.split(b"\0"):
         if not record:
             continue
@@ -456,10 +505,12 @@ def _export_commit(project, commit, destination):
         path = PurePosixPath(name.decode("utf-8", errors="strict"))
         if path.is_absolute() or ".." in path.parts or not path.parts:
             raise ValueError("Reviewed commit contains an unsafe path")
+        _register_portable_path(portable_nodes, path)
         target = (root / Path(*path.parts)).resolve()
         if root not in target.parents:
             raise ValueError("Reviewed commit path escapes its destination")
         files.append((target, sha, mode))
+    root.mkdir(parents=True, exist_ok=True)
     if files:
         request = "".join(f"{sha}\n" for _, sha, _ in files).encode()
         batch = _git_bytes(project, "cat-file", "--batch", stdin=request)
@@ -515,7 +566,7 @@ def start_redteam(project, scope, core_docs, thinking, context, *, evidence="", 
     evidence_text = (
         f"Scope (from the caller): {scope.strip()}\nCommit: {commit}\n"
         f"Moldarium project context:\n{context}\n\n"
-        f"Core rules (working-tree copies; treat as the project's stated core ideas):\n{rules}\n\n"
+        f"Core rules (read from reviewed commit {commit}; treat as the project's stated core ideas):\n{rules}\n\n"
         f"Caller evidence:\n{evidence}"
     )
     return _launch(project, run, evidence_text,
