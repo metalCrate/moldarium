@@ -921,7 +921,11 @@
       cards.push(sectionCard("Pi reviews", reviewRuns.length,
         reviewRuns.map(function (run) {
           var label = String(run.verdict || run.status).replace(/_/g, " ");
-          var titleText = run.title || run.scope || (run.kind === "redteam" ? "Red-team" : "Request #" + run.request_id);
+          var kindText = run.kind === "redteam" ? "Red-team"
+            : run.kind === "audit" ? "Audit" + (run.file_count ? " · " + run.file_count + " files" : "")
+            : (run.request_id != null ? "Request #" + run.request_id : "Review");
+          var titleText = run.title || run.scope
+            || (run.kind === "review" || run.kind == null ? kindText + " (title not recorded)" : kindText);
           var toolsText = run.allow_tools ? "tools: on" : "no-tools";
           var shortCommit = run.commit ? String(run.commit).slice(0, 7) : "";
           var dur = runDurationNode(run);
@@ -931,8 +935,7 @@
             h("p", {
               class: "section-note",
               title: runUsageTitle(run),
-              text: (run.kind === "redteam" ? "Red-team" : "Request #" + run.request_id)
-                + " · " + run.model + " · " + run.thinking + " · " + toolsText
+              text: kindText + " · " + run.model + " · " + run.thinking + " · " + toolsText
                 + severitySummaryText(run.findings) + runUsageText(run),
             }, dur ? [" · ", dur] : []),
             shortCommit ? h("p", {

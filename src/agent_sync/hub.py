@@ -945,13 +945,16 @@ def _web_entry(entry: dict, key: str) -> dict:
     from . import review_runner
 
     review_runs = review_runner.recent(entry["root"])
-    titles_by_req = {
+    # Runs saved before titles were recorded fall back to their request's
+    # title, whether the request is still open or already resolved.
+    titles_by_req = dict(entry.get("review_titles") or {})
+    titles_by_req.update({
         req["id"]: req["title"]
         for req in entry.get("pending_reviews", [])
         if isinstance(req.get("id"), int) and isinstance(req.get("title"), str)
-    }
+    })
     for run in review_runs:
-        if "title" not in run and run.get("request_id") in titles_by_req:
+        if not run.get("title") and run.get("request_id") in titles_by_req:
             run["title"] = titles_by_req[run["request_id"]]
     return {
         "id": key,
@@ -1027,6 +1030,7 @@ def _web_project_snapshot(
                         ),
                         "activity": sync.latest_events(WEB_SECTION_LIMIT),
                         "pending_reviews": review_requests.pending(sync),
+                        "review_titles": review_requests.titles(sync),
                     }
                     if cache is not None:
                         cache[key] = rows
@@ -1055,6 +1059,7 @@ def _web_project_snapshot(
                     _sanitize_event(event.to_json()) for event in rows["activity"]
                 ]
                 entry["pending_reviews"] = rows["pending_reviews"]
+                entry["review_titles"] = rows.get("review_titles", {})
         except (DatabaseError, sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
             _apply_db_error(entry, exc)
         finally:

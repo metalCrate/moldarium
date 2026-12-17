@@ -829,6 +829,17 @@ def start_with_task(root, hook, rel=TASK_REL, sid="A"):
 
 
 class TestTaskContext:
+    def test_prompt_updates_hide_the_reviewed_report(self, project_root, hook):
+        write(project_root, TASK_REL, f"# T\nReview of: {REVIEW_ID}\nreview it")
+        start_with_task(project_root, hook)
+        publish_report(project_root, "IMPLEMENTER-SAYS-ALL-GOOD", [f"delegation:{REVIEW_ID}"])
+        publish_report(project_root, "UNRELATED-REPORT", ["delegation:ffffffffffff"])
+        text = context_of(hook(ev("UserPromptSubmit", "A", project_root, prompt="p"),
+                               cwd=project_root, env=task_env(TASK_REL)))
+        assert "IMPLEMENTER-SAYS-ALL-GOOD" not in text
+        assert "open it after your own findings" in text
+        assert "UNRELATED-REPORT" in text
+
     def test_normal_task_is_injected(self, project_root, hook):
         write(project_root, TASK_REL,
               "# TASK-TEST\n## Objective\nDo the thing. More details.")
@@ -880,12 +891,11 @@ class TestTaskContext:
         )
         text = start_with_task(project_root, hook)
         assert f"Review of: {REVIEW_ID}" in text
+        assert "Implementer report [1] exists. Review first" in text
+        # Soft separation: the implementer's own summary is not inlined.
+        assert "TASK-009 implemented; tests pass" not in text
         assert (
-            "Report [1] task_completed (claim, not proof): "
-            "TASK-009 implemented; tests pass" in text
-        )
-        assert (
-            "Report references: Docs/Tasks/TASK-009.md; "
+            "Report references (open after your own findings): Docs/Tasks/TASK-009.md; "
             "handoff: Docs/Handoffs/TASK-009.md" in text
         )
         # Handoff content stays linked by path, never inlined.
@@ -898,9 +908,10 @@ class TestTaskContext:
                        ["Docs/Tasks/TASK-009.md", f"delegation:{REVIEW_ID}"])
         publish_report(project_root, "other delegation", ["delegation:ffffffffffff"])
         text = start_with_task(project_root, hook)
-        report_lines = [l for l in text.split("\n") if l.startswith("Report [")]
+        report_lines = [l for l in text.split("\n") if l.startswith("Implementer report [")]
         assert len(report_lines) == 1
-        assert "[2]" in report_lines[0] and "new report" in report_lines[0]
+        assert "[2]" in report_lines[0]
+        assert "Docs/Tasks/TASK-009.md" in text
 
     def test_review_without_a_report_says_so(self, project_root, hook):
         write(project_root, TASK_REL, f"# T\nReview of: {REVIEW_ID}\nreview it")
@@ -920,7 +931,7 @@ class TestTaskContext:
             write(project_root, TASK_REL, body)
             text = start_with_task(project_root, hook)
             # No declaration recognized: no report lookup happened.
-            assert "Report [" not in text
+            assert "Implementer report [" not in text
             assert "No task_completed report" not in text
 
     def test_unsafe_task_paths_are_rejected(self, project_root, hook, tmp_path):
@@ -985,7 +996,7 @@ class TestTaskContext:
             ["Docs/Tasks/TASK-009.md", f"delegation:{REVIEW_ID}", f"handoff:{rels[0]}"],
         )
         text = start_with_task(project_root, hook)
-        assert "Report references: Docs/Tasks/TASK-009.md" in text
+        assert "Report references (open after your own findings): Docs/Tasks/TASK-009.md" in text
         assert f"handoff: {rels[0]}" not in text
 
     def test_unsafe_report_references_are_dropped(self, project_root, hook):
@@ -997,7 +1008,7 @@ class TestTaskContext:
         )
         text = start_with_task(project_root, hook)
         assert (
-            "Report references: Docs/Tasks/OK.md; handoff: Docs/Handoffs/OK.md"
+            "Report references (open after your own findings): Docs/Tasks/OK.md; handoff: Docs/Handoffs/OK.md"
             in text
         )
         assert "/etc/passwd" not in text

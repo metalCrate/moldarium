@@ -136,8 +136,10 @@ STRICT_CLAUSE = (
 DELEGATION_MODES = ("implement", "review", "research", "explore")
 MODE_CLAUSES = {
     "review": (
-        " Treat any report under review as a claim, not proof; verify each "
-        "claim you can inspect and name what you could not verify."
+        " Form your own findings from the task, the diff and the code before "
+        "reading the implementer's report or handoff. Then treat that report as "
+        "a claim, not proof: mark each claim confirmed, contradicted or "
+        "unchecked, and name what you could not verify."
     ),
     "research": (
         " Separate measured evidence from vendor guidance and your own "

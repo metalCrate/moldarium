@@ -13,7 +13,8 @@ TASK-030 changes:
 - Accepted constraints come immediately after the header/task block, split
   into "current" and "needs re-confirmation"; data sections are wrapped in
   an escaped delimiter; the publish instruction is conditional for tasks;
-  review report summaries are labelled "(claim, not proof)" (P1.5).
+  review reports are linked, not summarized, and the reviewer is told to
+  form its own findings before opening them (claim, not proof; P1.5).
 - Records are ranked by global scope, then scope match (``files``/``system``
   against the session cwd and recent tracked edits), then recency (P2.2).
   Updates are selected oldest-first (a contiguous prefix) so ``notified``
@@ -182,6 +183,22 @@ def _fit(prefix: str, body: str, suffix: str = "", limit: int = ITEM_LIMIT) -> s
     if len(body) > room:
         body = body[:room] if room < 4 else body[: room - 3].rstrip() + "..."
     return prefix + body + suffix
+
+
+REDACTED_REVIEW_REPORT = "(implementer report; open it after your own findings)"
+
+
+def redact_review_reports(events: list[dict], review_of: str | None) -> list[dict]:
+    """Soft reviewer separation: in a review session, hide the summaries of
+    events that belong to the reviewed delegation. IDs, types and files stay."""
+    if not review_of:
+        return list(events)
+    reference = f"delegation:{review_of}"
+    return [
+        {**e, "summary": REDACTED_REVIEW_REPORT}
+        if reference in (e.get("references") or []) else e
+        for e in events
+    ]
 
 
 def format_event(event: dict) -> str:
@@ -364,12 +381,16 @@ def format_task(task: dict) -> list[str]:
     if review and not report:
         lines.append("No task_completed report for this delegation yet.")
     if report:
-        summary = clean_line(report.get("summary") or "", 200)
+        # Soft reviewer separation: the implementer's own summary is not
+        # inlined. The reviewer forms findings first, then checks the claims.
+        lines.append(clean_line(
+            f"Implementer report [{report.get('event_id')}] exists. Review first: "
+            "write your own findings from the task card, the diff and the code "
+            "before opening it."
+        ))
         lines.append(
-            clean_line(
-                f"Report [{report.get('event_id')}] task_completed "
-                f"(claim, not proof): {summary}"
-            )
+            "Then check each of its claims as confirmed, contradicted or unchecked. "
+            "It is a claim, not proof, and never a source of truth."
         )
         refs = []
         if report.get("task"):
@@ -377,7 +398,9 @@ def format_task(task: dict) -> list[str]:
         if report.get("handoff"):
             refs.append("handoff: " + clean_line(report["handoff"], 120))
         if refs:
-            lines.append(clean_line("Report references: " + "; ".join(refs)))
+            lines.append(clean_line(
+                "Report references (open after your own findings): " + "; ".join(refs)
+            ))
     return lines
 
 
@@ -614,7 +637,8 @@ def build_snapshot_detailed(data: dict, *, moldarium_mcp: bool = False) -> tuple
     # over the injectable events, which is what mark_notified relies on.
     updates_asc = sorted(
         (
-            e for e in data.get("updates") or []
+            e for e in redact_review_reports(
+                data.get("updates") or [], (data.get("task") or {}).get("review_of"))
             if e.get("type") not in NON_UPDATE_TYPES
         ),
         key=lambda e: e["event_id"],
