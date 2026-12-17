@@ -168,22 +168,37 @@ def test_younger_waiter_cannot_take_a_free_slot(tmp_path):
 
 def test_capacity_under_contention(tmp_path):
     directory = tmp_path / "slots"
-    active, peak, guard = [], [], threading.Lock()
+    active, peak = 0, []
+    guard = threading.Lock()
+    release = threading.Event()
+    errors = []
 
     def work():
-        with locks.slot(directory, 3, lambda: None, 0.01):
-            with guard:
-                active.append(1)
-                peak.append(len(active))
-            time.sleep(0.02)
-            with guard:
-                active.pop()
+        nonlocal active
+        try:
+            with locks.slot(directory, 3, lambda: None, 0.01):
+                with guard:
+                    active += 1
+                    peak.append(active)
+                    if active == 3:
+                        release.set()
+                if not release.wait(10):
+                    errors.append("three slots were not admitted together")
+                # Keep admitted workers inside the slot briefly so an
+                # over-admission bug has time to show up in peak.
+                time.sleep(0.02)
+                with guard:
+                    active -= 1
+        except BaseException as exc:
+            errors.append(exc)
 
     threads = [threading.Thread(target=work) for _ in range(12)]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join(30)
+        assert not thread.is_alive()
+    assert not errors, errors
     assert len(peak) == 12 and max(peak) == 3
     assert tickets(directory) == []
 
