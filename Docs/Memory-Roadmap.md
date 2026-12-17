@@ -14,6 +14,7 @@ Gain is a planning judgment from 1 to 5. A 5 addresses a common source of incorr
 | 2 | Reusable evidence and failed-attempt templates | 4 | 0.5–1.5 | 4.00 | Existing records |
 | 3 | Adversarial offline retrieval fixtures | 5 | 1–2 | 3.33 | Existing evals |
 | 4 | Explain weak matches and review flags in search | 5 | 1–3 | 2.50 | 3 |
+| 4a | Procedural memory: procedure records linked to executable checks | 5 | 2–4 | 1.67 | 2, 9 |
 | 5 | Historical task pilot with and without MCP | 5 | 3–5 | 1.25 | 1–4 |
 | 6 | Distinguish changed, unavailable and unchecked evidence | 4 | 3–5 | 1.00 | 3, 5 |
 | 7 | Optional structured evidence per revision | 4 | 4–6 | 0.80 | 2, 5 |
@@ -49,6 +50,21 @@ Extend [offline evals](../evals/README.md) with paired cases for current versus 
 Reuse strength, status, needs_review and coverage in [retrieval.py](../src/agent_sync/retrieval.py). Add bounded reason codes from the existing record and make empty, partial-only and incomplete-coverage results distinguishable. Keep relevance separate from authority. An exact match can still be disputed. Preserve weak hits for inspection and avoid a mandatory cutoff or automatic follow-up call.
 
 **Done when** a caller can distinguish a clean miss from incomplete coverage and a strong stale hit from a current one. Check lexical and optional hybrid paths, pagination, output bounds and strict read-only operation. Require no lost relevant top-three hits on the fixed baseline for each path.
+
+## Procedural memory (added 2026-12-17, ahead of the pilot)
+
+**Ranked above the pilot by user decision.** Procedures ("how we reproduce, validate, profile or review X here") transfer between tasks better than remembered patches, and Moldarium has no place to store them. Today procedural knowledge exists only as hand-written, Moldarium-specific files: the delegation skills, `Docs/Tasks/TEMPLATE.md`, the handoff format and `AGENTS.md`.
+
+Minimal version, no new tool or migration:
+
+- Add a `procedure` knowledge category. Put the steps in statement, preconditions and scope in rationale, the validating script or command and its relative path in files and evidence. Use the structured observation (rank 7) to record each use as command, expected, observed and retry_when.
+- Prefer executable checks. When a procedure can be made deterministic, the record points to the script or test rather than restating it. Freshness and dependency diagnostics (ranks 6 and 9) then flag the procedure when its script changes.
+- Allow handoffs to propose procedures through the existing `## Knowledge to record` promotion (D36) with a `[procedure]` prefix. Drafts stay `proposed` until the user accepts them (D10).
+- Let knowledge_search filter by category so an agent can ask for procedures only. Cross-workspace search restricted to accepted procedures is the lowest-risk form of sharing between projects, because procedures generalize and specific fixes do not.
+
+Defer automatic detection of repeated work and outcome-based ranking until hand-written procedures prove useful. Record outcomes as evidence; never rank by retrieval count.
+
+**Done when** a procedure round-trips through knowledge_put and knowledge_get with its linked script, a change to that script raises a review flag, handoff promotion yields a proposed procedure, and category-filtered search returns only procedures.
 
 ## Investment checkpoint
 
@@ -96,4 +112,4 @@ Start with direct, declared links to a record revision, dataset digest, configur
 
 ## Outside this sequence
 
-Keep reviewer isolation as a separate security workstream under D39. Revisit ranking changes, embeddings or graph traversal only for demonstrated retrieval failures. Do not rank authority by access frequency. Any schema or architecture changes require a separate scoped implementation task and decision review.
+Keep reviewer isolation as a separate security workstream under D39. **Audited 2026-12-17: no isolation exists.** Pi reviews (`review_run`, `review_readteam`) receive the full knowledge snapshot from `_context`, which includes proposed agent-authored records, project.md and open-questions.md, plus caller-supplied evidence and the request title written by the implementer. Delegated Claude reviewers in review mode are deliberately given the implementer's `task_completed` summary and handoff path (`hooks._review_report`), together with the ordinary update feed. The only safeguard is the instruction to treat reports as claims. Pi itself runs with `--no-mcp` and `--no-context-files`, and handoffs are untracked, so tool-enabled exports do not contain them. Revisit ranking changes, embeddings or graph traversal only for demonstrated retrieval failures. Do not rank authority by access frequency. Any schema or architecture changes require a separate scoped implementation task and decision review.
