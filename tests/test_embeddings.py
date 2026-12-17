@@ -1,12 +1,15 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
+import sys
 from threading import Thread
+import types
 
 import pytest
 
 from agent_sync import cli, embeddings
 from agent_sync.core import AgentSync
-from agent_sync.errors import ValidationError
+from agent_sync.errors import UsageError, ValidationError
 from agent_sync.library_graph import build_library_graph
 
 
@@ -139,3 +142,81 @@ def test_cli_index_embed_flag_invokes_embeddings(tmp_path, monkeypatch):
     rc = cli.moldarium_main(["index", "--embed", "--json"])
     assert rc == 0
     assert called and called[0]["provider"] == "hf-local"
+    assert called[0]["allow_download"] is False
+
+
+def test_cli_index_embed_allow_download_flag(tmp_path, monkeypatch):
+    monkeypatch.setenv("MOLDARIUM_AUTO_REGISTER", "off")
+    root = tmp_path / "cli-embed-download"
+    with AgentSync.init(root):
+        pass
+    monkeypatch.chdir(root)
+    called = []
+    monkeypatch.setattr(
+        embeddings,
+        "index_embeddings",
+        lambda sync, r, **kw: called.append(kw) or {
+            "model": "BAAI/bge-small-en-v1.5",
+            "provider": kw["provider"],
+            "total_chunks": 1,
+            "embedded": 1,
+            "cached": 0,
+            "pruned": 0,
+            "db_path": str(root / ".agent-sync" / "runtime" / "embeddings.db"),
+        },
+    )
+    rc = cli.moldarium_main(["index", "--embed", "--allow-download", "--json"])
+    assert rc == 0
+    assert called[0]["allow_download"] is True
+
+
+def test_cli_embeddings_fetch_allows_download(monkeypatch):
+    called = []
+    monkeypatch.setattr(
+        embeddings,
+        "embed_texts",
+        lambda texts, **kw: called.append((texts, kw)) or [[0.1, 0.2]],
+    )
+    assert cli.moldarium_main(["embeddings", "fetch", "--model", "m", "--json"]) == 0
+    assert called[0][1]["provider"] == "hf-local"
+    assert called[0][1]["model"] == "m"
+    assert called[0][1]["allow_download"] is True
+
+
+def _fake_fastembed(monkeypatch, seen):
+    class FakeTextEmbedding:
+        def __init__(self, **kwargs):
+            seen.append((kwargs, os.environ.get("HF_HUB_OFFLINE")))
+
+        def embed(self, texts):
+            return [[0.1, 0.2] for _ in texts]
+
+    module = types.ModuleType("fastembed")
+    module.TextEmbedding = FakeTextEmbedding
+    monkeypatch.setitem(sys.modules, "fastembed", module)
+
+
+def test_hf_local_is_offline_by_default_and_download_is_explicit(monkeypatch):
+    seen = []
+    _fake_fastembed(monkeypatch, seen)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    assert embeddings.embed_texts(["x"], provider="hf-local") == [[0.1, 0.2]]
+    assert seen[-1][0]["local_files_only"] is True
+    assert seen[-1][1] == "1"
+    assert "HF_HUB_OFFLINE" not in os.environ
+    assert embeddings.embed_texts(
+        ["x"], provider="hf-local", allow_download=True
+    ) == [[0.1, 0.2]]
+    assert "local_files_only" not in seen[-1][0]
+
+
+def test_hf_local_uncached_model_returns_usage_error(monkeypatch):
+    class FailingTextEmbedding:
+        def __init__(self, **kwargs):
+            raise OSError("not in cache")
+
+    module = types.ModuleType("fastembed")
+    module.TextEmbedding = FailingTextEmbedding
+    monkeypatch.setitem(sys.modules, "fastembed", module)
+    with pytest.raises(UsageError, match="model not cached.*moldarium embeddings fetch"):
+        embeddings.embed_texts(["x"], provider="hf-local")

@@ -552,6 +552,26 @@ def _build_parser(program: str = "agent-sync") -> argparse.ArgumentParser:
         "--embed-endpoint", default=None,
         help="override loopback or API endpoint URL for --embed",
     )
+    p_index.add_argument(
+        "--allow-download", action="store_true",
+        help="allow hf-local embeddings to download the model (default: cached local files only)",
+    )
+
+    p_embeddings = sub.add_parser(
+        "embeddings", help="manage local embedding models", allow_abbrev=False
+    )
+    embeddings_sub = p_embeddings.add_subparsers(
+        dest="embeddings_command", required=True
+    )
+    p_fetch = embeddings_sub.add_parser(
+        "fetch", parents=[common],
+        help="download the local embedding model into the Hugging Face cache",
+        allow_abbrev=False,
+    )
+    p_fetch.add_argument(
+        "--model", default=None, metavar="MODEL",
+        help="embedding model ID (default: BAAI/bge-small-en-v1.5)",
+    )
 
     p_hooks = sub.add_parser(
         "hooks", help="manage Claude Code and Antigravity hooks", allow_abbrev=False
@@ -1658,6 +1678,16 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "progress":
         return _dispatch_progress(args)
 
+    if args.command == "embeddings":
+        from . import embeddings
+
+        result = embeddings.fetch_local_model(args.model)
+        if args.json:
+            _print_json(result)
+        else:
+            print(f"embedding model ready: {result['model']}")
+        return 0
+
     with AgentSync.open() as sync:
         if args.program == "moldarium":
             from .workspace_registry import announce
@@ -1869,6 +1899,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                         provider=args.embed_provider,
                         model=args.embed_model,
                         endpoint=args.embed_endpoint,
+                        allow_download=args.allow_download,
                     )
                 if args.json:
                     payload = {**stats, "embeddings": embed_stats} if embed_stats else stats

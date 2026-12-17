@@ -302,7 +302,9 @@ class _Handler(hub_web.HubReadRoutes, BaseHTTPRequestHandler):
                 if sync.schema_version() != SCHEMA_VERSION:
                     raise UsageError("This workspace uses an incompatible database version.")
                 with self.server.import_lock:
-                    result = check_research_conflicts(sync, root)
+                    result = check_research_conflicts(
+                        sync, root, allow_download=False
+                    )
         except (ValueError, KeyError, AgentSyncError, OSError, RuntimeError, sqlite3.Error) as exc:
             error = str(exc) if isinstance(exc, (AgentSyncError, OSError, sqlite3.Error)) else "Could not run NLI conflict check."
             self._json(HTTPStatus.BAD_REQUEST, {"error": error})
@@ -325,12 +327,18 @@ class _Handler(hub_web.HubReadRoutes, BaseHTTPRequestHandler):
             params = parse_qs(query, max_num_fields=2, strict_parsing=True)
             key, = params.pop("workspace")
             provider = params.pop("provider", ["hf-local"])[0]
+            if provider != "hf-local":
+                raise UsageError(
+                    "The web UI allows only the local hf-local embedding provider."
+                )
             root = self.server.library[int(key)]
             with AgentSync.open_readonly(root) as sync:
                 if sync.schema_version() != SCHEMA_VERSION:
                     raise UsageError("This workspace uses an incompatible database version.")
                 with self.server.import_lock:
-                    result = index_embeddings(sync, root, provider=provider)
+                    result = index_embeddings(
+                        sync, root, provider=provider, allow_download=False
+                    )
         except (ValueError, KeyError, AgentSyncError, OSError, RuntimeError, sqlite3.Error) as exc:
             error = str(exc) if isinstance(exc, (AgentSyncError, OSError, sqlite3.Error)) else "Could not run embeddings."
             self._json(HTTPStatus.BAD_REQUEST, {"error": error})

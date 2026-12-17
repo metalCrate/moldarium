@@ -1,7 +1,10 @@
 import http.client
 import json
+import os
 from pathlib import Path
+import sys
 from threading import Thread
+import types
 from urllib.parse import urlencode
 
 import pytest
@@ -487,23 +490,78 @@ def test_embeddings_status_and_run_endpoints(importer, monkeypatch):
     assert info["total_chunks"] >= 1
     assert info["embedded_chunks"] == 0
 
-    monkeypatch.setattr(
-        research_web,
-        "index_embeddings",
-        lambda sync, root, provider="hf-local": {
+    calls = []
+
+    def fake_index(sync, root, provider="hf-local", allow_download=False):
+        calls.append({"provider": provider, "allow_download": allow_download})
+        return {
             "model": "BAAI/bge-small-en-v1.5",
             "provider": provider,
             "total_chunks": 3,
             "embedded": 3,
             "cached": 0,
             "pruned": 0,
-        },
-    )
+        }
+
+    monkeypatch.setattr(research_web, "index_embeddings", fake_index)
     post_headers = {**auth, "Origin": server.origin}
     status, _, body = _request(server, "POST", "/api/embeddings?workspace=0", headers=post_headers)
     assert status == 200
     result = json.loads(body)
     assert result["embedded"] == 3 and result["provider"] == "hf-local"
+    assert calls == [{"provider": "hf-local", "allow_download": False}]
+    status, _, body = _request(
+        server, "POST", "/api/embeddings?workspace=0&provider=hf-api",
+        headers=post_headers,
+    )
+    assert status == 400
+    assert b"hf-local" in body
+    assert len(calls) == 1
+
+
+def test_ui_embeddings_forces_offline_local_model(importer, monkeypatch):
+    server, roots = importer
+    (roots[0] / "README.md").write_text("# R\nA local sentence for embedding.", encoding="utf-8")
+    seen = []
+
+    class FakeTextEmbedding:
+        def __init__(self, **kwargs):
+            seen.append((kwargs, os.environ.get("HF_HUB_OFFLINE")))
+
+        def embed(self, texts):
+            return [[0.1, 0.2] for _ in texts]
+
+    fake = types.ModuleType("fastembed")
+    fake.TextEmbedding = FakeTextEmbedding
+    monkeypatch.setitem(sys.modules, "fastembed", fake)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    auth = {"X-Moldarium-Import": server.token}
+    status, _, body = _request(
+        server, "POST", "/api/embeddings?workspace=0",
+        headers={**auth, "Origin": server.origin},
+    )
+    assert status == 200, body
+    assert seen and seen[0][0].get("local_files_only") is True
+    assert seen[0][1] == "1"
+
+
+def test_ui_nli_path_keeps_model_download_disabled(importer, monkeypatch):
+    server, _ = importer
+    monkeypatch.setattr(server, "experimental_nli", True)
+    calls = []
+
+    def fake_conflicts(sync, root, **kwargs):
+        calls.append(kwargs)
+        return {"model": "m", "scored_new": 0, "cached": 0, "pairs": []}
+
+    monkeypatch.setattr(research_web, "check_research_conflicts", fake_conflicts)
+    auth = {"X-Moldarium-Import": server.token}
+    status, _, body = _request(
+        server, "POST", "/api/nli?workspace=0",
+        headers={**auth, "Origin": server.origin},
+    )
+    assert status == 200, body
+    assert calls == [{"allow_download": False}]
 
 
 def test_telemetry_page_and_api_require_token(importer, tmp_path, monkeypatch):

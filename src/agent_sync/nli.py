@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import re
 import sqlite3
+import sys
 from typing import Any, Callable
 
 from . import embeddings, library_graph, workspace_registry
@@ -42,12 +44,20 @@ def is_research_workspace(root: Path) -> bool:
 
 
 def available_nli_backend() -> str | None:
-    try:
-        __import__("transformers")
-        __import__("torch")
-        return "transformers"
-    except ImportError:
-        return None
+    """Report whether the optional backend is installed without importing it.
+
+    Importing torch/transformers is expensive enough to stall read-only status
+    requests, so only inspect module availability here.
+    """
+    def installed(name: str) -> bool:
+        if name in sys.modules:
+            return sys.modules[name] is not None
+        try:
+            return find_spec(name) is not None
+        except (ImportError, ValueError):
+            return False
+
+    return "transformers" if installed("transformers") and installed("torch") else None
 
 
 def extract_claim(title: str, text: str, *, max_chars: int = 480) -> str:
@@ -104,7 +114,12 @@ def _open_nli_cache(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _score_with_transformers(pairs: list[tuple[str, str]], model_name: str) -> list[dict[str, Any]]:
+def _score_with_transformers(
+    pairs: list[tuple[str, str]],
+    model_name: str,
+    *,
+    allow_download: bool = False,
+) -> list[dict[str, Any]]:
     try:
         import torch  # type: ignore[import-not-found]
         from transformers import AutoModelForSequenceClassification, AutoTokenizer  # type: ignore[import-not-found]
@@ -113,8 +128,29 @@ def _score_with_transformers(pairs: list[tuple[str, str]], model_name: str) -> l
             "Local NLI requires 'transformers' and 'torch' installed in this Python environment."
         ) from exc
 
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForSequenceClassification.from_pretrained(model_name)
+    def load() -> tuple[Any, Any]:
+        if allow_download:
+            tokenizer = AutoTokenizer.from_pretrained(model_name)
+            model = AutoModelForSequenceClassification.from_pretrained(model_name)
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(
+                model_name, local_files_only=True
+            )
+            model = AutoModelForSequenceClassification.from_pretrained(
+                model_name, local_files_only=True
+            )
+        return tokenizer, model
+
+    try:
+        if allow_download:
+            tokenizer, model = load()
+        else:
+            with embeddings._offline_hf_env():
+                tokenizer, model = load()
+    except Exception as exc:
+        if not allow_download:
+            raise UsageError(embeddings.MODEL_NOT_CACHED) from exc
+        raise UsageError(f"NLI model failed: {exc}") from exc
     model.eval()
     id2label = {int(k): str(v).lower() for k, v in model.config.id2label.items()}
 
@@ -234,6 +270,7 @@ def check_research_conflicts(
     model: str = DEFAULT_NLI_MODEL,
     max_pairs: int = 25,
     score_fn: Callable[[list[tuple[str, str]]], list[dict[str, Any]]] | None = None,
+    allow_download: bool = False,
 ) -> dict[str, Any]:
     """Run on-demand NLI scoring over top candidate pairs in a workspace."""
     resolved = Path(root).resolve()
@@ -287,7 +324,13 @@ def check_research_conflicts(
         ]
         if to_score:
             raw_pairs = [(item["claim_a"], item["claim_b"]) for item in to_score]
-            scored = score_fn(raw_pairs) if score_fn is not None else _score_with_transformers(raw_pairs, model)
+            scored = (
+                score_fn(raw_pairs)
+                if score_fn is not None
+                else _score_with_transformers(
+                    raw_pairs, model, allow_download=allow_download
+                )
+            )
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
             for item, res in zip(to_score, scored):
                 conn.execute(

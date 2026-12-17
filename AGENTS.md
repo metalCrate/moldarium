@@ -5,4 +5,4 @@
 - Work is assigned through `Docs/Tasks/`. Stay inside the task's allowed files and write the handoff it names. If the architecture looks wrong, say so in the handoff instead of changing it.
 - Python 3.11+, standard library only at runtime. pytest for tests: `python -m pytest`.
 - Everything must work on Windows (paths with spaces, PowerShell 5.1 BOMs, locked files) as well as POSIX.
-- No outbound network or LLM calls in the bookkeeping core. The read-only web hub may serve on loopback only (D29).
+- No outbound network or LLM calls in the bookkeeping core. The read-only web hub may serve on loopback only (D29). The web UI never downloads models or calls remote embedding or NLI providers; CLI model downloads require explicit opt-in.

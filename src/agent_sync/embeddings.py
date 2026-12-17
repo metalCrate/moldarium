@@ -177,23 +177,81 @@ def _embed_loopback(texts: list[str], model: str, endpoint: str | None) -> list[
     raise UsageError("Unexpected response format from loopback embedder.")
 
 
-def _embed_hf_local(texts: list[str], model: str) -> list[list[float]]:
+MODEL_NOT_CACHED = (
+    "model not cached; run `moldarium embeddings fetch`"
+)
+
+
+@contextlib.contextmanager
+def _offline_hf_env():
+    """Keep Hugging Face helpers offline while a local model is loaded."""
+    keys = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
+    previous = {key: os.environ.get(key) for key in keys}
     try:
-        from fastembed import TextEmbedding  # type: ignore[import-not-found]
-        embedder = TextEmbedding(model_name=model)
-        return [list(map(float, vec)) for vec in embedder.embed(texts)]
-    except ImportError:
-        pass
-    try:
-        from sentence_transformers import SentenceTransformer  # type: ignore[import-not-found]
-        st = SentenceTransformer(model)
-        vecs = st.encode(texts, normalize_embeddings=True)
-        return [[float(x) for x in row] for row in vecs]
-    except ImportError as exc:
-        raise UsageError(
-            "hf-local requires an optional local embedder package: "
-            "install 'fastembed' (lightweight ONNX) or 'sentence-transformers'."
-        ) from exc
+        for key in keys:
+            os.environ[key] = "1"
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _embed_hf_local(
+    texts: list[str], model: str, *, allow_download: bool = False
+) -> list[list[float]]:
+    def load_and_embed() -> list[list[float]]:
+        try:
+            from fastembed import TextEmbedding  # type: ignore[import-not-found]
+        except ImportError:
+            pass
+        else:
+            try:
+                if allow_download:
+                    embedder = TextEmbedding(model_name=model)
+                else:
+                    embedder = TextEmbedding(
+                        model_name=model, local_files_only=True
+                    )
+                return [list(map(float, vec)) for vec in embedder.embed(texts)]
+            except Exception as exc:
+                if not allow_download:
+                    raise UsageError(MODEL_NOT_CACHED) from exc
+                raise UsageError(f"hf-local model failed: {exc}") from exc
+        try:
+            from sentence_transformers import SentenceTransformer  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise UsageError(
+                "hf-local requires an optional local embedder package: "
+                "install 'fastembed' (lightweight ONNX) or 'sentence-transformers'."
+            ) from exc
+        try:
+            if allow_download:
+                st = SentenceTransformer(model)
+            else:
+                st = SentenceTransformer(model, local_files_only=True)
+            vecs = st.encode(texts, normalize_embeddings=True)
+            return [[float(x) for x in row] for row in vecs]
+        except Exception as exc:
+            if not allow_download:
+                raise UsageError(MODEL_NOT_CACHED) from exc
+            raise UsageError(f"hf-local model failed: {exc}") from exc
+
+    if allow_download:
+        return load_and_embed()
+    with _offline_hf_env():
+        return load_and_embed()
+
+
+def fetch_local_model(model: str | None = None) -> dict[str, Any]:
+    """Download and load the local embedding model into the HF cache."""
+    resolved = model or DEFAULT_MODELS["hf-local"]
+    embed_texts(
+        ["model fetch"], provider="hf-local", model=resolved, allow_download=True
+    )
+    return {"provider": "hf-local", "model": resolved, "status": "ready"}
 
 
 def _embed_hf_api(texts: list[str], model: str, endpoint: str | None) -> list[list[float]]:
@@ -236,6 +294,7 @@ def embed_texts(
     provider: str = "hf-local",
     model: str | None = None,
     endpoint: str | None = None,
+    allow_download: bool = False,
 ) -> list[list[float]]:
     if provider not in PROVIDERS:
         raise ValidationError("provider", "must be one of: " + ", ".join(PROVIDERS))
@@ -245,7 +304,9 @@ def embed_texts(
     if provider == "loopback":
         return _embed_loopback(texts, resolved_model, endpoint)
     if provider == "hf-local":
-        return _embed_hf_local(texts, resolved_model)
+        return _embed_hf_local(
+            texts, resolved_model, allow_download=allow_download
+        )
     return _embed_hf_api(texts, resolved_model, endpoint)
 
 
@@ -365,6 +426,7 @@ def index_embeddings(
     endpoint: str | None = None,
     batch_size: int = 32,
     embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
+    allow_download: bool = False,
 ) -> dict[str, Any]:
     """Incrementally embed missing/changed chunks into ``embeddings.db``."""
     if provider not in PROVIDERS:
@@ -402,7 +464,10 @@ def index_embeddings(
             vectors = (
                 embed_fn(texts)
                 if embed_fn is not None
-                else embed_texts(texts, provider=provider, model=resolved_model, endpoint=endpoint)
+                else embed_texts(
+                    texts, provider=provider, model=resolved_model,
+                    endpoint=endpoint, allow_download=allow_download,
+                )
             )
             if len(vectors) != len(batch):
                 raise UsageError("Embedder returned a different number of vectors than inputs.")

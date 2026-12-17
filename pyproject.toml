@@ -11,6 +11,8 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest", "pytest-xdist"]
+embeddings = ["fastembed", "sentence-transformers"]
+nli = ["transformers", "torch"]
 
 [project.scripts]
 moldarium = "agent_sync.cli:moldarium_main"
