@@ -1,0 +1,2 @@
+# Review, red-team, and audit handoffs are digest evidence: keep their exact bytes.
+Docs/Handoffs/*.md -text
