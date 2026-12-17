@@ -1577,3 +1577,39 @@ class TestTaskStartedNotInjected:
             sync.register_session("reader", session_id="reader")
             session = sync.acknowledge("reader", ids[1])
             assert session.cursor == ids[1]
+
+
+class TestContextOptIn:
+    """Main sessions get no hook text unless AGENT_SYNC_INJECT_CONTEXT=1."""
+
+    SILENT = {"AGENT_SYNC_INJECT_CONTEXT": "0"}
+
+    def test_main_session_is_silent_but_registered(self, project_root, hook):
+        assert out_json(hook(ev("SessionStart", "M", project_root, source="startup"),
+                             cwd=project_root, env=self.SILENT)) is None
+        with AgentSync.open(project_root) as sync:
+            assert sync.session_exists("M")
+            sync.publish_event({"type": "finding_reported", "summary": "SHOULD-NOT-SHOW"})
+        assert out_json(hook(ev("UserPromptSubmit", "M", project_root, prompt="p"),
+                             cwd=project_root, env=self.SILENT)) is None
+
+    def test_main_session_gets_no_stop_reminder(self, project_root, hook):
+        hook(ev("SessionStart", "M", project_root, source="startup"),
+             cwd=project_root, env=self.SILENT)
+        write(project_root, "a.txt", "v1")
+        hook(ev("PostToolUse", "M", project_root, tool_name="Write",
+                tool_input={"file_path": str(project_root / "a.txt")}),
+             cwd=project_root, env=self.SILENT)
+        assert out_json(hook(ev("Stop", "M", project_root, stop_hook_active=False),
+                             cwd=project_root, env=self.SILENT)) is None
+
+    def test_delegated_session_still_gets_context(self, project_root, hook):
+        env = {**self.SILENT, "AGENT_SYNC_DELEGATED": "1"}
+        text = context_of(hook(ev("SessionStart", "D", project_root, source="startup"),
+                               cwd=project_root, env=env))
+        assert "AgentSync" in text
+
+    def test_opt_in_restores_context(self, project_root, hook):
+        text = context_of(hook(ev("SessionStart", "O", project_root, source="startup"),
+                               cwd=project_root, env={"AGENT_SYNC_INJECT_CONTEXT": "1"}))
+        assert "AgentSync" in text

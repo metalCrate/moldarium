@@ -119,3 +119,6 @@ knowledge writes through the existing core. Tool arguments cannot select a
 different project on a bound endpoint. Initialization, schema migrations and
 user acceptance remain explicit administrative operations. The local database
 override remains a setting controlled by the process owner.
+
+
+**D40. Hook context is opt-in for main sessions.** Accepted by the user on 2026-12-18. Installed hooks keep registering sessions, detecting changes and tracking edits. A main session receives no snapshot, update feed or Stop publish reminder unless `AGENT_SYNC_INJECT_CONTEXT=1`. Delegated sessions (`AGENT_SYNC_DELEGATED=1`) keep their task card and snapshot. D21 and D23 apply whenever text is injected.

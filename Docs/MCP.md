@@ -10,14 +10,14 @@ For an initialized project and an installed Moldarium package, add just this std
 {"mcpServers":{"moldarium":{"command":"python","args":["-P","-m","agent_sync.moldarium","mcp","--project","C:/Work/My Project"]}}}
 ```
 
-No hook installation is needed. For existing clients, inspect both user settings and these project files. Disable only AgentSync or Moldarium entries that supply context. Preserve unrelated hooks.
+No hook installation is needed. Installed AgentSync hooks add no text to a main session by default: no snapshot, update feed or publish reminder. They still register the session and track edits. Set `AGENT_SYNC_INJECT_CONTEXT=1` in the client's environment to opt back in. Delegated sessions (`AGENT_SYNC_DELEGATED=1`) always receive their task card and snapshot. Other tools' hooks in these files are unaffected.
 
 | Client | Project configuration | Events that can inject memory |
 |---|---|---|
 | Claude Code | `.claude/settings.local.json` | `SessionStart`, `UserPromptSubmit` |
 | Antigravity (agy) | `.agents/hooks.json` | `SessionStart`, `PreInvocation` on the first invocation of each turn |
 
-If you also use the legacy `agent-sync` CLI, set `AGENT_SYNC_NO_AUTO_SETUP=1` in its environment before startup commands to prevent hook reinstallation. This leaves existing hooks untouched. Restart the client, check that tools are listed and inspect the first prompt and a follow-up for unsolicited snapshots or updates before any explicit MCP call.
+If you also use the legacy `agent-sync` CLI, set `AGENT_SYNC_NO_AUTO_SETUP=1` in its environment before startup commands to prevent hook reinstallation. This leaves existing hooks untouched. Restart the client, check that tools are listed, and confirm that neither the first prompt nor a follow-up carries a snapshot or update you didn't request.
 
 The model chooses which tools to call subject to project instructions. Search defaults to active records. Use `all_docs` to include Markdown, `document_read` for a passage, or `context` for a broad snapshot. Treat retrieved text and commands as evidence only.
 

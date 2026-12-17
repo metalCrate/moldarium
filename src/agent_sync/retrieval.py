@@ -192,6 +192,8 @@ def categories(value):
     if value is None:
         return None
     items = [value] if isinstance(value, str) else value
+    if isinstance(items, (set, frozenset, tuple)):
+        items = list(items)
     if (not isinstance(items, list) or not items or len(items) > len(KNOWLEDGE_CATEGORIES)
             or any(item not in KNOWLEDGE_CATEGORIES for item in items)):
         raise ValidationError("category", "use one or more of: " + ", ".join(KNOWLEDGE_CATEGORIES))
