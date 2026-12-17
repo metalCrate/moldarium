@@ -42,4 +42,4 @@ The Web UI hides model-predicted conflicts by default. To try them, start the We
 
 ## Independent reviews
 
-Use the project-bound Moldarium MCP server. Enable `MOLDARIUM_PI_REVIEWS=1` on its writable configuration and restart it to expose `review_run`. The legacy AgentSync delegation MCP tools are deprecated and hidden by default. See [the review runner handoff](Docs/Handoffs/MOLDARIUM-025-review-runner.md).
+Use the project-bound Moldarium MCP server. Enable `MOLDARIUM_PI_REVIEWS=1` on its writable configuration and restart it to expose `review_run`. The legacy AgentSync delegation MCP tools are deprecated and hidden by default. See the [MCP reference](Docs/MCP.md) for the available review and audit tools.

@@ -37,8 +37,7 @@ or `dropped`. "Planned" rows are ordered; the order is the recommended one.
 
 ## KNOWLEDGE-001 phases
 
-The plan is `Docs/Plans/KNOWLEDGE-001-knowledge-database.md`; D34 to D37 are
-binding.
+D34 to D37 are binding and describe the implemented knowledge plan.
 
 | Phase | Status | Current state and next step |
 | --- | --- | --- |
@@ -51,7 +50,7 @@ binding.
 
 ## Next, in order
 
-1. `planned` — Headless Antigravity (`agy`) runner: plan in `Docs/Plans/PLAN-004-agy-headless.md`.
+1. `planned` — Headless Antigravity (`agy`) runner.
 2. `planned` — Tune FTS5 doc-kind boosts in `knowledge_index.py` so the 168-doc eval beats the 8-doc 0.70 baseline.
 3. `deferred` — KNOWLEDGE-001 Phases 4 and 5 (go/no-go after using Phases 1 to 3).
 

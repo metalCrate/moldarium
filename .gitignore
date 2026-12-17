@@ -12,11 +12,11 @@ dist/
 # Machine-specific Pi MCP config (absolute interpreter and project paths)
 .pi/
 
-# Local Moldarium dogfooding records and imported research are not product sources.
-/Docs/Tasks/MOLDARIUM-*.md
-/Docs/Handoffs/MOLDARIUM-*.md
-/Docs/Handoffs/review-*.md
-/Docs/Handoffs/redteam-*.md
-/Docs/Handoffs/audit-*.md
-/Docs/research/Docs/Reports/**
-/reports/Moldarium-*.md
+# Local bookkeeping, dogfood records, research notes, and reports are not product sources.
+/.agent-sync/
+/Docs/Tasks/
+/Docs/Handoffs/
+/Docs/Plans/
+/Docs/research/
+/reports/
+/research_notes/
