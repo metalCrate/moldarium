@@ -138,8 +138,9 @@ you can remove the stale path from the registry.
 
 ### Measure search usage
 
-Moldarium logs calls to `search_registered_projects` and their query text
-by default, across bound and unbound servers. Set
+Moldarium logs calls to `search_registered_projects` and `knowledge_search`
+(including query text) by default, across bound and unbound servers. Other
+MCP tools are not logged. Set
 `MOLDARIUM_SEARCH_TELEMETRY=metrics` to collect query length in place of
 text, or `MOLDARIUM_SEARCH_TELEMETRY=off` to disable logging. Unrecognized
 values also disable logging. For Codex, set the override in the server
@@ -175,9 +176,9 @@ GROUP BY caller_type, outcome;
 ```
 
 The telemetry store is separate from the workspaces' databases and stores
-no result bodies or source paths. Query text can contain sensitive
-information. To stop logging, set the override to `off` and restart the
-MCP server. Close logging servers before removing the telemetry database.
+no result bodies, source paths, project paths, or session IDs. Query text
+can contain sensitive information. To stop logging, set the override to
+`off` and restart the MCP server. Close logging servers before removing the telemetry database.
 On POSIX, the server restricts the telemetry file to its owner before writing.
 If the store is unavailable, the search still returns its result and the
 server writes a diagnostic to stderr.

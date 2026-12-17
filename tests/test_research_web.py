@@ -579,6 +579,53 @@ def test_telemetry_page_and_api_require_token(importer, tmp_path, monkeypatch):
     assert "mcp" in payload and "workspaces" in payload
 
 
+def test_ui_telemetry_is_scoped_and_omits_disabled_workspaces(tmp_path, monkeypatch):
+    from agent_sync import search_telemetry
+
+    monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
+    monkeypatch.setenv("MOLDARIUM_AUTO_REGISTER", "off")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    a = tmp_path / "workspace-a"
+    b = tmp_path / "workspace-b"
+    disabled = tmp_path / "workspace-disabled"
+    for root in (a, b, disabled):
+        with AgentSync.init(root):
+            pass
+    (disabled / ".agent-sync" / "config.json").write_text(
+        '{"schema_version":1,"moldarium":{"auto_register":false}}',
+        encoding="utf-8",
+    )
+    registry = tmp_path / ".moldarium" / "workspaces.json"
+    registry.parent.mkdir()
+    registry.write_text(json.dumps({"workspaces": [
+        {"name": "Workspace A Name", "path": str(a), "type": "project"},
+        {"name": "Workspace B Name", "path": str(b), "type": "project"},
+        {"name": "Workspace Disabled Name", "path": str(disabled), "type": "project"},
+    ]}), encoding="utf-8")
+
+    scoped = search_telemetry.gather_telemetry(workspaces=[a, b, disabled])
+    names = [entry["name"] for entry in scoped["workspaces"]]
+    assert names == ["Workspace A Name", "Workspace B Name"]
+    assert str(disabled) not in json.dumps(scoped)
+
+    with research_web.ResearchServer([a], [a]) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        try:
+            auth = {"X-Moldarium-Import": server.token}
+            status, _, body = _request(server, "GET", "/api/telemetry", headers=auth)
+            assert status == 200, body
+            text = body.decode("utf-8")
+            assert "Workspace B Name" not in text
+            assert str(b) not in text
+            assert "Workspace Disabled Name" not in text
+            assert str(disabled) not in text
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def test_web_import_preflight_check_and_rename(importer):
     server, roots = importer
     auth = {"X-Moldarium-Import": server.token}

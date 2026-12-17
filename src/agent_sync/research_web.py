@@ -316,7 +316,9 @@ class _Handler(hub_web.HubReadRoutes, BaseHTTPRequestHandler):
             self._json(HTTPStatus.FORBIDDEN, {"error": "Open the full URL printed by Moldarium."})
             return
         try:
-            summary = gather_telemetry(recent_limit=30)
+            summary = gather_telemetry(
+                recent_limit=30, workspaces=self.server.roots
+            )
         except (AgentSyncError, OSError, RuntimeError, sqlite3.Error):
             self._json(HTTPStatus.BAD_REQUEST, {"error": "Could not load telemetry summary."})
             return

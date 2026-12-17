@@ -611,7 +611,8 @@ def test_search_telemetry_separates_calls_from_project_state(tmp_path, monkeypat
             (_st.TOOL_NAME,),
         ).fetchall()
         all_rows = conn.execute("SELECT tool_name FROM search_calls ORDER BY call_id").fetchall()
-        assert any(row["tool_name"] == "project_status" for row in all_rows)
+        assert all(row["tool_name"] == "search_registered_projects" for row in all_rows)
+        assert not any(row["tool_name"] == "project_status" for row in all_rows)
     expected_size = len(reply["result"]["content"][0]["text"].encode("utf-8"))
     assert success["tool_name"] == "search_registered_projects"
     assert success["server_mode"] == "bound"
@@ -774,7 +775,7 @@ def test_knowledge_search_classifies_and_filters_doc_kinds(tmp_path):
         ]
 
 
-def test_telemetry_logs_all_moldarium_mcp_tools_and_gathers_summary(tmp_path, monkeypatch):
+def test_telemetry_logs_only_search_tools_and_gathers_summary(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
     monkeypatch.setenv("MOLDARIUM_SEARCH_TELEMETRY", "queries")
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -800,14 +801,21 @@ def test_telemetry_logs_all_moldarium_mcp_tools_and_gathers_summary(tmp_path, mo
 
     summary = _st.gather_telemetry()
     by_tool = {row["tool_name"]: row for row in summary["mcp"]["by_tool"]}
-    assert {"knowledge_search", "knowledge_get", "context", "project_status"}.issubset(by_tool)
+    assert set(by_tool) == {"knowledge_search"}
     assert by_tool["knowledge_search"]["ok_calls"] == 1
     by_model = {(row["caller_model"], row["caller_model_version"]): row for row in summary["mcp"]["by_model"]}
     assert ("Claude", "5.5 Haiku") in by_model
-    assert ("GPT", "6.2 Astra") in by_model
-    assert ("unk", None) in by_model
+    assert ("GPT", "6.2 Astra") not in by_model
     assert summary["workspaces"][0]["name"] == "proj"
     assert summary["workspaces"][0]["records_total"] == 1
+    database = tmp_path / ".moldarium" / "search-telemetry.db"
+    with sqlite3.connect(database) as conn:
+        rows = conn.execute("SELECT tool_name FROM search_calls").fetchall()
+        assert rows == [("knowledge_search",)]
+        recent = conn.execute(
+            "SELECT query_text, project_path, session_id FROM search_calls"
+        ).fetchone()
+        assert recent == ("Telemetry", None, None)
 
 
 def test_telemetry_migrates_legacy_db_with_unk_model(tmp_path, monkeypatch):

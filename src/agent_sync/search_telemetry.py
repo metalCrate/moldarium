@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import sqlite3
 import stat
 import sys
 
-from .errors import ValidationError
+from .errors import AgentSyncError, ValidationError
 from .workspace_registry import local_path
 
 
@@ -116,8 +117,9 @@ def record_call(
     )
     query = _text(arguments.get("query"))
     limit = arguments.get("limit")
-    project_path = _text(arguments.get("project")) if logging_mode == "queries" else None
-    session_id = _text(arguments.get("session_id")) if logging_mode == "queries" else None
+    # Query mode keeps only the query text; paths and session IDs are never stored.
+    project_path = None
+    session_id = None
     query_kind = None
     if tool_name == "knowledge_search":
         if arguments.get("doc_kind"):
@@ -216,8 +218,61 @@ def telemetry_db_path() -> Path:
     return local_path(str(Path.home())) / ".moldarium" / "search-telemetry.db"
 
 
-def gather_telemetry(*, include_workspaces: bool = True, recent_limit: int = 20) -> dict:
-    """Read-only summary of MCP call telemetry and per-workspace Moldarium state."""
+def _workspace_entries(workspaces) -> list[tuple[str, Path, str]]:
+    """(name, path, type) for the requested or registered workspaces."""
+    from . import workspace_registry
+
+    registered = []
+    try:
+        registered = workspace_registry.load_workspaces()
+    except (AgentSyncError, OSError, RuntimeError, ValueError):
+        registered = []
+    if workspaces is None:
+        return [(ws.name, ws.path, ws.workspace_type) for ws in registered]
+    by_path = {}
+    for ws in registered:
+        try:
+            by_path[os.path.normcase(str(ws.path.resolve()))] = ws
+        except (OSError, RuntimeError):
+            continue
+    entries: list[tuple[str, Path, str]] = []
+    seen: set[str] = set()
+    for value in workspaces:
+        try:
+            root = workspace_registry.local_path(str(Path(value).resolve()))
+        except (AgentSyncError, OSError, RuntimeError):
+            continue
+        key = os.path.normcase(str(root))
+        if key in seen:
+            continue
+        seen.add(key)
+        ws = by_path.get(key)
+        if ws is not None:
+            entries.append((ws.name, ws.path, ws.workspace_type))
+            continue
+        kind = "research" if root.name.casefold() == "research" else "project"
+        try:
+            config = json.loads(
+                (root / ".agent-sync" / "config.json").read_text(encoding="utf-8-sig")
+            )
+            configured = config.get("moldarium", {}).get("workspace_type")
+            if configured in ("project", "research"):
+                kind = configured
+        except (OSError, ValueError, AttributeError):
+            pass
+        entries.append((root.name, root, kind))
+    return entries
+
+
+def gather_telemetry(
+    *, include_workspaces: bool = True, recent_limit: int = 20, workspaces=None
+) -> dict:
+    """Read-only summary of MCP call telemetry and per-workspace Moldarium state.
+
+    ``workspaces`` limits the workspace summary to those roots; otherwise all
+    registered workspaces are considered. Disabled (opted-out) workspaces are
+    omitted entirely.
+    """
     db_path = telemetry_db_path()
     mcp_summary: dict = {
         "db_path": str(db_path),
@@ -302,17 +357,15 @@ def gather_telemetry(*, include_workspaces: bool = True, recent_limit: int = 20)
         from . import embeddings, knowledge_index, workspace_registry
         from .core import AgentSync
 
-        for ws in workspace_registry.load_workspaces():
+        for name, ws_path, ws_type in _workspace_entries(workspaces):
             entry: dict = {
-                "name": ws.name,
-                "path": str(ws.path),
-                "type": ws.workspace_type,
+                "name": name,
+                "path": str(ws_path),
+                "type": ws_type,
             }
             try:
-                root = workspace_registry.local_path(str(ws.path.resolve()))
+                root = workspace_registry.local_path(str(ws_path.resolve()))
                 if not workspace_registry.auto_registration_enabled(root):
-                    entry["status"] = "disabled"
-                    workspaces_summary.append(entry)
                     continue
                 with AgentSync.open_readonly(root) as sync:
                     recs = sync.list_knowledge(include_inactive=True)

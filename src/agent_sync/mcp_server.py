@@ -288,6 +288,8 @@ def _build_tools(max_wait: int) -> tuple:
 
 TOOLS = _build_tools(MAX_WAIT)
 _SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
+# Local usage telemetry is limited to the search tools.
+TELEMETRY_TOOLS = frozenset({search_telemetry.TOOL_NAME, "knowledge_search"})
 
 _WAIT_NOTES = {
     "finished": (
@@ -1622,11 +1624,16 @@ class _Server:
     def _tools_call(self, request_id, params: dict) -> None:
         name = params.get("name")
         arguments = params.get("arguments", {})
+        # Only search tools are logged (allowlist).
         if not isinstance(name, str) or name not in self._schemas:
             self._error(request_id, INVALID_PARAMS, f"unknown tool: {name!r}")
             return
         blocking = name in {"wait", "review_wait", "agent_wait"}
-        if not blocking and self._search_log_mode is not None:
+        if (
+            not blocking
+            and self._search_log_mode is not None
+            and name in TELEMETRY_TOOLS
+        ):
             self._logged_call(request_id, name, arguments, self._search_log_mode)
             return
         if not isinstance(arguments, dict):
@@ -1683,13 +1690,6 @@ class _Server:
             # A cancelled request gets no response.
             if not cancelled.is_set():
                 self._reply(request_id, result)
-                if name in {"review_wait", "agent_wait"} and self._search_log_mode is not None:
-                    search_telemetry.record_call(
-                        self._search_log_mode, tool_name=name, arguments=arguments,
-                        result=result, invalid_message=None,
-                        duration_ms=(perf_counter() - start) * 1000,
-                        client_info=self._client_info, bound=True,
-                    )
         except _Cancelled:
             pass
         except _Disconnected as exc:
