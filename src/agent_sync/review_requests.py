@@ -5,6 +5,9 @@ import json
 import re
 
 from .errors import ValidationError
+from .models import PublishResult
+
+PI_REVIEWER_AGENT = "pi-reviewer"
 
 
 def _sha(value):
@@ -170,6 +173,13 @@ def record_outcome(sync, session_id, request_id, *, reviewed_commit, reviewer,
             "attempt_id": attempt_id}
     identity = f"digest:{report_digest}" if report_digest else f"attempt:{attempt_id}"
     key = hashlib.sha256(f"{request_id}:{identity}".encode()).hexdigest()
+    if run_id is not None:
+        # D42: the runner may already have recorded this run's outcome. A later
+        # call for the same run returns that event instead of conflicting.
+        existing = next((e for e in sync.events_of_type("review_outcome_recorded")
+                         if e.idempotency_key == f"review-outcome:{key}"), None)
+        if existing is not None and json.loads(existing.details or "{}").get("run_id") == run_id:
+            return PublishResult(existing, False)
     return sync._publish_review_event({
         "type": "review_outcome_recorded", "summary": f"Review #{request_id} {verdict}",
         "idempotency_key": f"review-outcome:{key}", "references": references,
@@ -202,3 +212,28 @@ def resolve(sync, session_id, request_id, verdict, *, reviewed_commit=None, repo
         "details": json.dumps({"verdict": verdict, "reviewed_commit": commit,
                                "report": report, "findings": findings}),
     }, session_id=session_id)
+
+
+def record_run_outcome(project, run):
+    """Record a completed Pi review run's outcome as the reviewer (D42).
+
+    The run gets its own reviewer session, ``pi-review:<run_id>``, labelled with
+    the model, so the outcome is independent of the session that asked for the
+    review. The outcome is bound to the run and its handoff digest; resolving
+    the request stays with the lead agent and the user.
+    """
+    from .core import AgentSync
+
+    session_id = f"pi-review:{run['run_id']}"
+    with AgentSync.open(project) as sync:
+        sync.register_session(PI_REVIEWER_AGENT, session_id=session_id,
+                              provider="openrouter", model=run["model"])
+        try:
+            return record_outcome(
+                sync, session_id, run["request_id"], reviewed_commit=run["commit"],
+                reviewer=run["model"], verdict=run["verdict"], report=run["handoff"],
+                findings=json.dumps(run.get("findings") or []), run_id=run["run_id"],
+                prior_outcome_id=run.get("prior_outcome_id"),
+            )
+        finally:
+            sync.end_session(session_id)

@@ -888,7 +888,7 @@ _WRITE_TOOLS = (
         "reviewer": {"type": "string"},
         "prior_outcome_id": _EVENT_ID,
     }, ("session_id", "title", "idempotency_key"), write=True),
-    _bookkeeping_tool("review_record_outcome", "Record an independent review outcome without closing its request. Record inconclusive evidence needs here.", {
+    _bookkeeping_tool("review_record_outcome", "Record an independent review outcome without closing its request. Not needed after review_run: a completed run records its own outcome. Record inconclusive evidence needs here.", {
         "session_id": _SESSION_ID, "request_id": _EVENT_ID,
         "reviewed_commit": {"type": "string"}, "reviewer": {"type": "string"},
         "verdict": {"type": "string", "enum": ["approved", "changes_requested", "inconclusive"]},
@@ -956,7 +956,7 @@ _WRITE_TOOLS = (
 
 
 _REVIEW_RUN_TOOLS = (
-    _bookkeeping_tool("review_run", "Send the assigned commit diff and project context to DeepSeek via OpenRouter using local Pi. Creates a review handoff. Obtain user authorization before calling.", {
+    _bookkeeping_tool("review_run", "Send the assigned commit diff and project context to DeepSeek via OpenRouter using local Pi. Creates a review handoff and, when the run completes, records its outcome (outcome_id in review_wait). Obtain user authorization before calling.", {
         "request_id": _EVENT_ID, "base_commit": {"type": "string"},
         "thinking": {"type": "string", "enum": ["low", "high"]},
         "prior_outcome_id": _EVENT_ID,
