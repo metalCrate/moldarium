@@ -634,7 +634,11 @@ def wait(project, run_id, timeout, cancelled):
     deadline = time.monotonic() + timeout
     while True:
         run = inspect(project, run_id)
-        if run["status"] in _TERMINAL:
+        # D42: a completed review is returned once its outcome is recorded, so
+        # the caller sees outcome_id. A record left pending by a crashed server
+        # stops holding the wait after 30 s.
+        pending = run.get("outcome_pending") and time.time() - float(run.get("completed_at") or 0) < 30
+        if run["status"] in _TERMINAL and not pending:
             return run
         left = deadline - time.monotonic()
         if left <= 0 or cancelled.wait(min(left, 0.25)):
@@ -1103,7 +1107,32 @@ def _execute(project, run, cancel, command, evidence_text, assignment):
             run["completed_at"] = finished
             if isinstance(run.get("started_at"), (int, float)):
                 run["duration_s"] = max(0.0, round(finished - run["started_at"], 1))
+            if run.get("kind") == "review" and run["status"] == "completed":
+                run["outcome_pending"] = True
             try:
                 _save(project, run)
             except (OSError, ValueError) as exc:
                 run["persistence_error"] = str(exc)
+        _record_outcome(project, run)
+
+
+def _record_outcome(project, run):
+    """D42: a completed review run records its own outcome; failures are kept."""
+    if not run.get("outcome_pending"):
+        return
+    from . import review_requests
+
+    try:
+        if run.get("persistence_error"):
+            raise ValueError("the run record was not saved")
+        result = review_requests.record_run_outcome(project, dict(run))
+        update = {"outcome_id": result.event.event_id}
+    except Exception as exc:  # the review itself succeeded; keep why recording did not
+        update = {"outcome_error": clean_line(str(exc), 300)}
+    with _LOCK:
+        run.pop("outcome_pending", None)
+        run.update(update)
+        try:
+            _save(project, run)
+        except (OSError, ValueError) as exc:
+            run["persistence_error"] = str(exc)
