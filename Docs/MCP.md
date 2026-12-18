@@ -158,7 +158,7 @@ You can add multiple entries (e.g. `"moldarium"` and `"moldarium-other-repo"`) f
 - `project_status` — Project summary, counts, and pending items.
 - `context` — Compact session-start snapshot (active knowledge, open questions, pending reviews).
 - `workspace_list` — List registered workspaces visible to the server.
-- `document_list` / `document_read` — List and read tracked Markdown documents (`Docs/`, `AGENTS.md`, `README.md`).
+- `document_list` / `document_read` — List and read tracked Markdown documents (`Docs/`, `AGENTS.md`, `README.md`). A section read includes its subsections. Both report a status the document declares about itself as `doc_status`, with `superseded_by` and `inactive` when they apply; search hits carry the same fields (D41).
 - `knowledge_search` — Keyword or hybrid search over records and workspace Markdown (`all_docs=True` scans current Markdown even if the FTS5 index is stale; `category=["procedure"]` limits record hits to those categories).
 - `knowledge_get` — Read the current revision of one knowledge record, its evidence and review flags.
 - `event_list` — List recent AgentSync timeline events.
