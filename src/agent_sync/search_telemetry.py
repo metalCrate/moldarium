@@ -428,7 +428,9 @@ def gather_telemetry(
                             "SUM(outcome = 'empty') AS empty_calls, "
                             "SUM(outcome IN ('error', 'invalid_params')) AS error_calls, "
                             "ROUND(AVG(duration_ms), 2) AS avg_ms, "
-                            "COALESCE(SUM(estimated_returned_tokens), 0) AS total_tokens "
+                            "COALESCE(SUM(estimated_returned_tokens), 0) AS total_tokens, "
+                            "ROUND(AVG(estimated_returned_tokens)) AS avg_tokens, "
+                            "MAX(estimated_returned_tokens) AS max_tokens "
                             "FROM search_calls GROUP BY tool_name ORDER BY calls DESC, tool_name ASC"
                         )
                     ]

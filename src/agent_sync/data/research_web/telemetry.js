@@ -94,12 +94,13 @@ async function loadTelemetry() {
     renderKpis(data);
     renderTable(
       el("tools-table"),
-      ["Tool", "Calls", "OK", "Empty", "Errors", "OK %", "Avg ms", "Est. Tokens"],
+      ["Tool", "Calls", "OK", "Empty", "Errors", "OK %", "Avg ms", "Est. Tokens", "Avg / call", "Max / call"],
       data.mcp.by_tool.map(r => {
         const rate = r.calls ? `${Math.round(((r.ok_calls || 0) / r.calls) * 100)}%` : "0%";
-        return [r.tool_name, r.calls, r.ok_calls, r.empty_calls, r.error_calls, rate, r.avg_ms, r.total_tokens];
+        return [r.tool_name, r.calls, r.ok_calls, r.empty_calls, r.error_calls, rate, r.avg_ms,
+                r.total_tokens, r.avg_tokens, r.max_tokens];
       }),
-      new Set([1, 2, 3, 4, 5, 6, 7])
+      new Set([1, 2, 3, 4, 5, 6, 7, 8, 9])
     );
 
     renderTable(
