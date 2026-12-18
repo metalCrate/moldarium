@@ -545,8 +545,17 @@ def _pi_environment():
     """
     keep = ("PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "WINDIR", "TEMP", "TMP",
             "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PI_CODING_AGENT_DIR",
+            # Windows install locations. Toolchains (dotnet, MSBuild, node-gyp) build
+            # paths from these and fail without them.
+            "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "PROGRAMDATA", "ALLUSERSPROFILE",
+            "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432", "PUBLIC",
+            "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
             "LANG", "LC_ALL", "TERM", *_PI_KEY_ENV)
-    return {name: os.environ[name] for name in keep if name in os.environ}
+    env = {name: os.environ[name] for name in keep if name in os.environ}
+    # Build servers left running would keep files in the export open, so it could
+    # not be deleted; opt out of tool telemetry, which would be network access.
+    env.update(MSBUILDDISABLENODEREUSE="1", DOTNET_CLI_TELEMETRY_OPTOUT="1")
+    return env
 
 
 def start_redteam(project, scope, core_docs, thinking, context, *, evidence="", revision=None):
@@ -783,11 +792,65 @@ def _merge_usage(run, usage):
     existing["cost"] = round(float(existing.get("cost", 0.0)) + float(usage.get("cost", 0.0)), 6)
 
 
+_EXPORT_PREFIX = "moldarium-review-"
+_STALE_EXPORT_S = 6 * 3600  # far beyond _RUN_TIMEOUT: no live run still uses it
+
+
+def _remove_tree(path, attempts=5):
+    """Delete a review export, retrying while Windows releases file handles."""
+    for attempt in range(attempts):
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.lexists(path):
+            return True
+        time.sleep(0.2 * (attempt + 1))
+    return False
+
+
+def _sweep_exports(now=None):
+    """Remove review exports that an earlier run failed to delete."""
+    now = time.time() if now is None else now
+    removed = 0
+    try:
+        entries = list(os.scandir(tempfile.gettempdir()))
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.startswith(_EXPORT_PREFIX):
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False) or now - entry.stat(follow_symlinks=False).st_mtime < _STALE_EXPORT_S:
+                continue
+        except OSError:
+            continue
+        removed += _remove_tree(entry.path, attempts=1)
+    return removed
+
+
+def _record_repair(run, project, raw, exc):
+    """Note that a format repair ran, and keep the reviewer's first output."""
+    with _LOCK:
+        count = int(run.get("repairs") or 0) + 1
+        run.update(repairs=count, repair_reason=str(exc)[:300])
+    if project is None or not run.get("run_id"):
+        return
+    folder = _run_directory(project)
+    path = folder / f"{run['run_id']}-first-pass{'' if count == 1 else f'-{count}'}.md"
+    try:
+        if folder.resolve() != folder:
+            return
+        folder.mkdir(parents=True, exist_ok=True)
+        path.write_text(raw + "\n", encoding="utf-8")
+    except OSError:
+        return
+    with _LOCK:
+        run["first_pass"] = path.relative_to(project).as_posix()
+
+
 def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
     try:
         if cancel.is_set():
             return
-        with tempfile.TemporaryDirectory(prefix="moldarium-review-", ignore_cleanup_errors=True) as directory:
+        with tempfile.TemporaryDirectory(prefix=_EXPORT_PREFIX, ignore_cleanup_errors=True) as directory:
             evidence = Path(directory) / "evidence.txt"
             evidence.write_text(evidence_text, encoding="utf-8")
             redteam = run.get("kind") == "redteam"
@@ -811,9 +874,17 @@ def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
                         tool_prompt = (
                             f"You are running in a disposable export of commit {run['commit']}. "
                             "You may use read, grep, find, ls, and bash to inspect files and run tests/checks. "
+                            "Do not edit, create or delete project files; build and test output is fine. "
                             "Report exact commands run, exit codes, and observed output. "
                             "Do not claim to have run anything you did not execute."
                         )
+                    tool_prompt += (
+                        " The export holds tracked files only: restored packages, build output and "
+                        "ignored files are absent, and there is no network. If a check cannot run "
+                        "for that reason, say so instead of reporting a failure. The export is "
+                        "deleted when you finish: do not write a report file. Your final message "
+                        "is the complete handoff."
+                    )
                 else:
                     tool_flags = ["--no-tools"]
                     tool_prompt = "You have no commands or write tools. Do not claim to have run tests."
@@ -855,7 +926,7 @@ def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
                         raise ValueError(_pi_failure(pi.returncode, stderr))
             finally:
                 if wt_dir is not None:
-                    shutil.rmtree(wt_dir, ignore_errors=True)
+                    _remove_tree(wt_dir)
         raw_stdout = output.decode("utf-8", errors="replace").strip()
         raw, usage = _parse_pi_json_output(raw_stdout)
         _merge_usage(run, usage)
@@ -873,6 +944,7 @@ def _invoke_pi(run, cancel, command, evidence_text, assignment, project=None):
                     raise
                 # One text-only restructuring pass over the same handoff: no tools,
                 # no new review. It saves re-running the whole review on a format error.
+                _record_repair(run, project, raw, exc)
                 repair_evidence = f"Previous handoff:\n{raw}\n\nProblem: {exc}"
                 return _invoke_pi({**run, "allow_tools": False, "_repair": True}, cancel, command,
                                   repair_evidence, REPAIR_ASSIGNMENT, project=project)
@@ -981,6 +1053,7 @@ def _audit_passes(project, run, cancel, command, payloads, assignment):
 
 def _execute(project, run, cancel, command, evidence_text, assignment):
     status = None
+    _sweep_exports()
     try:
         if isinstance(evidence_text, tuple):
             raw, status = _audit_passes(project, run, cancel, command, evidence_text, assignment)
@@ -999,8 +1072,14 @@ def _execute(project, run, cancel, command, evidence_text, assignment):
             prefix = (f"review-{run['request_id']}" if run["kind"] == "review"
                       else "redteam" if run["kind"] == "redteam" else "audit")
             report = folder / f"{prefix}-{run['run_id']}.md"
+            repaired = ""
+            if run.get("repairs"):
+                repaired = ("Repaired: a text-only pass restructured the reviewer's output "
+                            f"({clean_line(run.get('repair_reason', ''), 200)})."
+                            + (f" First output: {run['first_pass']}" if run.get("first_pass") else "")
+                            + "\n\n")
             content = (f"# Automated {run['kind']}\n\nCommit: {run['commit']}\n\n"
-                       f"Model: {MODEL} ({run['thinking']})\n\n{raw}\n").encode("utf-8")
+                       f"Model: {MODEL} ({run['thinking']})\n\n{repaired}{raw}\n").encode("utf-8")
             with report.open("xb") as stream:
                 stream.write(content)
             parsed_findings = None
