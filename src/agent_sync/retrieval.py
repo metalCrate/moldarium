@@ -55,7 +55,7 @@ def list_documents(root, *, folder=None, recursive=True, doc_kind=None, limit=30
     prefix = relative_path(folder) if folder else None
     docs = []
     folders = set()
-    for path, title, _ in index._iter_docs(root):
+    for path, title, text in index._iter_docs(root):
         if not in_scope(path, prefix):
             continue
         kind = index.classify_doc_kind(path)
@@ -65,7 +65,8 @@ def list_documents(root, *, folder=None, recursive=True, doc_kind=None, limit=30
         if len(rel.parts) > 1:
             folders.add(str((prefix or PurePosixPath(".")) / rel.parts[0]))
         if recursive or len(rel.parts) == 1:
-            docs.append({"source_ref": path, "title": title, "doc_kind": kind})
+            docs.append({"source_ref": path, "title": title, "doc_kind": kind,
+                         **markdown.status(text)})
     return {"folders": sorted(folders), "documents": docs[offset:offset + limit],
             **page(docs, limit, offset)}
 
@@ -108,7 +109,8 @@ def read_document(root, source_ref, *, start_line=1, max_lines=40, section=None,
     lines = text.splitlines()
     sections = _sections(lines)
     result = {"source_ref": source_ref, "digest": digest,
-              "modified_at": _modified(target), "total_lines": len(lines)}
+              "modified_at": _modified(target), "total_lines": len(lines),
+              **markdown.status(text)}
     if outline:
         return {**result, "sections": sections[start_line - 1:start_line - 1 + max_lines],
                 "next_section": start_line + max_lines if start_line - 1 + max_lines < len(sections) else None}
@@ -177,6 +179,11 @@ def fuse_search_hits(hits):
                 previous = hit[key]
                 rank = position
             hit["rank_score"] += 1 / (60 + rank)
+    for hit in hits:
+        if hit.get("inactive"):
+            # A superseded document stays findable but cannot outrank current
+            # guidance on semantic similarity alone (D41).
+            hit["rank_score"] *= index.INACTIVE_FACTOR
     hits.sort(key=lambda hit: (-hit["rank_score"], -hit.get("semantic_similarity", 0), -hit["score"]))
 
 
@@ -267,6 +274,9 @@ def search(sync, query, *, kind=None, doc_kind=None, folder=None, recursive=True
         )
         score = (4 * len(matched) + 3 * len(matched & identity) + 2 * heading_matches + 5 * exact
                  if lexical else 0)
+        declared = markdown.status(body) if not record else {}
+        if declared.get("inactive"):
+            score *= index.INACTIVE_FACTOR
         hit = {"source_kind": source_kind, "source_ref": path, "title": title,
                "score": score, "snippet": snippet, "matched_terms": sorted(matched),
                "matched_by": ["live_text"] if lexical else [],
@@ -287,7 +297,7 @@ def search(sync, query, *, kind=None, doc_kind=None, folder=None, recursive=True
                        review_reason_codes=[item["reason"] for item in record.review_reasons])
         else:
             hit.update(doc_kind=index.classify_doc_kind(path), start_line=line + 1,
-                       section=section, digest=_digest(body))
+                       section=section, digest=_digest(body), **declared)
             try:
                 hit["modified_at"] = _modified(sync.root / path)
             except OSError:
