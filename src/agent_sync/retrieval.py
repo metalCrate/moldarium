@@ -1,6 +1,7 @@
 """Read-only retrieval of workspace knowledge and its source passages."""
 
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 from pathlib import Path, PurePosixPath
 import re
@@ -137,29 +138,62 @@ def read_document(root, source_ref, *, start_line=1, max_lines=40, section=None,
             "end_line": last, "next_line": next_line, "truncated": next_line is not None}
 
 
+_TOKEN_RE = re.compile(r"[^\W_]+")
+
+
 def _tokens(text):
-    return set(re.findall(r"[^\W_]+", text.casefold()))
+    return set(_TOKEN_RE.findall(text.casefold()))
 
 
-def _passage(lines, sections, phrase, terms):
-    """Choose a passage by phrase, section matches, then local term density."""
+# Search ranks every entry on every call. These caches keep what depends only
+# on an entry's text, keyed by that text, so an unchanged document is not
+# re-tokenized, re-parsed or re-hashed by a long-lived server. Document text
+# comes from index._read_doc, which returns the same string object while the
+# file is unchanged, so the key's hash is computed once.
+@lru_cache(maxsize=4096)
+def _summary(path, title, body, status, is_doc):
+    """Per-entry facts every query needs: match text, tokens, digests, status."""
+    return {
+        "haystack": (path + " " + title + " " + body).casefold(),
+        "identity": frozenset(_tokens(path + " " + title)),
+        "tokens": frozenset(_tokens(body)),
+        "entry_digest": index._entry_digest(title, body, status),
+        "digest": _digest(body) if is_doc else None,
+        "declared": markdown.status(body) if is_doc else {},
+    }
+
+
+@lru_cache(maxsize=512)
+def _layout(body, is_doc):
+    """Lines, sections and per-line tokens, needed only for matching entries."""
+    lines = body.splitlines()
+    sections = _sections(lines) if is_doc else []
+    folded = tuple(line.casefold() for line in lines)
+    line_tokens = tuple(frozenset(_TOKEN_RE.findall(line)) for line in folded)
     starts = [(0, None)] if not sections or sections[0]["start_line"] != 1 else []
     starts.extend((section["start_line"] - 1, section["heading"]) for section in sections)
-    best = (-1, -1, -1, 0)
-    anchor = (0, None)
+    segments = []
     for pos, (start, heading) in enumerate(starts):
         end = starts[pos + 1][0] if pos + 1 < len(starts) else len(lines)
-        passage = lines[start:end]
-        if not passage:
-            continue
+        if end > start:
+            segments.append((start, end, heading, frozenset().union(*line_tokens[start:end]),
+                             frozenset(_tokens(heading or ""))))
+    headings = tuple(frozenset(_tokens(section["heading"])) for section in sections)
+    return lines, sections, folded, line_tokens, tuple(segments), headings
+
+
+def _passage(layout, phrase, terms):
+    """Choose a passage by phrase, section matches, then local term density."""
+    lines, _, folded, line_tokens, segments, _ = layout
+    best = (-1, -1, -1, 0)
+    anchor = (0, None)
+    for start, end, heading, passage_tokens, heading_tokens in segments:
         line = max(range(start, end), key=lambda i: (
-            phrase in lines[i].casefold(), len(terms & _tokens(lines[i])),
-            -len(lines[i]),
+            phrase in folded[i], len(terms & line_tokens[i]), -len(lines[i]),
         ))
-        heading_hits = len(terms & _tokens(heading or ""))
-        score = (phrase in lines[line].casefold(),
-                 len(terms & _tokens(" ".join(passage))) + 2 * heading_hits,
-                 len(terms & _tokens(lines[line])), -line)
+        score = (phrase in folded[line],
+                 len(terms & passage_tokens) + 2 * len(terms & heading_tokens),
+                 len(terms & line_tokens[line]), -line)
         if score > best:
             best, anchor = score, (line, heading)
     return anchor
@@ -257,24 +291,23 @@ def search(sync, query, *, kind=None, doc_kind=None, folder=None, recursive=True
     phrase = query.strip().casefold()
     for source_kind, path, title, body, record in entries:
         status = record.status if record else ""
-        current += stored.get((source_kind, path)) == index._entry_digest(title, body, status)
-        identity = _tokens(path + " " + title)
-        matched = terms & (identity | _tokens(body))
-        exact = phrase in (path + " " + title + " " + body).casefold()
+        summary = _summary(path, title, body, status, record is None)
+        current += stored.get((source_kind, path)) == summary["entry_digest"]
+        identity = summary["identity"]
+        matched = terms & (identity | summary["tokens"])
+        exact = phrase in summary["haystack"]
         lexical = exact or len(matched) >= (2 if len(terms) >= 4 else 1)
         semantic_match = semantic_matches.get((source_kind, path))
         if not lexical and semantic_match is None:
             continue
-        lines = body.splitlines()
-        sections = _sections(lines) if not record else []
-        line, section = _passage(lines, sections, phrase, matched)
+        layout = _layout(body, record is None)
+        lines, sections = layout[0], layout[1]
+        line, section = _passage(layout, phrase, matched)
         snippet = index._fallback_snippet(lines[line] if lines else "", sorted(matched))
-        heading_matches = max(
-            (len(matched & _tokens(section["heading"])) for section in sections), default=0,
-        )
+        heading_matches = max((len(matched & heading) for heading in layout[5]), default=0)
         score = (4 * len(matched) + 3 * len(matched & identity) + 2 * heading_matches + 5 * exact
                  if lexical else 0)
-        declared = markdown.status(body) if not record else {}
+        declared = dict(summary["declared"])
         if declared.get("inactive"):
             score *= index.INACTIVE_FACTOR
         hit = {"source_kind": source_kind, "source_ref": path, "title": title,
@@ -297,7 +330,7 @@ def search(sync, query, *, kind=None, doc_kind=None, folder=None, recursive=True
                        review_reason_codes=[item["reason"] for item in record.review_reasons])
         else:
             hit.update(doc_kind=index.classify_doc_kind(path), start_line=line + 1,
-                       section=section, digest=_digest(body), **declared)
+                       section=section, digest=summary["digest"], **declared)
             try:
                 hit["modified_at"] = _modified(sync.root / path)
             except OSError:

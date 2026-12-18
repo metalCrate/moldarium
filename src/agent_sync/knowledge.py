@@ -186,7 +186,9 @@ class _Derived:
                 config = _anchor_scan_config(root)
                 for arow in anchor_rows:
                     try:
-                        state = scanner.file_state(root, arow["path"], config)
+                        # Read-only freshness flag: an unchanged file keeps
+                        # its digest for the process (racy window applies).
+                        state = scanner.cached_file_state(root, arow["path"], config)
                     except OSError:
                         continue  # unreadable: keep the last state (D14)
                     if state is None or state.digest != arow["digest"]:

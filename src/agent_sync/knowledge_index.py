@@ -18,6 +18,7 @@ import hashlib
 import os
 import re
 import sqlite3
+import time
 from pathlib import Path
 
 from . import markdown
@@ -215,14 +216,42 @@ def _iter_docs(root: Path):
         if rel in seen:
             continue
         seen.add(rel)
-        try:
-            if path.resolve() != path:
-                continue
+        entry = _read_doc(path)
+        if entry is not None:
+            yield rel, entry[0] or path.name, entry[1]
+
+
+# Search scans every document on every call. A long-lived MCP server reuses a
+# file's decoded text and title while its size, mtime, file ID and type are
+# unchanged and it is older than the racy window (the scanner's rule).
+_RACY_NS = 2_000_000_000
+_DOC_CACHE: dict[str, tuple[tuple, int, tuple[str | None, str] | None]] = {}
+
+
+def _read_doc(path: Path) -> tuple[str | None, str] | None:
+    """Return ``(first H1 or None, text)``, or None if unreadable or a link."""
+    key = str(path)
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    signature = (st.st_size, st.st_mtime_ns, st.st_ino, st.st_mode)
+    cached = _DOC_CACHE.get(key)
+    if cached is not None and cached[0] == signature and st.st_mtime_ns <= cached[1] - _RACY_NS:
+        return cached[2]
+    read_at = time.time_ns()
+    try:
+        if path.resolve() != path:
+            entry = None
+        else:
             text = path.read_bytes().decode("utf-8-sig")
-        except (OSError, RuntimeError, UnicodeDecodeError):
-            continue
-        title = _first_h1(text) or path.name
-        yield rel, title, text
+            entry = (_first_h1(text), text)
+    except (OSError, RuntimeError, UnicodeDecodeError):
+        return None
+    if len(_DOC_CACHE) >= 8192:
+        _DOC_CACHE.clear()
+    _DOC_CACHE[key] = (signature, read_at, entry)
+    return entry
 
 
 def _collect_entries(sync, root: Path) -> dict:

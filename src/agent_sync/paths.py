@@ -44,8 +44,31 @@ def database_path(root: Path) -> Path:
             raise AgentSyncError("AGENT_SYNC_DB must be an absolute file path")
         return path
     root = Path(root).resolve()
-    main_root = _main_worktree_root(root)
+    key = (root, _git_marker(root))
+    main_root = _MAIN_ROOTS.get(key)
+    if main_root is None:
+        main_root = _main_worktree_root(root)
+        if len(_MAIN_ROOTS) >= 256:
+            _MAIN_ROOTS.clear()
+        _MAIN_ROOTS[key] = main_root
     return main_root / ".agent-sync" / "runtime" / "state.db"
+
+
+# Asking git costs a process start (~20 ms on Windows) on every database
+# open. The answer only changes when the nearest .git entry does, so it is
+# cached per process and keyed by that entry's path, type and mtime.
+_MAIN_ROOTS: dict[tuple, Path] = {}
+
+
+def _git_marker(root: Path) -> tuple | None:
+    for directory in (root, *root.parents):
+        marker = directory / ".git"
+        try:
+            info = marker.stat()
+        except OSError:
+            continue
+        return (str(marker), marker.is_dir(), info.st_mtime_ns)
+    return None
 
 
 def _main_worktree_root(root: Path) -> Path:

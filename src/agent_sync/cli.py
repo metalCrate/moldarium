@@ -9,7 +9,6 @@ import os
 import sqlite3
 import sys
 import time
-from importlib import resources
 from pathlib import Path
 
 from . import __version__
@@ -1452,6 +1451,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                     )
                 guide_md = sync.root.joinpath(*DOCS_GUIDE.split("/"))
                 if not guide_md.exists():
+                    from importlib import resources
+
                     guide_md.parent.mkdir(parents=True, exist_ok=True)
                     guide_md.write_text(
                         resources.files("agent_sync").joinpath("data", "docs_guide.md")
