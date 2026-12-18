@@ -170,6 +170,19 @@ def run_memory():
                 changed = search("basalt changed", folder="Docs")
                 checks.append(changed["coverage"]["missing_or_stale"] == 1)
                 checks.append(changed["hits"][0]["source_ref"] == "Docs/attack.md")
+            # D41: a superseded document with the same text ranks below its
+            # replacement and says what replaced it. "a-" sorts it first on ties.
+            policy = "obsidian cache eviction runs every 30 seconds"
+            (docs / "a-policy-old.md").write_text(
+                f"# Cache policy\n\nStatus: superseded by Docs/b-policy.md\n\n{policy}\n", encoding="utf-8")
+            (docs / "b-policy.md").write_text(
+                f"# Cache policy\n\nStatus: current\n\n{policy}\n", encoding="utf-8")
+            ranked = search("obsidian cache eviction", folder="Docs")["hits"]
+            checks.extend([
+                [h["source_ref"] for h in ranked] == ["Docs/b-policy.md", "Docs/a-policy-old.md"],
+                ranked[1].get("inactive") is True,
+                ranked[1].get("superseded_by") == "Docs/b-policy.md",
+            ])
             return {"corpus": corpus, "ok": all(checks + warnings), "relevant_hits": int("current" in hits),
                     "reference_relevant_hits": int("current" in reference_hits),
                     "misleading_hits": len(set(hits) - {"current"}),

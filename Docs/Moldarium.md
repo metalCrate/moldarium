@@ -196,6 +196,35 @@ tool, model, harness (MCP client), workspace, knowledge write and error
 class. Rows logged before this change lack the workspace, write and error
 fields.
 
+## Mark superseded documents
+
+Moldarium reads the status a document declares about itself (D41) and shows it
+as `doc_status` in search hits, `document_read` and `document_list`. Any of
+these forms works:
+
+- a `Status:` line under the title, such as `Status: superseded by Docs/Frames-v2.md`;
+- a YAML header with `status:` and optional `superseded_by:`;
+- the first line of a `## Status` section, as in ADRs.
+
+A status starting with `superseded`, `deprecated`, `obsolete`, `archived`,
+`historical`, `rejected`, `withdrawn`, `abandoned` or `replaced` marks the
+document `inactive`. It ranks lower in search and stays findable. Other
+wording is displayed only.
+
+`moldarium init` writes `Docs/WRITING-DOCS.md`, a guide to these conventions
+and to writing sections that read well on their own, and adds a line to a new
+`AGENTS.md` telling agents to read it before creating, replacing or
+restructuring a document. Neither file is overwritten. For an existing
+checkout, run `moldarium init` again to add the guide, then add this line to
+`AGENTS.md`:
+
+```markdown
+- Before creating, replacing or restructuring a document in `Docs/`, read
+  `Docs/WRITING-DOCS.md`.
+```
+
+Run `moldarium index` afterwards so the full-text index stores the statuses.
+
 ## Move project knowledge
 
 Run `moldarium knowledge export` in the source workspace. Copy its

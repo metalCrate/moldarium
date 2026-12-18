@@ -9,6 +9,7 @@ import os
 import sqlite3
 import sys
 import time
+from importlib import resources
 from pathlib import Path
 
 from . import __version__
@@ -50,6 +51,9 @@ Local commands for people and scripts:
    moldarium hub --serve
    moldarium mcp --config --project .
 """
+
+# Written by `moldarium init` when absent; AGENTS.md points agents to it (D41).
+DOCS_GUIDE = "Docs/WRITING-DOCS.md"
 
 GUIDE_TEXT = """\
 AgentSync guide for coding agents
@@ -1441,7 +1445,17 @@ def _dispatch(args: argparse.Namespace) -> int:
                         "  results, progress or status. Put the details in the docs or the commit; record only a\n"
                         "  decision, invariant, finding, failed attempt or procedure someone may revisit.\n"
                         "- Before starting a task, search Moldarium once for earlier decisions and failed\n"
-                        "  attempts on it. Use `rg` for exact lookups of identifiers or lines.\n",
+                        "  attempts on it. Use `rg` for exact lookups of identifiers or lines.\n"
+                        f"- Before creating, replacing or restructuring a document in `Docs/`, read\n"
+                        f"  `{DOCS_GUIDE}`.\n",
+                        encoding="utf-8",
+                    )
+                guide_md = sync.root.joinpath(*DOCS_GUIDE.split("/"))
+                if not guide_md.exists():
+                    guide_md.parent.mkdir(parents=True, exist_ok=True)
+                    guide_md.write_text(
+                        resources.files("agent_sync").joinpath("data", "docs_guide.md")
+                        .read_text(encoding="utf-8"),
                         encoding="utf-8",
                     )
                 template_md = sync.root / "Docs" / "Tasks" / "TEMPLATE.md"

@@ -20,6 +20,7 @@ import re
 import sqlite3
 from pathlib import Path
 
+from . import markdown
 from .errors import ValidationError
 
 # Ranking boosts (D34): accepted records and the authoritative documents are
@@ -28,6 +29,9 @@ from .errors import ValidationError
 _ACCEPTED_BOOST = 2.0
 _AUTH_DOC_BOOST = 1.5
 _AUTHORITATIVE_DOCS = ("Docs/Architecture.md", "AGENTS.md")
+# A document whose own status marks it superseded, deprecated and so on (D41)
+# keeps half its score: still findable, ranked below current guidance.
+INACTIVE_FACTOR = 0.5
 
 # FTS5 unicode61 splits on punctuation; \w+ keeps letters, digits and
 # underscore. Every token is quoted as a phrase so FTS5 operators (AND, OR,
@@ -60,7 +64,7 @@ def list_workspace_docs(root: Path) -> list[dict]:
     """Return workspace Markdown metadata without following escaping symlinks."""
     resolved_root = Path(root).resolve()
     docs: list[dict] = []
-    for rel, title, _ in _iter_docs(resolved_root):
+    for rel, title, text in _iter_docs(resolved_root):
         candidate = resolved_root / Path(rel)
         try:
             if candidate.resolve() != candidate:
@@ -71,6 +75,7 @@ def list_workspace_docs(root: Path) -> list[dict]:
             "path": rel,
             "title": title,
             "doc_kind": classify_doc_kind(rel),
+            **markdown.status(text),
         })
     return docs
 
@@ -137,6 +142,30 @@ def _record_body(record) -> str:
     if record.evidence:
         parts.append(" ".join(record.evidence))
     return "\n".join(parts)
+
+
+def _encode_doc_status(fields: dict) -> str:
+    """Store a document's declared status in ``indexed_docs.status``.
+
+    Display text, then the superseding path on a second line when named. The
+    inactive flag is derived again on read from the first word.
+    """
+    if not fields:
+        return ""
+    return fields["doc_status"] + ("\n" + fields["superseded_by"] if "superseded_by" in fields else "")
+
+
+def _decode_doc_status(stored: str | None) -> dict:
+    if not stored:
+        return {}
+    display, _, superseded = stored.partition("\n")
+    fields = {"doc_status": display}
+    if superseded:
+        fields["superseded_by"] = superseded
+    first = re.match(r"[a-z]+", display.casefold().lstrip("*_`'\" "))
+    if first and first.group(0) in markdown.INACTIVE_STATUSES:
+        fields["inactive"] = True
+    return fields
 
 
 def _first_h1(text: str) -> str | None:
@@ -212,10 +241,13 @@ def _collect_entries(sync, root: Path) -> dict:
             "digest": _entry_digest(record.id, body, record.status),
         }
     for rel, title, text in _iter_docs(root):
+        # The digest covers the text, which holds the status; keeping "" in it
+        # leaves existing indexes current. The stored status is compared
+        # separately so an older index picks statuses up on the next run.
         entries[("doc", rel)] = {
             "title": title,
             "body": text,
-            "status": "",
+            "status": _encode_doc_status(markdown.status(text)),
             "digest": _entry_digest(title, text, ""),
         }
     return entries
@@ -275,10 +307,12 @@ def _ensure_schema(conn: sqlite3.Connection, fts5: bool, rebuild: bool) -> None:
 def _sync_entries(conn: sqlite3.Connection, expected: dict, fts5: bool) -> dict:
     """Incremental update by digest; returns deterministic stats."""
     existing: dict[tuple[str, str], tuple[str, int]] = {}
+    stored_status: dict[tuple[str, str], str] = {}
     for row in conn.execute(
-        "SELECT source_kind, source_ref, digest, rowid FROM indexed_docs"
+        "SELECT source_kind, source_ref, digest, rowid, status FROM indexed_docs"
     ):
         existing[(row["source_kind"], row["source_ref"])] = (row["digest"], row["rowid"])
+        stored_status[(row["source_kind"], row["source_ref"])] = row["status"] or ""
 
     indexed = updated = unchanged = removed = 0
     conn.execute("BEGIN IMMEDIATE")
@@ -301,7 +335,7 @@ def _sync_entries(conn: sqlite3.Connection, expected: dict, fts5: bool) -> dict:
                 indexed += 1
             else:
                 old_digest, rowid = existing[key]
-                if old_digest != entry["digest"]:
+                if old_digest != entry["digest"] or stored_status[key] != entry["status"]:
                     conn.execute(
                         "UPDATE indexed_docs SET title=?, body=?, digest=?, status=?"
                         " WHERE source_kind=? AND source_ref=?",
@@ -447,9 +481,14 @@ def _fts_hits(conn: sqlite3.Connection, query: str, limit, kind,
     if match is None:
         return []
     auth_list = ", ".join("'" + d + "'" for d in _AUTHORITATIVE_DOCS)
+    inactive = " OR ".join(f"lower(ltrim(d.status, '*_`''\" ')) LIKE '{word}%'"
+                           for word in markdown.INACTIVE_STATUSES)
+    # Only records carry an "accepted" ranking status; a document that calls
+    # itself accepted (an ADR) is not boosted as an accepted record (D41).
     boost = (
         "(bm25(docs_fts) * CASE "
-        f"WHEN d.status='accepted' THEN {_ACCEPTED_BOOST} "
+        f"WHEN f.source_kind='record' AND d.status='accepted' THEN {_ACCEPTED_BOOST} "
+        f"WHEN f.source_kind='doc' AND ({inactive}) THEN {INACTIVE_FACTOR} "
         f"WHEN f.source_kind='doc' AND f.source_ref IN ({auth_list}) THEN {_AUTH_DOC_BOOST} "
         "ELSE 1.0 END)"
     )
@@ -487,6 +526,8 @@ def _fts_hits(conn: sqlite3.Connection, query: str, limit, kind,
             if doc_kind is not None and dk != doc_kind:
                 continue
             hit["doc_kind"] = dk
+            hit["status"] = ""
+            hit.update(_decode_doc_status(row["status"]))
         hits.append(hit)
         if limit is not None and len(hits) >= limit:
             break
@@ -551,6 +592,9 @@ def _fallback_hits(sync, root: Path, query: str, limit, kind, *, partial=False,
             score = -float(4 * len(matched) + 2 * identity_matches + statement_matches)
         else:
             score = -float(sum(haystack.count(term) for term in terms))
+        declared = markdown.status(body) if source_kind == "doc" else {}
+        if declared.get("inactive"):
+            score *= INACTIVE_FACTOR
         hit = {
             "source_kind": source_kind,
             "source_ref": source_ref,
@@ -562,6 +606,7 @@ def _fallback_hits(sync, root: Path, query: str, limit, kind, *, partial=False,
         }
         if dk is not None:
             hit["doc_kind"] = dk
+        hit.update(declared)
         hits.append(hit)
 
     effective_kind = "doc" if doc_kind is not None else kind
@@ -692,5 +737,6 @@ def search_current_records(
                 "title": hit["title"],
                 "doc_kind": hit.get("doc_kind", classify_doc_kind(hit["source_ref"])),
                 "snippet": hit["snippet"],
+                **{key: hit[key] for key in ("doc_status", "superseded_by", "inactive") if key in hit},
             })
     return cards[:limit]
