@@ -7,6 +7,7 @@ import re
 import sqlite3
 
 from . import knowledge_index as index
+from . import markdown
 from .errors import ValidationError
 from .models import KNOWLEDGE_CATEGORIES
 
@@ -70,11 +71,14 @@ def list_documents(root, *, folder=None, recursive=True, doc_kind=None, limit=30
 
 
 def _sections(lines):
-    headings = [(i, line.lstrip("# ").strip()) for i, line in enumerate(lines)
-                if re.match(r"^#{1,6}\s+\S", line)]
-    return [{"heading": title, "start_line": i + 1,
-             "end_line": headings[j + 1][0] if j + 1 < len(headings) else len(lines)}
-            for j, (i, title) in enumerate(headings)]
+    """Sections run to the next heading of the same or a higher level, so a
+    section read includes its subsections."""
+    found = markdown.headings(lines)
+    sections = []
+    for j, (i, level, title) in enumerate(found):
+        end = next((k for k, other, _ in found[j + 1:] if other <= level), len(lines))
+        sections.append({"heading": title, "level": level, "start_line": i + 1, "end_line": end})
+    return sections
 
 
 def read_document(root, source_ref, *, start_line=1, max_lines=40, section=None,
