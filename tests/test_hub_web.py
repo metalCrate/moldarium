@@ -1965,6 +1965,8 @@ def test_server_resolution_is_cached_across_polls(server, project_root, monkeypa
         return real(root)
 
     monkeypatch.setattr(paths, "_main_worktree_root", counting)
+    # Start without the process-wide git cache so the hub's own resolution shows.
+    monkeypatch.setattr(paths, "_MAIN_ROOTS", {})
     for _ in range(3):
         assert _json_request(server, "/api/overview")[0] == 200
         assert _json_request(

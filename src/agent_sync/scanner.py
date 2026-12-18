@@ -510,6 +510,39 @@ def scan(
     )
 
 
+_STATE_CACHE: dict[tuple, tuple[tuple, int, FileState]] = {}
+
+
+def cached_file_state(
+    root: Path, rel: str, config: ScanConfig = ScanConfig()
+) -> FileState | None:
+    """Like :func:`file_state`, but reuse this process's earlier digest.
+
+    For read-only freshness checks that hash the same files on every call.
+    A digest is reused only when size, mtime and file ID are unchanged and
+    the mtime is older than the hash by more than the racy window, the
+    scan's own rule. Writes (new anchors) use :func:`file_state`.
+    """
+    full = Path(root) / rel
+    try:
+        st = full.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if not stat_module.S_ISREG(st.st_mode):
+        return None
+    key = (str(full), config.max_hash_bytes)
+    signature = (st.st_size, st.st_mtime_ns, st.st_ino)
+    cached = _STATE_CACHE.get(key)
+    if cached is not None and cached[0] == signature and st.st_mtime_ns <= cached[1] - _RACY_NS:
+        return cached[2]
+    hashed_at = time.time_ns()
+    state = _hash_state(full, st.st_size, st.st_mtime_ns, config)
+    if len(_STATE_CACHE) >= 8192:
+        _STATE_CACHE.clear()
+    _STATE_CACHE[key] = (signature, hashed_at, state)
+    return state
+
+
 def file_state(
     root: Path, rel: str, config: ScanConfig = ScanConfig()
 ) -> FileState | None:
