@@ -16,13 +16,13 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import sqlite3
 from typing import Any, Callable
 import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import markdown
 from .errors import UsageError, ValidationError
 from .knowledge_index import _iter_docs, index_path
 
@@ -33,7 +33,6 @@ DEFAULT_MODELS = {
     "hf-api": "BAAI/bge-small-en-v1.5",
 }
 DEFAULT_LOOPBACK_ENDPOINT = "http://127.0.0.1:11434/api/embed"
-_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+)$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -71,36 +70,67 @@ def _chunk_digest(text: str) -> str:
 
 def chunk_markdown(title: str, text: str, *, max_chars: int = 1500) -> list[tuple[str, str, str]]:
     """Split Markdown into ``(chunk_id, heading, chunk_text)`` tuples."""
-    sections: list[tuple[str, list[str]]] = []
-    current_heading = title or "Document"
-    current_lines: list[str] = []
-
-    for line in text.splitlines():
-        match = _HEADING_RE.match(line.strip())
-        if match and len(match.group(1)) <= 2:
-            if current_lines:
-                sections.append((current_heading, current_lines))
-            current_heading = match.group(2).strip()
-            current_lines = [line]
-        else:
-            current_lines.append(line)
-    if current_lines or not sections:
-        sections.append((current_heading, current_lines))
+    lines = text.splitlines()
+    breaks = [i for i, level, _ in markdown.headings(lines) if level <= 2]
+    titles = {i: t for i, level, t in markdown.headings(lines) if level <= 2}
+    starts = ([0] if not breaks or breaks[0] != 0 else []) + breaks
+    sections = [(titles.get(start, title or "Document"), lines[start:end])
+                for start, end in zip(starts, starts[1:] + [len(lines)])]
 
     chunks: list[tuple[str, str, str]] = []
     idx = 0
-    for heading, lines in sections:
-        body = "\n".join(lines).strip()
-        if not body:
-            continue
+    for heading, section_lines in sections:
         prefix = f"{title} — {heading}\n" if heading != title else f"{title}\n"
-        for start in range(0, len(body), max_chars):
-            piece = prefix + body[start:start + max_chars]
-            chunks.append((str(idx), heading, piece))
+        for body in _split_section(section_lines, max_chars):
+            chunks.append((str(idx), heading, prefix + body))
             idx += 1
     if not chunks:
         chunks.append(("0", title or "Document", title or "Document"))
     return chunks
+
+
+def _split_section(lines: list[str], max_chars: int) -> list[str]:
+    """Split a section into pieces of at most ``max_chars`` characters.
+
+    Cuts prefer a blank line outside code fences, then any line boundary
+    outside a fence, then any line boundary. Only a single line longer than
+    ``max_chars`` is cut mid-line. Every piece is verbatim document text, so
+    a semantic hit can be located in the source again.
+    """
+    fenced = markdown.fenced_lines(lines)
+    ends = [0]
+    for line in lines:
+        ends.append(ends[-1] + len(line) + 1)
+
+    def size(a: int, b: int) -> int:
+        return ends[b] - ends[a] - 1
+
+    def paragraph(k: int) -> bool:
+        return not lines[k - 1].strip() and not fenced[k - 1]
+
+    def outside(k: int) -> bool:
+        return k >= len(lines) or not (fenced[k - 1] and fenced[k])
+
+    pieces: list[str] = []
+    start, n = 0, len(lines)
+    while start < n:
+        if size(start, n) <= max_chars:
+            pieces.append("\n".join(lines[start:n]))
+            break
+        fits = [k for k in range(start + 1, n + 1) if size(start, k) <= max_chars]
+        cut = next((k for k in reversed(fits) if paragraph(k) and size(start, k) >= max_chars // 3), None)
+        if cut is None:
+            cut = next((k for k in reversed(fits) if outside(k)), None)
+        if cut is None and fits:
+            cut = fits[-1]
+        if cut is None:
+            line = lines[start]
+            pieces.extend(line[i:i + max_chars] for i in range(0, len(line), max_chars))
+            start += 1
+            continue
+        pieces.append("\n".join(lines[start:cut]))
+        start = cut
+    return [piece.strip() for piece in pieces if piece.strip()]
 
 
 def _collect_chunks(sync, root: Path) -> list[dict[str, str]]:

@@ -846,7 +846,9 @@ _READ_TOOLS = (
         "workspace": _WORKSPACE_SELECTOR, "source_ref": {"type": "string"},
         "start_line": {"type": "integer", "minimum": 1, "maximum": 2**31 - 1},
         "max_lines": {"type": "integer", "minimum": 1, "maximum": 100},
-        "section": {"type": "string"}, "outline": {"type": "boolean"},
+        "section": {"type": "string", "description":
+                    "Heading to read, including its subsections. A repeated heading needs start_line."},
+        "outline": {"type": "boolean"},
         "expected_digest": {"type": "string"},
     }, ("source_ref",)),
     _bookkeeping_tool("project_status", "Read the project revision and session counts.", {}),
