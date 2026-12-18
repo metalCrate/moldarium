@@ -932,7 +932,12 @@ _WRITE_TOOLS = (
         ("session_id", "event_id"), write=True,
     ),
     _bookkeeping_tool(
-        "knowledge_put", "Create or revise an agent-authored knowledge record.",
+        "knowledge_put", (
+            "Create or revise an agent-authored knowledge record: a decision, invariant, "
+            "finding, failed attempt or procedure that someone may revisit. Do not record "
+            "what Git or committed docs already hold, such as what a commit changed, test "
+            "results or progress; cite those docs in files instead."
+        ),
         {
             "session_id": _SESSION_ID,
             "record": {

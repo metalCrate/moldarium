@@ -1436,7 +1436,12 @@ def _dispatch(args: argparse.Namespace) -> int:
                         "- Record durable decisions, constraints, and non-obvious findings as `proposed` or `observed`\n"
                         "  via `moldarium knowledge put` (with `files` listed) or a `## Knowledge to record` section\n"
                         "  in handoffs (`moldarium knowledge promote <HANDOFF> --apply --as-user`\n"
-                        "  or `--session ID`).\n",
+                        "  or `--session ID`).\n"
+                        "- Do not record what Git or committed docs already hold: what a commit changed, test\n"
+                        "  results, progress or status. Put the details in the docs or the commit; record only a\n"
+                        "  decision, invariant, finding, failed attempt or procedure someone may revisit.\n"
+                        "- Before starting a task, search Moldarium once for earlier decisions and failed\n"
+                        "  attempts on it. Use `rg` for exact lookups of identifiers or lines.\n",
                         encoding="utf-8",
                     )
                 template_md = sync.root / "Docs" / "Tasks" / "TEMPLATE.md"

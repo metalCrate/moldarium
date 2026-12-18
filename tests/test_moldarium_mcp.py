@@ -805,6 +805,8 @@ def test_telemetry_logs_all_tools_and_gathers_summary(tmp_path, monkeypatch):
     by_tool = {row["tool_name"]: row for row in summary["mcp"]["by_tool"]}
     assert set(by_tool) == {"knowledge_search", "knowledge_get", "context", "project_status"}
     assert by_tool["knowledge_search"]["ok_calls"] == 1
+    get = by_tool["knowledge_get"]
+    assert get["avg_tokens"] > 0 and get["max_tokens"] >= get["avg_tokens"]
     by_model = {(row["caller_model"], row["caller_model_version"]): row for row in summary["mcp"]["by_model"]}
     assert ("Claude", "5.5 Haiku") in by_model
     assert ("GPT", "6.2 Astra") in by_model
