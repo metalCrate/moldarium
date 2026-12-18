@@ -136,13 +136,13 @@ complete. Disable registration to stop discovery. After moving a workspace,
 Moldarium announces the new path the next time it opens the workspace, and
 you can remove the stale path from the registry.
 
-### Measure search usage
+### Measure MCP usage
 
-Moldarium logs calls to `search_registered_projects` and `knowledge_search`
-(including query text) by default, across bound and unbound servers. Other
-MCP tools are not logged. Set
-`MOLDARIUM_SEARCH_TELEMETRY=metrics` to collect query length in place of
-text, or `MOLDARIUM_SEARCH_TELEMETRY=off` to disable logging. Unrecognized
+Moldarium logs every MCP tool call by default, across bound and unbound
+servers, including blocking waits and calls rejected for invalid arguments.
+For `search_registered_projects` and `knowledge_search` it also keeps the
+query text. Set `MOLDARIUM_SEARCH_TELEMETRY=metrics` to collect query length
+in place of text, or `MOLDARIUM_SEARCH_TELEMETRY=off` to disable logging. Unrecognized
 values also disable logging. For Codex, set the override in the server
 configuration and reconnect. Use your actual registration name if it differs.
 Generated Codex registrations forward the shell setting through `env_vars`.
@@ -157,9 +157,18 @@ Callers can pass `caller_type` as `agent`, `human`, or `automation`.
 Unattributed calls are `unknown`. The client name and version come from MCP
 initialization when the client supplies them. These values are self-reported.
 
-Each row includes UTC time, MCP server mode, requested limit, elapsed
-milliseconds, outcome, and counts for hits, research hits, hits from other
-workspaces, workspaces searched, and workspaces unavailable.
+Each row includes UTC time, tool, MCP server mode, the self-reported caller
+model, requested limit, elapsed milliseconds and outcome. Search rows add
+counts for hits, research hits, hits from other workspaces, workspaces
+searched and workspaces unavailable, and `query_kind` records a category
+filter such as `category:procedure`. `workspace_id` is an opaque hash of the
+workspace root, the same ID search results report, so usage can be grouped
+by workspace without storing the path. `knowledge_put` rows record the
+written record's `record_category` and `record_status`, never its text. A
+failed call records `error_class`: the exception type and, for invalid
+input, the field name, never the message. The store keeps the newest
+200,000 rows; set `MOLDARIUM_TELEMETRY_MAX_ROWS` (at least 100) to change
+that.
 `response_bytes` counts the UTF-8 bytes of one copy of the tool's text
 payload. `estimated_returned_tokens` is one token per four bytes, rounded
 up. The actual model token count depends on the client and tokenizer.
@@ -176,12 +185,16 @@ GROUP BY caller_type, outcome;
 ```
 
 The telemetry store is separate from the workspaces' databases and stores
-no result bodies, source paths, project paths, or session IDs. Query text
+no result bodies, record text, error messages, source paths, project paths,
+or session IDs. Query text
 can contain sensitive information. To stop logging, set the override to
 `off` and restart the MCP server. Close logging servers before removing the telemetry database.
 On POSIX, the server restricts the telemetry file to its owner before writing.
-If the store is unavailable, the search still returns its result and the
-server writes a diagnostic to stderr.
+If the store is unavailable, the call still returns its result and the
+server writes a diagnostic to stderr. `moldarium ui` shows the totals by
+tool, model, harness (MCP client), workspace, knowledge write and error
+class. Rows logged before this change lack the workspace, write and error
+fields.
 
 ## Move project knowledge
 

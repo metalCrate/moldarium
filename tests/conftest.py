@@ -89,3 +89,10 @@ def _hooks_speak(monkeypatch):
     Tests of the silent default delete AGENT_SYNC_INJECT_CONTEXT themselves."""
     monkeypatch.setenv("AGENT_SYNC_INJECT_CONTEXT", "1")
     monkeypatch.delenv("AGENT_SYNC_DELEGATED", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_telemetry(monkeypatch):
+    """Never write MCP usage rows into the developer's real ~/.moldarium.
+    Telemetry tests set MOLDARIUM_SEARCH_TELEMETRY and an isolated HOME."""
+    monkeypatch.setenv("MOLDARIUM_SEARCH_TELEMETRY", "off")

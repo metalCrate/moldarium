@@ -610,9 +610,11 @@ def test_search_telemetry_separates_calls_from_project_state(tmp_path, monkeypat
             "SELECT * FROM search_calls WHERE tool_name = ? ORDER BY call_id",
             (_st.TOOL_NAME,),
         ).fetchall()
-        all_rows = conn.execute("SELECT tool_name FROM search_calls ORDER BY call_id").fetchall()
-        assert all(row["tool_name"] == "search_registered_projects" for row in all_rows)
-        assert not any(row["tool_name"] == "project_status" for row in all_rows)
+        all_rows = conn.execute("SELECT * FROM search_calls ORDER BY call_id").fetchall()
+        status, = [row for row in all_rows if row["tool_name"] == "project_status"]
+        # Non-search tools are logged as metrics only: no query text, no path.
+        assert status["query_text"] is None and status["project_path"] is None
+        assert status["workspace_id"] == _st.workspace_id(str(root))
     expected_size = len(reply["result"]["content"][0]["text"].encode("utf-8"))
     assert success["tool_name"] == "search_registered_projects"
     assert success["server_mode"] == "bound"
@@ -775,7 +777,7 @@ def test_knowledge_search_classifies_and_filters_doc_kinds(tmp_path):
         ]
 
 
-def test_telemetry_logs_only_search_tools_and_gathers_summary(tmp_path, monkeypatch):
+def test_telemetry_logs_all_tools_and_gathers_summary(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
     monkeypatch.setenv("MOLDARIUM_SEARCH_TELEMETRY", "queries")
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -801,21 +803,58 @@ def test_telemetry_logs_only_search_tools_and_gathers_summary(tmp_path, monkeypa
 
     summary = _st.gather_telemetry()
     by_tool = {row["tool_name"]: row for row in summary["mcp"]["by_tool"]}
-    assert set(by_tool) == {"knowledge_search"}
+    assert set(by_tool) == {"knowledge_search", "knowledge_get", "context", "project_status"}
     assert by_tool["knowledge_search"]["ok_calls"] == 1
     by_model = {(row["caller_model"], row["caller_model_version"]): row for row in summary["mcp"]["by_model"]}
     assert ("Claude", "5.5 Haiku") in by_model
-    assert ("GPT", "6.2 Astra") not in by_model
+    assert ("GPT", "6.2 Astra") in by_model
+    workspace, = summary["mcp"]["by_workspace"]
+    assert (workspace["name"], workspace["calls"]) == ("proj", 4)
+    assert summary["mcp"]["by_client"] and summary["mcp"]["first_recorded_at"]
     assert summary["workspaces"][0]["name"] == "proj"
     assert summary["workspaces"][0]["records_total"] == 1
     database = tmp_path / ".moldarium" / "search-telemetry.db"
     with sqlite3.connect(database) as conn:
-        rows = conn.execute("SELECT tool_name FROM search_calls").fetchall()
-        assert rows == [("knowledge_search",)]
-        recent = conn.execute(
-            "SELECT query_text, project_path, session_id FROM search_calls"
-        ).fetchone()
-        assert recent == ("Telemetry", None, None)
+        rows = conn.execute(
+            "SELECT tool_name, query_text, project_path, session_id FROM search_calls "
+            "ORDER BY call_id").fetchall()
+    # Query text only for searches; paths and session IDs never.
+    assert rows == [("knowledge_search", "Telemetry", None, None),
+                    ("knowledge_get", None, None, None),
+                    ("context", None, None, None),
+                    ("project_status", None, None, None)]
+
+
+def test_telemetry_prunes_oldest_rows(tmp_path, monkeypatch):
+    from agent_sync import search_telemetry as _st
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv(_st.MAX_ROWS_ENV, "100")
+    result = {"content": [{"type": "text", "text": "{}"}], "isError": False}
+    for _ in range(105):
+        _st.record_call("metrics", tool_name="project_status", arguments={}, result=result,
+                        invalid_message=None, duration_ms=1.0, client_info={}, bound=True)
+    with sqlite3.connect(tmp_path / ".moldarium" / "search-telemetry.db") as conn:
+        count, low = conn.execute("SELECT COUNT(*), MIN(call_id) FROM search_calls").fetchone()
+    assert (count, low) == (100, 6)
+
+
+def test_blocking_wait_is_logged(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
+    monkeypatch.setenv("MOLDARIUM_SEARCH_TELEMETRY", "metrics")
+    monkeypatch.setenv("AGENT_SYNC_LEGACY_DELEGATION", "1")
+    root = tmp_path / "proj"
+    AgentSync.init(root).close()
+    _rpc("agent_sync", [],
+         _call("wait", project=str(root), delegation="missing", timeout_seconds=1),
+         _call("wait", project=str(root), timeout_seconds=0), cwd=root)
+    with sqlite3.connect(tmp_path / ".moldarium" / "search-telemetry.db") as conn:
+        rows = conn.execute(
+            "SELECT tool_name, outcome, error_class FROM search_calls ORDER BY call_id").fetchall()
+    assert sorted(row[1] for row in rows) == ["error", "invalid_params"]
+    assert {row[0] for row in rows} == {"wait"}
+    assert all(row[2] for row in rows)
 
 
 def test_telemetry_migrates_legacy_db_with_unk_model(tmp_path, monkeypatch):

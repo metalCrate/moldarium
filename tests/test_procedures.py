@@ -157,6 +157,8 @@ def test_search_telemetry_records_category_filter(tmp_path, monkeypatch):
 
     monkeypatch.delenv("AGENT_SYNC_DB", raising=False)
     monkeypatch.setenv("MOLDARIUM_SEARCH_TELEMETRY", "metrics")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     root = tmp_path / "proj"
     with AgentSync.init(root) as store:
         store.put_knowledge(procedure(files=[]), expected_revision=0, author_kind="user")
@@ -166,6 +168,18 @@ def test_search_telemetry_records_category_filter(tmp_path, monkeypatch):
                   record=procedure(id="other.proc", files=[])),
          cwd=root)
     with sqlite3.connect(tmp_path / ".moldarium" / "search-telemetry.db") as conn:
-        rows = conn.execute("SELECT tool_name, query_kind, query_text FROM search_calls").fetchall()
-    # Searches are logged with their category filter; writes are not logged.
-    assert rows == [("knowledge_search", "category:procedure", None)]
+        rows = conn.execute(
+            "SELECT tool_name, query_kind, query_text, record_category, record_status, "
+            "error_class, outcome FROM search_calls ORDER BY call_id").fetchall()
+    search_row, put_row = rows
+    assert search_row == ("knowledge_search", "category:procedure", None, None, None, None, "ok")
+    # A write records category and status, never the statement; a failed
+    # write records a content-free error class.
+    assert put_row[:5] == ("knowledge_put", None, None, "procedure", "proposed")
+    assert put_row[6] == "error" and put_row[5].startswith(("ValidationError", "AgentSyncError",
+                                                             "UsageError", "NotFoundError"))
+    from agent_sync import search_telemetry
+    summary = search_telemetry.gather_telemetry(include_workspaces=False)
+    assert summary["mcp"]["by_write"] == [
+        {"record_category": "procedure", "record_status": "proposed", "calls": 1, "ok_calls": 0}]
+    assert summary["mcp"]["by_error"][0]["tool_name"] == "knowledge_put"

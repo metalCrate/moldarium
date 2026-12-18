@@ -14,6 +14,7 @@ from copy import deepcopy
 import json
 import math
 import os
+import re
 import shlex
 import sqlite3
 import sys
@@ -290,7 +291,6 @@ def _build_tools(max_wait: int) -> tuple:
 TOOLS = _build_tools(MAX_WAIT)
 _SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
 # Local usage telemetry is limited to the search tools.
-TELEMETRY_TOOLS = frozenset({search_telemetry.TOOL_NAME, "knowledge_search"})
 
 _WAIT_NOTES = {
     "finished": (
@@ -1481,9 +1481,19 @@ _HANDLERS = {
 }
 
 
+def _error_class(exc: BaseException) -> str:
+    """A short, content-free label for telemetry: the exception type, plus the
+    offending field for validation errors (never the message)."""
+    field = getattr(exc, "field", None)
+    label = type(exc).__name__
+    if isinstance(field, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{0,40}", field):
+        label += ":" + field
+    return label
+
+
 def _call_tool(
     name: str, arguments: dict, cancelled: threading.Event, *, structured: bool = False,
-    enabled=frozenset(),
+    enabled=frozenset(), meta: dict | None = None,
 ) -> dict:
     """A tools/call result. A failure is a result with isError, on one line."""
     try:
@@ -1503,6 +1513,8 @@ def _call_tool(
     except _Cancelled:
         raise
     except Exception as exc:  # AgentSync, OS and sqlite errors, and the rest
+        if meta is not None:
+            meta["error_class"] = _error_class(exc)
         text = " ".join(str(exc).splitlines()) or type(exc).__name__
         if structured and isinstance(exc, (AgentSyncError, sqlite3.Error)):
             text = text.replace("'agent-sync init'", "'moldarium init'")
@@ -1663,16 +1675,12 @@ class _Server:
     def _tools_call(self, request_id, params: dict) -> None:
         name = params.get("name")
         arguments = params.get("arguments", {})
-        # Only search tools are logged (allowlist).
+        # Every tool is logged as metrics while telemetry is on (search_telemetry).
         if not isinstance(name, str) or name not in self._schemas:
             self._error(request_id, INVALID_PARAMS, f"unknown tool: {name!r}")
             return
         blocking = name in {"wait", "review_wait", "agent_wait"}
-        if (
-            not blocking
-            and self._search_log_mode is not None
-            and name in TELEMETRY_TOOLS
-        ):
+        if not blocking and self._search_log_mode is not None:
             self._logged_call(request_id, name, arguments, self._search_log_mode)
             return
         if not isinstance(arguments, dict):
@@ -1681,6 +1689,13 @@ class _Server:
         problem = _check_arguments(self._schemas[name], arguments)
         if problem:
             self._error(request_id, INVALID_PARAMS, problem)
+            if self._search_log_mode is not None:
+                search_telemetry.record_call(
+                    self._search_log_mode, tool_name=name, arguments=arguments, result=None,
+                    invalid_message=problem, duration_ms=0.0, client_info=self._client_info,
+                    bound=self._project is not None,
+                    server_mode=None if self._moldarium else "agent-sync",
+                )
             return
         if self._project is not None:
             arguments = {**arguments, "project": str(self._project)}
@@ -1703,6 +1718,7 @@ class _Server:
 
     def _logged_call(self, request_id, name: str, arguments, logging_mode: str) -> None:
         start = perf_counter()
+        meta: dict = {}
         if isinstance(arguments, dict):
             problem = _check_arguments(self._schemas[name], arguments)
         else:
@@ -1715,28 +1731,41 @@ class _Server:
             if self._project is not None:
                 arguments = {**arguments, "project": str(self._project)}
             result = _call_tool(name, arguments, threading.Event(), structured=self._moldarium,
-                                enabled=self._memory_features)
+                                enabled=self._memory_features, meta=meta)
             self._reply(request_id, result)
         search_telemetry.record_call(
             logging_mode, tool_name=name, arguments=arguments, result=result,
             invalid_message=problem, duration_ms=(perf_counter() - start) * 1000,
             client_info=self._client_info, bound=self._project is not None,
             server_mode=None if self._moldarium else "agent-sync",
+            error_class=meta.get("error_class"),
         )
 
     def _run_wait(self, request_id, name: str, arguments: dict, cancelled) -> None:
+        meta: dict = {}
+        start = perf_counter()
+        result = None
         try:
-            start = perf_counter()
-            result = _call_tool(name, arguments, cancelled, structured=self._moldarium)
+            result = _call_tool(name, arguments, cancelled, structured=self._moldarium,
+                                enabled=self._memory_features, meta=meta)
             # A cancelled request gets no response.
             if not cancelled.is_set():
                 self._reply(request_id, result)
         except _Cancelled:
-            pass
+            meta["error_class"] = "cancelled"
         except _Disconnected as exc:
             print(f"agent-sync mcp: cannot reply: {exc}", file=sys.stderr)
         finally:
             self._waits.pop(request_id, None)
+            if self._search_log_mode is not None and isinstance(arguments, dict):
+                search_telemetry.record_call(
+                    self._search_log_mode, tool_name=name, arguments=arguments,
+                    result=result or {"content": [{"type": "text", "text": ""}], "isError": True},
+                    invalid_message=None, duration_ms=(perf_counter() - start) * 1000,
+                    client_info=self._client_info, bound=self._project is not None,
+                    server_mode=None if self._moldarium else "agent-sync",
+                    error_class=meta.get("error_class"),
+                )
 
     def _cancel(self, request_id) -> None:
         if _valid_id(request_id):

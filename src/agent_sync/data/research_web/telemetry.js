@@ -94,7 +94,7 @@ async function loadTelemetry() {
     renderKpis(data);
     renderTable(
       el("tools-table"),
-      ["Tool", "Calls", "OK", "Empty", "Errors", "Hit Rate", "Avg ms", "Est. Tokens"],
+      ["Tool", "Calls", "OK", "Empty", "Errors", "OK %", "Avg ms", "Est. Tokens"],
       data.mcp.by_tool.map(r => {
         const rate = r.calls ? `${Math.round(((r.ok_calls || 0) / r.calls) * 100)}%` : "0%";
         return [r.tool_name, r.calls, r.ok_calls, r.empty_calls, r.error_calls, rate, r.avg_ms, r.total_tokens];
@@ -110,6 +110,38 @@ async function loadTelemetry() {
         return [r.caller_model || "unk", r.caller_model_version || "—", r.calls, r.ok_calls, rate, r.avg_ms, r.total_tokens];
       }),
       new Set([2, 3, 4, 5, 6])
+    );
+
+    const seen = r => String(r.last_seen || "").replace("T", " ").slice(0, 16);
+    renderTable(
+      el("clients-table"),
+      ["Harness (MCP client)", "Server", "Calls", "Errors", "Last seen (UTC)"],
+      (data.mcp.by_client || []).map(r => [r.client_name, r.server_mode, r.calls, r.error_calls, seen(r)]),
+      new Set([2, 3])
+    );
+
+    renderTable(
+      el("usage-workspaces-table"),
+      ["Workspace", "Calls", "Errors", "Writes", "Last seen (UTC)"],
+      (data.mcp.by_workspace || []).map(r => [
+        r.name || `unregistered (${String(r.workspace_id).slice(3, 11)})`,
+        r.calls, r.error_calls, r.writes, seen(r),
+      ]),
+      new Set([1, 2, 3])
+    );
+
+    renderTable(
+      el("writes-table"),
+      ["Category", "Status", "Attempts", "Written"],
+      (data.mcp.by_write || []).map(r => [r.record_category, r.record_status || "—", r.calls, r.ok_calls]),
+      new Set([2, 3])
+    );
+
+    renderTable(
+      el("errors-table"),
+      ["Tool", "Error class", "Calls", "Last seen (UTC)"],
+      (data.mcp.by_error || []).map(r => [r.tool_name, r.error_class, r.calls, seen(r)]),
+      new Set([2])
     );
 
     renderTable(
@@ -135,7 +167,7 @@ async function loadTelemetry() {
 
     renderTable(
       el("recent-table"),
-      ["Time (UTC)", "Tool", "Model", "Mode", "Outcome", "Kind", "Hits", "Tokens", "ms", "Query / Project"],
+      ["Time (UTC)", "Tool", "Model", "Mode", "Outcome", "Kind", "Hits", "Tokens", "ms", "Query / Error / Category"],
       data.mcp.recent_calls.map(c => {
         const modelLabel = c.caller_model_version
           ? `${c.caller_model} ${c.caller_model_version}`
@@ -150,13 +182,15 @@ async function loadTelemetry() {
           c.hit_count == null ? "—" : c.hit_count,
           c.estimated_returned_tokens,
           c.duration_ms,
-          c.query_text || c.project_path || "—",
+          c.query_text || c.error_class || c.record_category || "—",
         ];
       }),
       new Set([6, 7, 8])
     );
 
-    msg.textContent = `Telemetry DB: ${data.mcp.db_path}`;
+    const since = data.mcp.first_recorded_at
+      ? ` · since ${String(data.mcp.first_recorded_at).slice(0, 10)}` : "";
+    msg.textContent = `Telemetry DB: ${data.mcp.db_path}${since}. Older rows may lack workspace, write and error fields.`;
   } catch (error) {
     msg.textContent = error.message;
   } finally {
