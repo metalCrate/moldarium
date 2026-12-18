@@ -153,6 +153,7 @@ def test_review_persists_handoff_from_assigned_commit(tmp_path, monkeypatch):
     fake.write_text(
         "import pathlib, sys\n"
         "assert '--no-tools' in sys.argv and '--no-mcp' in sys.argv\n"
+        "assert 'Challenge unnecessary extensions' in sys.argv[-1]\n"
         "assert sys.argv[sys.argv.index('--model') + 1] == "
         "'openrouter/deepseek/deepseek-v4.1-flash-1214'\n"
         "assert '+committed evidence' in pathlib.Path('evidence.txt').read_text()\n"

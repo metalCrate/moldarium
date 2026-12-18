@@ -146,7 +146,13 @@ def test_init_writes_guide_and_points_agents_to_it(tmp_path, cli_env):
     init()
     guide = root / "Docs" / "WRITING-DOCS.md"
     assert "superseded by" in guide.read_text(encoding="utf-8")
-    assert "Docs/WRITING-DOCS.md" in (root / "AGENTS.md").read_text(encoding="utf-8")
+    agents = root / "AGENTS.md"
+    instructions = agents.read_text(encoding="utf-8")
+    assert "Docs/WRITING-DOCS.md" in instructions
+    assert "After five consecutive batches" in instructions
+    assert "explicit user approval" in instructions
+    agents.write_text("# Local instructions\n", encoding="utf-8")
     guide.write_text("# Local guide\n", encoding="utf-8")
     init()
+    assert agents.read_text(encoding="utf-8") == "# Local instructions\n"
     assert guide.read_text(encoding="utf-8") == "# Local guide\n"

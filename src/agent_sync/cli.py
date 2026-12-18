@@ -54,6 +54,24 @@ Local commands for people and scripts:
 # Written by `moldarium init` when absent; AGENTS.md points agents to it (D41).
 DOCS_GUIDE = "Docs/WRITING-DOCS.md"
 
+SCOPE_GUIDE = """\
+## Scope preservation
+
+- Before each implementation batch, cite the approved objective and acceptance criterion.
+  Describe the observable gap, why the change is necessary, how to verify it and when to stop.
+- If omitting a change still satisfies all approved criteria, defer it. Record optional
+  improvements as proposals in the handoff. Get explicit user approval before expanding
+  scope or changing acceptance criteria. Prioritize outstanding blockers.
+- In the handoff, record the consecutive batch count for this objective and what changed
+  against the criterion, with evidence. Carry the count across sessions.
+- After five consecutive batches on one objective, pause further work on it for independent
+  scope review. Give the reviewer the original requirements, approved amendments and
+  cumulative diff. Record the decision to continue, close, defer, redirect or escalate
+  and any remaining blocker. Start a new count only after explicit clearance to continue.
+- Reviewers should challenge unnecessary extensions even when tests pass. Technical
+  approval alone does not authorize another batch.
+"""
+
 GUIDE_TEXT = """\
 AgentSync guide for coding agents
 =================================
@@ -1446,7 +1464,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                         "- Before starting a task, search Moldarium once for earlier decisions and failed\n"
                         "  attempts on it. Use `rg` for exact lookups of identifiers or lines.\n"
                         f"- Before creating, replacing or restructuring a document in `Docs/`, read\n"
-                        f"  `{DOCS_GUIDE}`.\n",
+                        f"  `{DOCS_GUIDE}`.\n\n"
+                        f"{SCOPE_GUIDE}",
                         encoding="utf-8",
                     )
                 guide_md = sync.root.joinpath(*DOCS_GUIDE.split("/"))

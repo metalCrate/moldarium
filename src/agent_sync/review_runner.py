@@ -329,6 +329,10 @@ def start(project, request, base, thinking, context, *, prior=None, evidence="",
         run,
         evidence_text,
         "Perform an investigative, adversarial review of the supplied Git diff and related specs/contracts. "
+        "Compare changes with the original approved objective, acceptance criteria and approved amendments "
+        "where available. Challenge unnecessary extensions even when tests pass. Flag scope expansion "
+        "with evidence and keep optional improvements as proposals. State any missing scope evidence. "
+        "Technical approval alone does not authorize another batch. "
         "Actively hunt for bugs, order-dependent or missing input validation, cross-file unit/field inconsistencies, "
         "dead or unwired helpers, divergence from referenced specs/contracts, and faulty or misleading test fixtures "
         "(verify what tests actually assert rather than trusting test names). "

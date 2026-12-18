@@ -40,6 +40,18 @@ Use `moldarium knowledge promote PATH` to review handoff drafts, then add `--app
 
 The Web UI hides model-predicted conflicts by default. To try them, start the Web UI with `MOLDARIUM_EXPERIMENTAL_NLI=1` in its environment. Treat the results as candidates for manual comparison. The check uses locally cached model files only and writes a local cache; downloading a model requires explicit CLI opt-in.
 
+## Scope preservation for existing projects
+
+`moldarium init` adds scope guidance when creating `AGENTS.md` and preserves existing files.
+For an existing file, merge the [Scope preservation section](AGENTS.md#scope-preservation)
+into the target project's instructions. Check the latest handoffs for the current
+objective and consecutive batch count before resuming work.
+
+At the five-batch checkpoint, ask an independent reviewer to compare the cumulative
+changes with the approved criteria, identify extensions and cite any remaining gap.
+Record the decision in the handoff before resuming. The implementing agent tracks
+the pause manually. A routine commit review only covers its supplied evidence.
+
 ## Independent reviews
 
 Use the project-bound Moldarium MCP server. Enable `MOLDARIUM_PI_REVIEWS=1` on its writable configuration and restart it to expose `review_run`. The legacy AgentSync delegation MCP tools are deprecated and hidden by default. See the [MCP reference](Docs/MCP.md) for the available review and audit tools.
