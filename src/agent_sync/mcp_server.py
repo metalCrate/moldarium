@@ -723,6 +723,22 @@ def _knowledge_search(
             )
             hits = result.pop("hits")
             root = sync.root
+            if not hits and source_kind == "record":
+                # An empty record search reads as "Moldarium knows nothing",
+                # though most project knowledge may live in documents. Say
+                # whether documents match, so the agent can widen the search.
+                documents = retrieval.search(
+                    sync, query, kind="doc", folder=arguments.get("folder"),
+                    recursive=arguments.get("recursive", True),
+                )["hits"]
+                result["document_matches"] = len(documents)
+                if documents:
+                    top = [hit["source_ref"] for hit in retrieval.rank_page(documents, 3, 0)]
+                    result["hint"] = (
+                        f"No knowledge records match, but {len(documents)} project documents do "
+                        f"(top: {', '.join(top)}). Search them with all_docs: true, or open one "
+                        "with document_read."
+                    )
         for hit in hits:
             hit["workspace"] = _workspace_id(root)
         offset = arguments.get("offset", 0)
