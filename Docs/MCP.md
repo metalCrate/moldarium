@@ -27,6 +27,8 @@ The model chooses which tools to call subject to project instructions. Search de
 
 ### Example knowledge_put arguments
 
+Record what a later task may need to revisit: a decision, invariant, finding, failed attempt or procedure. Do not record what Git or committed docs already hold, such as what a commit changed, test results or progress; put those details in the docs and cite them in `files`. A per-commit or per-slice record duplicates the history and is rarely read back.
+
 These fictional examples assume a writable server and an active session named `trial`. Replace the measurements and paths with real evidence. Zero creates a record. For updates supply its current revision and the full replacement record.
 
 ```json
