@@ -1,5 +1,10 @@
 # Moldarium
 
+- Follow the document's existing convention. In `Docs/Architecture.md`, use
+  `**D42. Descriptive title.**` for numbered decisions. Elsewhere prefer a
+  descriptive Markdown heading per entry. Use the search hit's `section`
+  with `document_read` to check the full entry and its exceptions.
+
 - Use Moldarium MCP for project bookkeeping. Start with `project_status` and `context`. For a new checkout, follow [agent setup](AGENT-SETUP.md).
 - `Docs/Architecture.md` is authoritative. `AgentSync_Project_Proposal.md` is background; where they differ, Architecture.md wins.
 - Work is assigned through `Docs/Tasks/`. Stay inside the task's allowed files and write the handoff it names. If the architecture looks wrong, say so in the handoff instead of changing it.

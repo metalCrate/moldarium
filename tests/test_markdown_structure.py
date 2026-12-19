@@ -3,6 +3,7 @@
 import pytest
 
 from agent_sync import embeddings, markdown, retrieval
+from agent_sync.core import AgentSync
 from agent_sync.errors import ValidationError
 
 DOC = """# Solver
@@ -42,6 +43,37 @@ def test_headings_skip_fenced_code():
         (1, "Solver"), (2, "Axis convention"), (3, "Exceptions"),
         (2, "Logging"), (3, "Exceptions"),
     ]
+
+
+@pytest.mark.parametrize("title", [
+    "OPS-67: Orchard dispatch", "D42. Orchard dispatch.", "REQ-7 — Orchard dispatch",
+])
+def test_entry_search_and_read(tmp_path, monkeypatch, title):
+    monkeypatch.setenv("MOLDARIUM_AUTO_REGISTER", "off")
+    with AgentSync.init(tmp_path / "project") as sync:
+        path = sync.root / "Docs" / "Operations.md"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(
+            "# Policies\n## Logistics\n**A1. Storage** Old policy.\n\n"
+            f"**{title}**\nUse cedar for crates.\n\n"
+            "**A3. Transport** Other rules.\n## End\n", encoding="utf-8-sig")
+        hit = retrieval.search(sync, "orchard dispatch cedar", kind="doc")["hits"][0]
+        assert hit["section"] == title
+        assert hit["start_line"] == 5
+        assert title in hit["snippet"]
+        read = retrieval.read_document(sync.root, hit["source_ref"], section=hit["section"])
+        assert read["content"].strip() == f"**{title}**\nUse cedar for crates."
+        parent = retrieval.read_document(sync.root, hit["source_ref"], section="Logistics")
+        assert "Storage" in parent["content"] and "Transport" in parent["content"]
+        assert "## End" not in parent["content"]
+
+
+def test_entry_outline_excludes_examples_and_ordinary_emphasis():
+    lines = ["**Important** text", "~~~", "**X1. Example**", "~~~", "    **X2. Code**",
+             "**X3. Broken__", "- __RFC-9: Retention__", "## Next"]
+    assert markdown.headings(lines, entries=True) == [
+        (6, 1, "RFC-9: Retention"), (7, 2, "Next")]
+    assert markdown.headings(lines) == [(7, 2, "Next")]
 
 
 def test_fences_need_matching_closer():

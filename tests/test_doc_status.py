@@ -90,6 +90,36 @@ def test_fallback_search_ranks_superseded_document_lower(project):
     assert [hit["source_ref"] for hit in hits] == ["Docs/B-new.md", "Docs/A-old.md"]
 
 
+@pytest.mark.parametrize("query", [
+    "review_resolve run_id completed review outcome report digest verdict",
+    "review report search ranking old reports current documents authority",
+    "review report earlier round ranking below current document review_resolve run short approval findings handoff",
+    "independent reviewer outcome",
+    "document status superseded ranking",
+])
+def test_authority_for_trial_queries(project, query):
+    for path in ("Docs/Architecture.md", "AGENTS.md", "Docs/Other.md"):
+        (project.root / path).write_text("# Notes\n\n" + query, encoding="utf-8")
+    hits = retrieval.search(project, query, kind="doc")["hits"]
+    scores = {hit["source_ref"]: hit["score"] for hit in hits}
+    assert scores["Docs/Architecture.md"] == scores["AGENTS.md"] == 1.5 * scores["Docs/Other.md"]
+    for hit in hits:
+        hit["semantic_similarity"] = 0.9
+        hit["score"] = 0  # Isolate the semantic contribution to fusion.
+    retrieval.fuse_search_hits(hits)
+    ranks = {hit["source_ref"]: hit["rank_score"] for hit in hits}
+    assert ranks["Docs/Architecture.md"] == ranks["AGENTS.md"] == 1.5 * ranks["Docs/Other.md"]
+
+
+def test_inactive_authority_keeps_only_d41_penalty(project):
+    (project.root / "Docs/Architecture.md").write_text(
+        "# Timestep\n\nStatus: historical\n\n" + BODY, encoding="utf-8")
+    hits = retrieval.search(project, "solver fixed timestep", kind="doc")["hits"]
+    assert hits[1]["score"] == hits[2]["score"] == hits[0]["score"] / 2
+    retrieval.fuse_search_hits(hits)
+    assert hits[1]["rank_score"] == hits[2]["rank_score"] == pytest.approx(0.5 / 62)
+
+
 def test_fused_ranking_keeps_inactive_documents_below():
     hits = [
         {"source_ref": "old", "score": 9, "semantic_similarity": 0.9, "inactive": True},

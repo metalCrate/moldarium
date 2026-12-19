@@ -9,6 +9,12 @@ import re
 
 _HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(\S.*?)[ \t]*$")
 _FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_ENTRY_RE = re.compile(
+    r"^ {0,3}(?:[-+*][ \t]+)?(?P<bold>\*\*|__)"
+    r"(?P<title>[A-Za-z][A-Za-z0-9_-]*[0-9](?:\.[0-9]+)*"
+    r"(?:[.:)]|[ \t]+[-–—])[ \t]+\S.{0,220}?)"
+    r"(?P=bold)(?=\s|$)"
+)
 
 
 def fenced_lines(lines: list[str]) -> list[bool]:
@@ -117,13 +123,21 @@ def status(text: str) -> dict:
     return result
 
 
-def headings(lines: list[str]) -> list[tuple[int, int, str]]:
-    """Return ``(line_index, level, title)`` for each heading outside fences."""
+def headings(lines: list[str], *, entries=False) -> list[tuple[int, int, str]]:
+    """Return (line_index, level, title) outside fences.
+
+    Readers can include bold numbered entries as siblings under the last
+    heading. Status detection and embedding chunks use only ATX headings.
+    """
     found = []
+    parent = 0
     for index, (line, fenced) in enumerate(zip(lines, fenced_lines(lines))):
         if fenced:
             continue
         match = _HEADING_RE.match(line)
         if match:
-            found.append((index, len(match.group(1)), match.group(2)))
+            parent = len(match.group(1))
+            found.append((index, parent, match.group(2)))
+        elif entries and (entry := _ENTRY_RE.match(line)):
+            found.append((index, parent + 1, entry["title"]))
     return found

@@ -60,6 +60,15 @@ Do the same when a document is abandoned without a replacement: set its status t
 
 ## Write sections that stand alone
 
+Follow the project's existing convention. Give each decision or rule a descriptive
+heading such as `### Retry policy`. In a compact log, start each entry on a new
+line with a bold identifier and title, for example `**ADR-12: Retry policy**`,
+`**D42. Release checks.**` or `**REQ-7 — Delivery window**`. Keep the identifier
+stable. Use a letter prefix and end the ID with digits. Keep the explanation
+after the bold title or on the following lines. These labels work in any indexed
+Markdown document. Use the returned `section` in `document_read` or use the
+matching line when titles repeat.
+
 Search returns one section, not the whole file. Write each `##` section so it is
 correct when read on its own.
 

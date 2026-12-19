@@ -1445,6 +1445,9 @@ def _dispatch(args: argparse.Namespace) -> int:
                         "  decision, invariant, finding, failed attempt or procedure someone may revisit.\n"
                         "- Before starting a task, search Moldarium once for earlier decisions and failed\n"
                         "  attempts on it. Use `rg` for exact lookups of identifiers or lines.\n"
+                        "- Follow local conventions. Use a descriptive Markdown heading per decision or rule,\n"
+                        "  or a bold ID and title such as `**ADR-12: Retry policy**` in a compact log.\n"
+                        "  Read the search hit's `section` with `document_read` to check the full entry.\n"
                         f"- Before creating, replacing or restructuring a document in `Docs/`, read\n"
                         f"  `{DOCS_GUIDE}`.\n",
                         encoding="utf-8",

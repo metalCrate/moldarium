@@ -75,11 +75,15 @@ def list_documents(root, *, folder=None, recursive=True, doc_kind=None, limit=30
 def _sections(lines):
     """Sections run to the next heading of the same or a higher level, so a
     section read includes its subsections."""
-    found = markdown.headings(lines)
+    found = markdown.headings(lines, entries=True)
     sections = []
-    for j, (i, level, title) in enumerate(found):
-        end = next((k for k, other, _ in found[j + 1:] if other <= level), len(lines))
-        sections.append({"heading": title, "level": level, "start_line": i + 1, "end_line": end})
+    parents = []
+    for i, level, title in found:
+        while parents and parents[-1]["level"] >= level:
+            parents.pop()["end_line"] = i
+        section = {"heading": title, "level": level, "start_line": i + 1, "end_line": len(lines)}
+        sections.append(section)
+        parents.append(section)
     return sections
 
 
@@ -199,6 +203,15 @@ def _passage(layout, phrase, terms):
     return anchor
 
 
+def _document_weight(kind, path, inactive):
+    # Match the FTS precedence. D41 overrides authority for historical docs.
+    if inactive:
+        return index.INACTIVE_FACTOR
+    if kind == "doc" and path in index._AUTHORITATIVE_DOCS:
+        return index._AUTH_DOC_BOOST
+    return 1
+
+
 def fuse_search_hits(hits):
     """Combine lexical and semantic ranks on a common reciprocal-rank scale."""
     for hit in hits:
@@ -214,10 +227,8 @@ def fuse_search_hits(hits):
                 rank = position
             hit["rank_score"] += 1 / (60 + rank)
     for hit in hits:
-        if hit.get("inactive"):
-            # A superseded document stays findable but cannot outrank current
-            # guidance on semantic similarity alone (D41).
-            hit["rank_score"] *= index.INACTIVE_FACTOR
+        hit["rank_score"] *= _document_weight(
+            hit.get("source_kind"), hit["source_ref"], hit.get("inactive"))
     hits.sort(key=lambda hit: (-hit["rank_score"], -hit.get("semantic_similarity", 0), -hit["score"]))
 
 
@@ -227,7 +238,9 @@ def _semantic_passage(lines, sections, match):
     body = "\n".join(lines)
     start = body.find(fragment) if fragment else -1
     if start >= 0:
-        return body.count("\n", 0, start), heading, index._fallback_snippet(fragment, [])
+        line = body.count("\n", 0, start)
+        heading = next((s["heading"] for s in reversed(sections) if s["start_line"] <= line + 1), heading)
+        return line, heading, index._fallback_snippet(fragment, [])
     line = next((s["start_line"] - 1 for s in sections if s["heading"] == heading), 0)
     return line, heading, index._fallback_snippet(fragment or piece, [])
 
@@ -308,8 +321,7 @@ def search(sync, query, *, kind=None, doc_kind=None, folder=None, recursive=True
         score = (4 * len(matched) + 3 * len(matched & identity) + 2 * heading_matches + 5 * exact
                  if lexical else 0)
         declared = dict(summary["declared"])
-        if declared.get("inactive"):
-            score *= index.INACTIVE_FACTOR
+        score *= _document_weight(source_kind, path, declared.get("inactive"))
         hit = {"source_kind": source_kind, "source_ref": path, "title": title,
                "score": score, "snippet": snippet, "matched_terms": sorted(matched),
                "matched_by": ["live_text"] if lexical else [],
@@ -321,7 +333,10 @@ def search(sync, query, *, kind=None, doc_kind=None, folder=None, recursive=True
             hit["semantic_similarity"] = semantic_match[0]
             if not lexical:
                 hit["strength"] = "semantic"
-            if not record and not exact:
+            # A semantic chunk may cover an entire log. Keep a lexical match
+            # on a specific entry title instead of jumping to the first entry.
+            entry_match = lexical and section and _tokens(section) & matched
+            if not record and not exact and not entry_match:
                 line, section, hit["snippet"] = _semantic_passage(lines, sections, semantic_match)
         if record:
             hit.update(record_id=path, revision=record.revision, status=status,
