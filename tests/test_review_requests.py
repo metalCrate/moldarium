@@ -6,6 +6,21 @@ from agent_sync import hub, mcp_server, review_requests, review_runner
 from agent_sync.errors import ValidationError
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_review_request_guides_pi_launch_without_duplicate_runs(sync, monkeypatch, enabled):
+    monkeypatch.setattr(review_runner, "enabled", lambda: enabled)
+    sync.register_session("author", session_id="author")
+    args = dict(project=str(sync.root), session_id="author", title="Review", idempotency_key="hint")
+    first = mcp_server._review_request(args, None)
+    assert "review_assign_commit" in first["hint"]
+    assert "review_run" in first["hint"]
+    assert ("review_wait" in first["hint"]) == enabled
+    assert ("unavailable" in first["hint"]) != enabled
+    retry = mcp_server._review_request(args, None)
+    assert retry["request_id"] == first["request_id"]
+    assert "review_list_pending" in retry["hint"]
+
+
 def test_inconclusive_outcome_and_recheck_remain_commit_scoped(sync):
     sync.register_session("author", session_id="author")
     sync.register_session("reviewer", session_id="reviewer")
@@ -100,6 +115,7 @@ def test_forged_review_events_are_rejected_and_mcp_flow_works(sync, monkeypatch)
         },
     })
     assert not replies[0]["isError"]
+    assert "review_assign_commit" not in replies[0]["structuredContent"]["hint"]
     request_id = replies[0]["structuredContent"]["request_id"]
     server._tools_call(2, {
         "name": "review_assign_commit",

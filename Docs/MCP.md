@@ -172,6 +172,13 @@ You can add multiple entries (e.g. `"moldarium"` and `"moldarium-other-repo"`) f
 - `review_request` / `review_assign_commit` / `review_record_outcome` / `review_resolve` — Manage commit-scoped independent review requests and verdicts.
 
 ### Automated Pi Reviews, Red-Team & Audits (`MOLDARIUM_PI_REVIEWS=1`)
+
+For an authorized Pi review, call `review_request` with the full commit SHA
+or assign it with `review_assign_commit`. Follow the returned hint. Pass
+`request_id` to `review_run` and the resulting `run_id` to `review_wait`.
+If a tool is unavailable or fails, report the error and request or run ID
+before trying another route. Check existing runs before retrying a launch.
+
 - `review_run` — Run an investigative Pi review on `base_commit..commit` (set `allow_tools=True` with `MOLDARIUM_REVIEW_TOOLS=1` for a disposable `git worktree` with `read,grep,find,ls,bash`). A completed run records its outcome as the reviewer session `pi-review:<run_id>`; `review_wait` returns `outcome_id`, or `outcome_error` if recording failed (D42).
 - `review_readteam` — Export the committed repository (without `.git`) and run an adversarial red-team check against core project rules (`AGENTS.md`, `Docs/Architecture.md`).
 - `audit_prepare` / `audit_run` — Preview and execute batched whole-repository or path-scoped audits at a pinned commit.

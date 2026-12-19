@@ -1421,7 +1421,7 @@ def _review_list_pending(arguments, cancelled):
 
 
 def _review_request(arguments, cancelled):
-    from . import review_requests
+    from . import review_requests, review_runner
 
     with _writable_sync(arguments["project"]) as sync:
         result = review_requests.request(
@@ -1429,7 +1429,18 @@ def _review_request(arguments, cancelled):
             commit=arguments.get("commit"), reviewer=arguments.get("reviewer"),
             prior_outcome_id=arguments.get("prior_outcome_id"),
         )
-    return {"request_id": result.event.event_id, "created": result.created}
+    if not result.created:
+        hint = "Existing request. Check review_list_pending and any previous run before launching again."
+    elif review_runner.enabled():
+        hint = ("For a user-authorized Pi review, use review_run with this request_id, "
+                "then review_wait with the returned run_id. Check outcome_id. "
+                "Report any MCP failure before trying an alternative.")
+    else:
+        hint = ("Pi review_run is unavailable. Report this before trying an alternative. "
+                "Check MOLDARIUM_PI_REVIEWS on the writable project-bound server.")
+    if result.created and not arguments.get("commit"):
+        hint = "Assign the reviewed commit with review_assign_commit first. " + hint
+    return {"request_id": result.event.event_id, "created": result.created, "hint": hint}
 
 
 def _review_assign_commit(arguments, cancelled):
