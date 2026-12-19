@@ -16,6 +16,60 @@ python evals/run_all.py
 Exit status is 0 only when every check passes. The JSON report is printed to
 stdout. Tests exercise the same suite from `tests/test_metrics.py`.
 
+## Offline drift replay
+
+Run from the Moldarium root with a local SkyDwell clone containing the pinned
+objects. The first command emits predictions and aggregate scores as JSON.
+The second emits one complete evidence snapshot, which can be large.
+
+```sh
+python -m evals.drift ../skydwell evals/skydwell.json --labels evals/skydwell-labels.json
+python -m evals.drift ../skydwell evals/skydwell.json --batch 47
+```
+
+For another repository, copy the case file and set full SHA-1 IDs for the
+exclusive base and inclusive tip of a linear range. Point requirements at
+the original document in the base and checklist at the tracker present at
+each boundary. Use trusted Python regexes. The boundary captures a contiguous
+one-based `number` from the closing commit subject. Objective captures its
+explicit `id`. Criterion captures `id` and `status` from checklist rows.
+Verified matches the beginning of a completed status. Reviews is a path glob
+for newly added reports present at batch close. Verdict captures `result`.
+The first snapshot treats the verified set before the tracker as empty.
+
+The detector receives historical snapshots only. It counts consecutive
+closures on the same ID. Missing IDs break the streak. The default
+`--checkpoint 5` flags at five, escalates at ten and requests a review
+every five batches. No decisions or resets by a reviewer are simulated.
+Labels are read only after predictions finish. Drift intervals include both
+endpoints. All other batches are labeled productive. This separation is for
+offline evaluation of trusted code, not sandboxing an external agent.
+
+### SkyDwell calibration
+
+The pinned B1–B77 replay covers 331 commits and 126 new review reports
+(77 approvals, 49 changes requested). Verified checklist items stayed at
+19 from B42 through B77 despite 125 more commits and 47 reports.
+
+| Labeled interval | Observed baseline | Commits after first checkpoint in interval |
+|---|---|---:|
+| B47–B65 | First warning B47, escalation B52 | 57 |
+| B68–B77 | Already escalated when B68 ended, next checkpoint B72 | 13 |
+
+Seven hypothetical reviews fall at B47, B52, B57, B62, B67, B72 and B77.
+The 70 later commits are an upper bound under immediate intervention in
+each interval. The replay measures neither actual savings nor reviewer time.
+The first warning includes the first drifting batch, since evidence is
+available only at batch close.
+
+The baseline flagged B66 and B67 despite the original roadmap explicitly
+requesting reaction delay and induced drag. It cannot recognize a recurrence
+when its previous warning never cleared. Only 14 of 48 productive batches
+had explicit objective IDs matching the mapping. Two of those 14 were
+flagged. Treat the other 34 as unassessed. Use checkpoint counts to request
+review and collect objective IDs and criterion evidence before considering
+automatic suspension.
+
 ## Historical calibration and memory switches
 
 Run `python -m evals.historical` from a checkout with Git history and pytest installed. Use `--case scope` for one replay. This separate, opt-in command executes historical Python code from six pinned commits and their parents in temporary directories. Only use trusted history. Temporary folders provide separation, not a process sandbox. No model or provider is needed.

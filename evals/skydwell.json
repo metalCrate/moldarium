@@ -1,0 +1,12 @@
+{
+  "base": "2c1eacfe85e4064f1df8ef3ec6e5e0cb19db0ebc",
+  "tip": "aee05485d6be45bc53e9760031f43e02a97d7df2",
+  "requirements": "Docs/Tasks/PHASE_3E_REALISM_FIX_ROADMAP.md",
+  "checklist": "Docs/Tasks/PHASE_3E_REALISM_FIX_CHECKLIST.md",
+  "boundary": "^Mark B(?P<number>\\d+)\\b",
+  "objective": "for #(?P<id>\\d+)\\b",
+  "criterion": "^\\| (?P<id>\\d+) \\|(?:[^|\\n]*\\|){4}(?P<status>[^|\\n]+)\\|",
+  "verified": "^\\*\\*Verified\\*\\*",
+  "reviews": "Docs/Handoffs/review-*.md",
+  "verdict": "^(?:\\*\\*Verdict:\\*\\* \\*\\*)?(?P<result>APPROVED|CHANGES_REQUESTED|INCONCLUSIVE)(?:\\*\\*.*)?$"
+}
